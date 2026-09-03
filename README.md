@@ -77,7 +77,7 @@ extmover service install|uninstall      # manage Finder Quick Action
 
 `move` copies the source to the external disk with `rsync -aH` (directories) or `ditto` (files), verifies the size matches within 1%, renames the original to a `.pre-symlink-backup`, creates the symlink, then removes the backup. Any failure between rename and symlink creation rolls back automatically.
 
-`restore` copies the external copy back via `rsync`, verifies size, swaps the symlink for the restored directory, and (unless `--keep`) removes the external copy.
+`restore` copies the external copy back via `rsync -aH` (directories) or `ditto` (files), verifies size, swaps the symlink for the restored directory, and (unless `--keep`) removes the external copy.
 
 The registry stores the source path, external path, disk UUID, disk name, size, and move timestamp. Disk UUID is used by `repair` to re-link correctly when a volume remounts under a different path (e.g. macOS appends "1" to avoid name collisions).
 

@@ -142,6 +142,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.screen = screenList
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
+		} else if a.reg == nil {
+			a.errMsg = "registry not loaded — move done on disk but not recorded"
 		} else if msg.entry != nil {
 			a.reg.Add(msg.entry)
 			if err := registry.Save(a.reg); err != nil {
@@ -156,6 +158,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.screen = screenList
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
+		} else if a.reg == nil {
+			a.errMsg = "registry not loaded — restored on disk but entry not removed"
 		} else {
 			a.reg.Remove(msg.entryID)
 			if err := registry.Save(a.reg); err != nil {
@@ -170,6 +174,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.screen = screenList
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
+		} else if a.reg == nil {
+			a.errMsg = "registry not loaded — imports not saved"
 		} else {
 			if err := registry.Save(a.reg); err != nil {
 				a.errMsg = err.Error()
@@ -189,6 +195,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case repairDoneMsg:
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
+		} else if a.reg == nil {
+			a.errMsg = "registry not loaded — repair not recorded"
 		} else {
 			if err := registry.Save(a.reg); err != nil {
 				a.errMsg = err.Error()
@@ -207,6 +215,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.moveW.resize(a.width, a.height-4)
 		}
 		if msg.s == screenImport {
+			if a.reg == nil {
+				a.errMsg = "registry not loaded — import unavailable"
+				a.screen = screenList
+				return a, nil
+			}
 			a.importW = newImportModel(a.vols, a.reg)
 			a.importW.resize(a.width, a.height-4)
 			extraCmd = tea.Batch(a.importW.spinner.Tick, a.importW.doScan())

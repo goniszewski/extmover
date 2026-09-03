@@ -92,10 +92,11 @@ func entryStatus(e *registry.Entry, vols []disks.Volume) string {
 		return "BROKEN"
 	}
 	if _, err := os.Stat(e.ExternalPath); err != nil {
-		// check if disk is just offline
+		// disk mounted but the external copy is gone — same state
+		// `extmover doctor` reports as BROKEN-EXT
 		for _, v := range vols {
 			if v.UUID == e.DiskUUID {
-				return "OK" // disk online but path issue
+				return "BROKEN-EXT"
 			}
 		}
 		return "OFFLINE"
