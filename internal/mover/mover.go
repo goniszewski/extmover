@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"extmover/internal/registry"
 )
@@ -57,6 +58,18 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 		return nil, fmt.Errorf("create destination parent: %w", err)
 	}
 
+	// measure source up front so we can pre-flight free space and reuse the
+	// value for the post-copy verification
+	srcSize, err := dirSize(src)
+	if err != nil {
+		return nil, fmt.Errorf("measure source: %w", err)
+	}
+	if free := freeSpace(filepath.Dir(dst)); free > 0 && uint64(srcSize)*105/100 > free {
+		return nil, fmt.Errorf(
+			"insufficient free space on destination: need ~%d bytes, have %d",
+			srcSize, free)
+	}
+
 	// copy
 	if err := copyPath(src, dst, fi.IsDir(), opts.ProgressFn); err != nil {
 		os.RemoveAll(dst)
@@ -64,11 +77,6 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 	}
 
 	// verify size
-	srcSize, err := dirSize(src)
-	if err != nil {
-		os.RemoveAll(dst)
-		return nil, fmt.Errorf("measure source: %w", err)
-	}
 	dstSize, err := dirSize(dst)
 	if err != nil {
 		os.RemoveAll(dst)
@@ -148,7 +156,10 @@ func Restore(opts RestoreOptions) error {
 
 	if err := os.Rename(tmp, src); err != nil {
 		// Try to re-create symlink so we don't leave things broken
-		os.Symlink(e.ExternalPath, src)
+		if symErr := os.Symlink(e.ExternalPath, src); symErr != nil {
+			os.RemoveAll(tmp)
+			return fmt.Errorf("rename restored copy: %w (and restoring symlink failed: %v)", err, symErr)
+		}
 		os.RemoveAll(tmp)
 		return fmt.Errorf("rename restored copy: %w", err)
 	}
@@ -247,6 +258,16 @@ func dirSize(path string) (int64, error) {
 		return 0, err
 	}
 	return kb * 1024, nil
+}
+
+// freeSpace returns bytes available to the current user at path, or 0 if the
+// filesystem cannot be queried (the caller then skips the free-space check).
+func freeSpace(path string) uint64 {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return 0
+	}
+	return uint64(st.Bavail) * uint64(st.Bsize)
 }
 
 func abs64(v int64) int64 {

@@ -36,6 +36,11 @@ func ListExternal() ([]Volume, error) {
 		if fi.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
+		// skip the internal volume(s) hosting the root filesystem so the
+		// system disk never appears as a move target
+		if sameDeviceAsRoot(mp) {
+			continue
+		}
 		info, err := diskutilInfo(mp)
 		if err != nil {
 			continue
@@ -162,4 +167,13 @@ func statfsSpace(path string) (free, total int64) {
 	free = int64(st.Bfree) * int64(st.Bsize)
 	total = int64(st.Blocks) * int64(st.Bsize)
 	return
+}
+
+// sameDeviceAsRoot reports whether path resides on the device that hosts "/".
+func sameDeviceAsRoot(path string) bool {
+	var rootStat, pathStat syscall.Stat_t
+	if syscall.Stat("/", &rootStat) != nil || syscall.Stat(path, &pathStat) != nil {
+		return false
+	}
+	return rootStat.Dev == pathStat.Dev
 }

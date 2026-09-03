@@ -268,6 +268,7 @@ func cmdDoctor(args []string) {
 	vols, _ := disks.ListExternal()
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "STATUS\tSOURCE\tEXTERNAL")
+	problems := 0
 	for _, e := range reg.Entries {
 		fi, err := os.Lstat(e.Source)
 		symOK := err == nil && fi.Mode()&os.ModeSymlink != 0
@@ -294,9 +295,16 @@ func cmdDoctor(args []string) {
 				status = "OFFLINE"
 			}
 		}
+		if status != "OK" {
+			problems++
+		}
 		fmt.Fprintf(w, "%s\t%s\t%s\n", status, e.Source, e.ExternalPath)
 	}
 	w.Flush()
+	if problems > 0 {
+		fmt.Fprintf(os.Stderr, "doctor: %d entries need attention\n", problems)
+		os.Exit(1)
+	}
 }
 
 func cmdService(args []string) {
