@@ -12,7 +12,7 @@ Replaces the one-shot `move-and-symlink.zsh` pattern with full tracking: every m
 - **Restore** a moved item back to its original location (optionally keeping the external copy)
 - **Repair** broken symlinks when a disk remounts under a different path
 - **Import** pre-existing symlinks that point to an external volume into the registry
-- **Doctor** — validate all tracked entries (symlink intact, target reachable, size sane)
+- **Doctor** — validate all tracked entries (symlink intact, target reachable); exits 1 when any entry needs attention
 - **Disks panel** — mounted externals with free/total space and per-disk entry counts
 - **Persistent JSON registry** at `~/Library/Application Support/extmover/registry.json`
 - **Finder Quick Action** — right-click any folder → *Move to External*
@@ -67,7 +67,7 @@ extmover restore <src> [--keep]         # restore in place
 extmover repair <src>                   # re-link to current mount point
 extmover import [<root>...]             # scan roots for unregistered symlinks
 extmover disks [--json]                 # list mounted externals
-extmover doctor                         # validate all entries
+extmover doctor                         # validate all entries (exit 1 on issues)
 extmover service install|uninstall      # manage Finder Quick Action
 ```
 
