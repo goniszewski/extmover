@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -93,15 +94,13 @@ func cmdList(args []string) {
 }
 
 func cmdMove(args []string) {
-	fs := flag.NewFlagSet("move", flag.ExitOnError)
-	toDisk := fs.String("to", "", "disk name or UUID")
-	fs.Parse(args)
-
-	if fs.NArg() < 1 {
+	source, toDisk, err := parseMoveArgs(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		fmt.Fprintln(os.Stderr, "usage: extmover move <source> [--to <disk>]")
 		os.Exit(1)
 	}
-	src := expandHome(fs.Arg(0))
+	src := expandHome(source)
 	abs, err := filepath.Abs(src)
 	die(err)
 
@@ -112,17 +111,17 @@ func cmdMove(args []string) {
 	}
 
 	var vol disks.Volume
-	if *toDisk != "" {
+	if toDisk != "" {
 		found := false
 		for _, v := range vols {
-			if strings.EqualFold(v.Name, *toDisk) || v.UUID == *toDisk {
+			if strings.EqualFold(v.Name, toDisk) || v.UUID == toDisk {
 				vol = v
 				found = true
 				break
 			}
 		}
 		if !found {
-			die(fmt.Errorf("disk %q not found", *toDisk))
+			die(fmt.Errorf("disk %q not found", toDisk))
 		}
 	} else {
 		// use default or first
@@ -157,6 +156,57 @@ func cmdMove(args []string) {
 	reg.Add(entry)
 	die(registry.Save(reg))
 	fmt.Println("Done. Registry updated.")
+}
+
+func parseMoveArgs(args []string) (source, toDisk string, err error) {
+	fs := flag.NewFlagSet("move", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&toDisk, "to", "", "disk name or UUID")
+
+	// The standard flag package stops at the first positional argument. Extract
+	// the supported flag so both `move --to Disk source` and the documented
+	// `move source --to Disk` form work.
+	var flagArgs, positionals []string
+	seenTo := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			positionals = append(positionals, args[i+1:]...)
+			i = len(args)
+		case arg == "--to" || arg == "-to":
+			if seenTo {
+				return "", "", fmt.Errorf("option --to specified more than once")
+			}
+			if i+1 >= len(args) {
+				return "", "", fmt.Errorf("missing value for %s", arg)
+			}
+			seenTo = true
+			flagArgs = append(flagArgs, arg, args[i+1])
+			i++
+		case strings.HasPrefix(arg, "--to=") || strings.HasPrefix(arg, "-to="):
+			if seenTo {
+				return "", "", fmt.Errorf("option --to specified more than once")
+			}
+			seenTo = true
+			flagArgs = append(flagArgs, arg)
+		case strings.HasPrefix(arg, "-"):
+			return "", "", fmt.Errorf("unknown option %q", arg)
+		default:
+			positionals = append(positionals, arg)
+		}
+	}
+
+	if err := fs.Parse(flagArgs); err != nil {
+		return "", "", err
+	}
+	if len(positionals) == 0 {
+		return "", "", fmt.Errorf("missing source")
+	}
+	if len(positionals) > 1 {
+		return "", "", fmt.Errorf("expected one source, got %d", len(positionals))
+	}
+	return positionals[0], toDisk, nil
 }
 
 func cmdRestore(args []string) {

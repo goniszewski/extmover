@@ -71,6 +71,14 @@ extmover doctor                         # validate all entries (exit 1 on issues
 extmover service install|uninstall      # manage Finder Quick Action
 ```
 
+For `move`, `--to` may appear before or after the source path. The selector accepts
+either the external disk's displayed name or its volume UUID:
+
+```bash
+extmover move --to mac_mini_ext ~/large-directory
+extmover move ~/large-directory --to FD417272-B91F-4A56-9AA8-39F5BB8CC871
+```
+
 ---
 
 ## How it works
