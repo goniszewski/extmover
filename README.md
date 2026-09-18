@@ -9,11 +9,16 @@ Replaces the one-shot `move-and-symlink.zsh` pattern with full tracking: every m
 ## Features
 
 - **Move** any file or directory to an external disk; a symlink is left in its place
+- **Undo** the most recent move — one command reverses it exactly, or refuses loudly without partial effects
 - **Restore** a moved item back to its original location (optionally keeping the external copy)
 - **Repair** broken symlinks when a disk remounts under a different path
 - **Import** pre-existing symlinks that point to an external volume into the registry
+- **Status** — one truthful live read model per entry (`ok`, `offline`, `broken_symlink`, `broken_external`, `broken_both`) with safe-action flags
+- **Verify** — re-check an external copy against the SHA-256 manifest written at move time; per-file changed/missing/unexpected report, non-zero exit on any difference
+- **Dry-run** — plan a move (`--dry-run --json`) and get collision, readability, symlink, volume-identity, and capacity verdicts before anything is written
 - **Doctor** — validate all tracked entries (symlink intact, target reachable); exits 1 when any entry needs attention
-- **Disks panel** — mounted externals with free/total space and per-disk entry counts
+- **Disks panel** — mounted externals with free/total space and per-disk entry counts, plus a low-space warning state per disk
+- **Low-space warning** — a configurable threshold (global or per disk) warns in the disks panel and before a move when the projected free space dips below it; it never blocks anything
 - **Persistent JSON registry** at `~/Library/Application Support/extmover/registry.json`
 - **Finder Quick Action** — right-click any folder → *Move to External*
 
@@ -52,8 +57,15 @@ extmover
 | `m` | Move a file/directory to external disk |
 | `r` | Restore selected entry |
 | `f` | Repair broken symlink |
+| `s` | Reveal the selected entry's source link in Finder |
+| `o` | Reveal the destination (external copy) in Finder |
+| `O` | Open the destination in Finder |
+| `y` | Copy the source path to the clipboard |
+| `Y` | Copy the destination path to the clipboard |
+| `v` | Open the destination volume in Finder |
 | `i` | Import existing symlinks |
 | `d` | Disks panel |
+| `t` | Toggle low-space warning for the selected disk (disks panel) |
 | `/` | Filter entries |
 | `?` | Help |
 | `q` | Quit |
@@ -62,12 +74,19 @@ extmover
 
 ```bash
 extmover list [--json]                  # list tracked entries
-extmover move <src> [--to <disk>]       # move and symlink (used by Finder Action)
+extmover status [--json]                # live state of every entry (always exits 0)
+extmover move <src> [--to <disk>] [--dry-run] [--json]
+                                        # plan (--dry-run) or perform a move
+extmover undo [--dry-run|--apply] [--json]
+                                        # reverse the most recent move
+extmover verify <src> [--baseline] [--json]
+                                        # compare the external copy with its SHA-256 manifest
 extmover restore <src> [--keep]         # restore in place
 extmover repair <src>                   # re-link to current mount point
 extmover import [<root>...]             # scan roots for unregistered symlinks
 extmover disks [--json]                 # list mounted externals
 extmover doctor                         # validate all entries (exit 1 on issues)
+extmover version [--json]               # build info and JSON contract version
 extmover service install|uninstall      # manage Finder Quick Action
 ```
 
@@ -79,13 +98,117 @@ extmover move --to mac_mini_ext ~/large-directory
 extmover move ~/large-directory --to FD417272-B91F-4A56-9AA8-39F5BB8CC871
 ```
 
+### JSON output contract
+
+`list --json`, `disks --json`, and `version --json` each print a single versioned envelope:
+
+```json
+{
+  "v": 1,
+  "cmd": "list",
+  "generated_at": "2026-09-11T08:30:00Z",
+  "entries": [
+    {
+      "id": "01K5ZQ00000000000000000001",
+      "source": "/Users/demo/Projects/BigLib",
+      "external_path": "/Volumes/mac_mini_ext/extmover/BigLib",
+      "disk_uuid": "FD417272-B91F-4A56-9AA8-39F5BB8CC871",
+      "disk_name": "mac_mini_ext",
+      "size_bytes": 1073741824,
+      "moved_at": "2026-09-01T12:00:00Z",
+      "imported": false
+    }
+  ]
+}
+```
+
+- `v` — JSON contract version (currently `1`). `cmd` — emitting command. `generated_at` — UTC RFC 3339. All remaining fields are that command's payload: `entries` for `list`, `disks` for `disks`, and `cli_version`, `go_version`, `arch`, `build_commit` for `version`.
+- **Additive tolerance:** consumers MUST ignore fields they do not recognize. New fields may be added to any envelope or payload without a version bump.
+- **Breaking policy:** `v` is incremented only when an existing field changes meaning, changes type, or is removed. Consumers should fail closed on an unsupported `v` rather than guess at a newer shape.
+- Payload keys are stable snake_case. Registry entries keep their existing keys (`id`, `source`, `external_path`, `disk_uuid`, `disk_name`, `size_bytes`, `moved_at`, `imported`, `notes`); disk payloads expose `uuid`, `name`, `mount_point`, `free_bytes`, `total_bytes`.
+
+`extmover version` stamps build metadata (`cli_version`, `build_commit`) via Makefile ldflags; binaries built without them truthfully report `dev` / `unknown`.
+
+### `status --json`
+
+`status` prints the shared read model produced by `internal/status` — the same classifier the TUI and future GUI consume. Each entry carries its recorded registry fields (`id`, `source`, `external_path`, `disk_uuid`, `disk_name`, `recorded_size_bytes`, `moved_at`, `imported`) plus the live verification result (`status`, `source_kind`, `read_target`, `disk_mounted`, `disk_mount_point`, `checked_at`), the safe-action flags `repair_safe` and `restore_safe`, and any `warnings`. A `summary` counts entries per status. The command is a read model, not a gate: it always exits 0 (use `doctor` for the exit-code gate).
+
+Statuses map deterministically to fixture states:
+
+- `ok` — the source symlink points at the recorded external path and the external copy is reachable.
+- `offline` — the link is intact and correctly aimed but the recorded disk is not mounted, so the external copy cannot be verified. Offline is never presented as broken.
+- `broken_symlink` — the source is missing, replaced by a real file/directory, or the symlink points somewhere other than the recorded external path. This is locally certain, so it is reported even while the disk is offline (with a warning that the external copy is unverified).
+- `broken_external` — disk mounted and link correct, but the external copy is not reachable at the recorded path (includes a volume that remounted under a new name until repair).
+- `broken_both` — disk mounted, but neither the link nor the external copy is usable.
+
+### `move --dry-run --json`
+
+`move --dry-run` resolves the destination exactly as the actual move would (same `--to` selection, same `<mount>/extmover/<base>` layout) and runs the shared preflight (`mover.PlanMove`) without creating any directory, file, registry entry, or copy process. The envelope carries `dry_run`, `admissible`, the resolved `source`/`destination`/`disk`, and a `plan` with logical byte totals (`logical_bytes`, file/dir/symlink counts), named `checks` (`source_exists`, `source_not_symlink`, `source_readable`, `destination_free`, `volume_identity`, `volume_external`, `volume_capacity`), and non-blocking `warnings` (symlinked ancestors, destination parent creation, unverified capacity). The exit code is 1 when the plan is inadmissible.
+
+The actual move runs the same preflight before its first write, so the CLI, the TUI, and the Finder Quick Action cannot disagree about admissibility — a refusal surfaces as `error` with the failed `plan` in the JSON envelope. Capacity uses the logical source size plus a 5% margin against the destination volume's free space; unreadable sources and destination collisions are refused before any data is copied.
+
+### Low-space warning
+
+On top of the hard capacity refusal, every known destination volume carries a *low-space warning*: a threshold (bytes of free space) that triggers a compact warning in the disks panel and on the move confirm screen when the *projected* free space after the move would dip below it. The warning is informational by design — it never blocks a move, repair, or restore, and acknowledging it (pressing enter) leaves move behavior exactly unchanged.
+
+- **Default** — with no configuration, every volume warns once free space drops below 1 GiB.
+- **Per-volume overrides** — thresholds are keyed by volume UUID and always win over the global default, so a volume can opt out of a globally disabled warning (or vice versa).
+- **Disable** — the warning can be turned off globally or per volume; a disabled volume never warns, even at zero free.
+- **Persistence** — settings live in the registry under the additive `low_space` key and are written through the same locked, atomic transaction as entries; invalid values (negative thresholds) are rejected before anything is persisted.
+- **Unknown ≠ empty** — a registered volume that is not mounted, or whose capacity cannot be measured, is shown as `unknown`, never as zero free space.
+- **TUI** — the disks panel shows a `Space` state column (`ok`, `low`, `off`, `unknown`), a compact warning banner for volumes below threshold, and `t` toggles the warning for the selected disk.
+- **CLI** — `move` prints `warning: low space on <disk>: …` to stderr just before the copy starts (stderr, so `--json` stdout stays a parseable envelope).
+
+### `verify <src> [--baseline] [--json]`
+
+`verify` answers the question the move-time fidelity check answers only once: *is the external copy still intact?* After a move the original path is a symlink into the copy, so ordinary tooling reads straight through it and cannot tell that the copy itself has drifted, been partially written, or been damaged on the external disk. `verify` re-walks the copy and compares every node against the SHA-256 manifest the move persisted — relative paths, node kinds, content hashes, sizes, permission modes, symlink targets, and (on macOS) extended attributes — and names every difference:
+
+```
+$ extmover verify ~/Projects/BigLib
+Verify /Users/demo/Projects/BigLib
+  external: /Volumes/mac_mini_ext/extmover/BigLib
+  manifest: ~/Library/Application Support/extmover/manifests/<entry-id>.json (written 2026-09-14 10:00:00 UTC)
+CHANGED src/lib.rs
+    src/lib.rs: content changed
+MISSING docs/old-notes.md
+UNEXPECTED scratch.txt
+FAILED: 118 files match; 1 changed, 1 missing, 1 unexpected
+```
+
+- **Exit codes** — `0` only when every node matches; `1` on any changed, missing, or unexpected node, an unreachable (unmounted) external copy, no stored manifest, or an untracked source.
+- **Manifests** live beside the registry in `~/Library/Application Support/extmover/manifests/<entry-id>.json` — not on the external disk, so the copy stays byte-identical to what the move verified. They are written once at move time (whichever entry point performs the move) or by `verify --baseline`, and never carry file content or xattr payloads — only hashes. `undo` and `restore` remove the entry but leave its manifest file behind; orphans are harmless and safe to delete.
+- **Entries without a manifest** — imported entries and anything moved by an older build — are reported as `UNVERIFIABLE` and always exit `1`, never a silent pass. The documented recovery is a baseline:
+  ```bash
+  extmover verify ~/Projects/BigLib --baseline
+  ```
+  `--baseline` hashes the external copy exactly as it stands right now and stores that as the entry's manifest (overwriting any earlier baseline). It is an explicit statement that the current state is the new reference — it cannot tell you whether the current state is still the original data.
+- **`--json`** prints the v1 envelope with `ok`, `verifiable`, `source`, `external_path`, `manifest_path`, `manifest_written_at`, `files_matched`, and the difference lists `changed` (`path` + `details`), `missing`, and `unexpected`. `verifiable: false` marks envelopes where no comparison happened at all (no stored manifest, untracked source); those always carry `ok: false`. Baseline runs add `baseline_written` and `files_hashed`.
+
 ---
 
 ## How it works
 
-`move` copies the source to the external disk with `rsync -aH` (directories) or `ditto` (files), verifies the size matches within 1%, renames the original to a `.pre-symlink-backup`, creates the symlink, then removes the backup. Any failure between rename and symlink creation rolls back automatically.
+`move` first runs the shared preflight (source readable, not already a symlink, destination free, external volume identity, free capacity) and refuses inadmissible moves before writing anything. It then copies the source to the external disk with `rsync -aH --extended-attributes` (directories) or `ditto` (files), then verifies the copy against a manifest of the original — relative paths, node kinds, SHA-256 content, logical sizes, permission modes, symlink targets, and macOS extended attributes — before anything destructive happens. Only if the manifests match is the original renamed to a `.pre-symlink-backup`, replaced with a symlink, and the backup removed. Any mismatch keeps the original byte-for-byte intact, discards only the destination copy, and reports the differences per path (bounded to the first 10, never file content).
 
-`restore` copies the external copy back via `rsync -aH` (directories) or `ditto` (files), verifies size, swaps the symlink for the restored directory, and (unless `--keep`) removes the external copy.
+`extmover undo` answers the question after a wrong move: *take me back*. It
+always targets the single latest move in the registry (no path argument) and
+runs the move pipeline in reverse: it copies the external copy back to the
+original location, verifies it against a manifest of the external original
+(content, sizes, permission modes, symlink targets, extended attributes),
+swaps the symlink for the restored copy, removes the external copy, and
+removes the entry — inside one registry transaction. `undo --dry-run` prints
+the reverse plan without writing anything; `undo --apply` (or bare `undo`,
+matching `move`/`restore`) performs it. Undo refuses — leaving everything
+exactly as it was — when a newer move has been registered, when the original
+location is no longer the symlink the move left behind, when the external
+copy is missing or unreadable, or when a move/restore/undo staging file
+shows another operation is in progress. Content edited through the symlink
+after the move travels home: the external copy is the live data, and the
+copy-back is still verified byte-for-byte.
+
+`restore` copies the external copy back via `rsync -aH --extended-attributes` (directories) or `ditto` (files), verifies it against a manifest of the external original before removing the symlink, swaps the symlink for the restored copy, and (unless `--keep`) removes the external copy. A failed verification leaves the symlink and the external copy untouched.
+
+Verification limits: extended attributes are compared on macOS only; xattrs on symlinks, ACLs, BSD file flags, and modification times are not verified; the system-managed attributes `com.apple.provenance` and `com.apple.decmpfs` are excluded from comparison; device/FIFO/socket entries are refused at verification if the copy cannot reproduce them.
 
 The registry stores the source path, external path, disk UUID, disk name, size, and move timestamp. Disk UUID is used by `repair` to re-link correctly when a volume remounts under a different path (e.g. macOS appends "1" to avoid name collisions).
 
@@ -97,7 +220,7 @@ The registry stores the source path, external path, disk UUID, disk name, size, 
 ~/Library/Application Support/extmover/registry.json
 ```
 
-Writes are atomic (temp file + `os.Rename`).
+All mutations go through a single registry transaction: an advisory lock (`registry.json.lock`) is held across reload → mutation → serialize → write of a unique temp file → `fsync` → atomic `os.Rename` → directory `fsync`. Concurrent writers (CLI, TUI, Finder Quick Action) therefore cannot overwrite each other's entries, and a crash leaves either the previous or the new registry intact — stale `registry.json.tmp-*` files are never read and are safe to delete.
 
 ---
 

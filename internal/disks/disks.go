@@ -12,12 +12,14 @@ import (
 	"syscall"
 )
 
+// Volume describes one mounted external disk. The JSON tags are part of the
+// v1 output contract (see internal/contract); snake_case is stable.
 type Volume struct {
-	UUID       string
-	Name       string
-	MountPoint string
-	FreeBytes  int64
-	TotalBytes int64
+	UUID       string `json:"uuid"`
+	Name       string `json:"name"`
+	MountPoint string `json:"mount_point"`
+	FreeBytes  int64  `json:"free_bytes"`
+	TotalBytes int64  `json:"total_bytes"`
 }
 
 func ListExternal() ([]Volume, error) {

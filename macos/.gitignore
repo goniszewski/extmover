@@ -1,0 +1,4 @@
+build/
+CLI/extmover
+*.xctest
+default.profraw

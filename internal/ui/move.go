@@ -42,16 +42,26 @@ type moveModel struct {
 	srcInput textinput.Model
 	diskList list.Model
 	vols     []disks.Volume
+	reg      *registry.Registry
 	selVol   *disks.Volume
 	srcPath  string
 	dstPath  string
-	progress progress.Model
-	spinner  spinner.Model
-	logs     []string
-	err      string
-	width    int
-	height   int
+	// plan carries the side-effect-free preflight computed while the user
+	// sits on the confirm step, so a low-space warning can be shown before
+	// the move starts; planPending marks a check still running.
+	plan        *mover.Plan
+	planPending bool
+	progress    progress.Model
+	spinner     spinner.Model
+	logs        []string
+	err         string
+	width       int
+	height      int
 }
+
+// movePlanMsg delivers the confirm-step preflight result. It is consumed by
+// the move screen only; it never triggers a move.
+type movePlanMsg struct{ plan mover.Plan }
 
 func newMoveModel(vols []disks.Volume, reg *registry.Registry) moveModel {
 	ti := textinput.New()
@@ -77,8 +87,34 @@ func newMoveModel(vols []disks.Volume, reg *registry.Registry) moveModel {
 		srcInput: ti,
 		diskList: l,
 		vols:     vols,
+		reg:      reg,
 		spinner:  sp,
 		progress: pr,
+	}
+}
+
+// confirmMove switches to the confirm step and kicks off the side-effect-
+// free preflight so the low-space warning is ready before the user commits.
+func (m *moveModel) confirmMove() tea.Cmd {
+	m.step = moveStepConfirm
+	m.plan = nil
+	m.planPending = true
+	return m.doPlanCheck()
+}
+
+// doPlanCheck runs mover.PlanMove off the UI thread. PlanMove never writes
+// anything; only its projected free space is displayed.
+func (m moveModel) doPlanCheck() tea.Cmd {
+	vol, src, dst := m.selVol, m.srcPath, m.dstPath
+	return func() tea.Msg {
+		if vol == nil {
+			return movePlanMsg{plan: mover.Plan{}}
+		}
+		return movePlanMsg{plan: mover.PlanMove(mover.PlanOptions{
+			Source:      src,
+			Destination: dst,
+			Volume:      *vol,
+		})}
 	}
 }
 
@@ -91,6 +127,13 @@ func (m *moveModel) resize(w, h int) {
 
 func (m moveModel) update(msg tea.Msg) (moveModel, tea.Cmd) {
 	var cmd tea.Cmd
+
+	if planMsg, ok := msg.(movePlanMsg); ok {
+		p := planMsg.plan
+		m.plan = &p
+		m.planPending = false
+		return m, nil
+	}
 
 	switch m.step {
 	case moveStepSource:
@@ -127,8 +170,7 @@ func (m moveModel) update(msg tea.Msg) (moveModel, tea.Cmd) {
 					v := m.vols[0]
 					m.selVol = &v
 					m.dstPath = defaultDest(m.srcPath, m.selVol.MountPoint)
-					m.step = moveStepConfirm
-					return m, nil
+					return m, m.confirmMove()
 				}
 				m.step = moveStepDisk
 				return m, nil
@@ -145,8 +187,7 @@ func (m moveModel) update(msg tea.Msg) (moveModel, tea.Cmd) {
 					v := item.vol
 					m.selVol = &v
 					m.dstPath = defaultDest(m.srcPath, m.selVol.MountPoint)
-					m.step = moveStepConfirm
-					return m, nil
+					return m, m.confirmMove()
 				}
 			}
 		}
@@ -212,7 +253,12 @@ func (m moveModel) view() string {
 		b.WriteString("  " + styleKey.Render("Source:      ") + m.srcPath + "\n")
 		b.WriteString("  " + styleKey.Render("Destination: ") + m.dstPath + "\n")
 		b.WriteString("  " + styleKey.Render("Disk:        ") + m.selVol.Name + "\n")
-		b.WriteString("\n  " + styleHelp.Render("enter to move • esc to cancel"))
+		if line, warn := moveLowSpaceWarning(m.plan, m.selVol, m.reg); warn {
+			b.WriteString("\n  " + styleWarn.Render(line) + "\n")
+			b.WriteString("\n  " + styleHelp.Render("enter to move anyway • esc to cancel"))
+		} else {
+			b.WriteString("\n  " + styleHelp.Render("enter to move • esc to cancel"))
+		}
 
 	case moveStepProgress:
 		b.WriteString("  " + m.spinner.View() + " Moving…\n\n")

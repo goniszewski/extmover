@@ -70,7 +70,7 @@ func (m importModel) doScan() tea.Cmd {
 	}
 }
 
-func (m importModel) update(msg tea.Msg, reg *registry.Registry) (importModel, tea.Cmd) {
+func (m importModel) update(msg tea.Msg) (importModel, tea.Cmd) {
 	var cmd tea.Cmd
 
 	switch m.step {
@@ -109,23 +109,21 @@ func (m importModel) update(msg tea.Msg, reg *registry.Registry) (importModel, t
 					m.checked[m.cursor] = !m.checked[m.cursor]
 				}
 			case key.Matches(msg, keys.Confirm):
-				count := 0
+				var selected []*registry.Entry
 				for i, c := range m.candidates {
 					if !m.checked[i] {
 						continue
 					}
-					e := &registry.Entry{
+					selected = append(selected, &registry.Entry{
 						Source:       c.Source,
 						ExternalPath: c.ExternalPath,
 						DiskUUID:     c.DiskUUID,
 						DiskName:     c.DiskName,
 						Imported:     true,
-					}
-					reg.Add(e)
-					count++
+					})
 				}
 				return m, func() tea.Msg {
-					return importCompleteMsg{count: count}
+					return importCompleteMsg{count: len(selected), entries: selected}
 				}
 			}
 		}

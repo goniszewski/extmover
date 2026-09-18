@@ -1,23 +1,37 @@
 package main
 
 import (
-	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"text/tabwriter"
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"extmover/internal/contract"
 	"extmover/internal/disks"
 	"extmover/internal/mover"
 	"extmover/internal/registry"
 	"extmover/internal/scanner"
+	"extmover/internal/status"
 	"extmover/internal/ui"
 )
+
+// Build metadata, stamped by the Makefile via
+// -ldflags "-X main.cliVersion=... -X main.buildCommit=...". Hand builds
+// keep truthful development values instead of pretending to be released.
+var (
+	cliVersion  = "dev"
+	buildCommit = "unknown"
+)
+
+// listExternal is a seam so tests can pin the mounted-volume list.
+var listExternal = disks.ListExternal
 
 func main() {
 	if len(os.Args) < 2 {
@@ -27,8 +41,14 @@ func main() {
 	switch os.Args[1] {
 	case "list":
 		cmdList(os.Args[2:])
+	case "status":
+		os.Exit(runStatus(os.Stdout, os.Args[2:]))
 	case "move":
-		cmdMove(os.Args[2:])
+		os.Exit(runMove(os.Stdout, os.Args[2:]))
+	case "undo":
+		os.Exit(runUndo(os.Stdout, os.Args[2:]))
+	case "verify":
+		os.Exit(runVerify(os.Stdout, os.Args[2:]))
 	case "restore":
 		cmdRestore(os.Args[2:])
 	case "repair":
@@ -39,6 +59,8 @@ func main() {
 		cmdDisks(os.Args[2:])
 	case "doctor":
 		cmdDoctor(os.Args[2:])
+	case "version":
+		cmdVersion(os.Args[2:])
 	case "service":
 		cmdService(os.Args[2:])
 	case "help", "--help", "-h":
@@ -59,7 +81,69 @@ func runTUI() {
 	}
 }
 
+// listPayload is the "list" command's part of the v1 JSON contract. The
+// entry objects keep the registry's snake_case keys unchanged.
+type listPayload struct {
+	Entries []*registry.Entry `json:"entries"`
+}
+
+// disksPayload is the "disks" command's part of the v1 JSON contract.
+type disksPayload struct {
+	Disks []disks.Volume `json:"disks"`
+}
+
+// versionPayload is the "version" command's part of the v1 JSON contract;
+// the contract version itself travels in the envelope's "v" field.
+type versionPayload struct {
+	CLIVersion  string `json:"cli_version"`
+	GoVersion   string `json:"go_version"`
+	Arch        string `json:"arch"`
+	BuildCommit string `json:"build_commit"`
+}
+
+// statusPayload is the "status" command's part of the v1 JSON contract: the
+// shared live read model (internal/status) plus per-status counts.
+type statusPayload struct {
+	Entries []status.Entry `json:"entries"`
+	Summary status.Summary `json:"summary"`
+}
+
+// movePayload is the "move" command's part of the v1 JSON contract. With
+// --dry-run it carries the side-effect-free plan; after an actual move it
+// records what was moved. Error carries a plan refusal or resolution
+// failure (unknown disk, no disks mounted); Admissible mirrors whether the
+// move may proceed / did proceed.
+type movePayload struct {
+	DryRun      bool          `json:"dry_run"`
+	Admissible  bool          `json:"admissible"`
+	Error       string        `json:"error,omitempty"`
+	Source      string        `json:"source,omitempty"`
+	Destination string        `json:"destination,omitempty"`
+	Disk        *disks.Volume `json:"disk,omitempty"`
+	Plan        *mover.Plan   `json:"plan,omitempty"`
+}
+
+// undoPayload is the "undo" command's part of the v1 JSON contract. It
+// mirrors movePayload: with --dry-run it carries the side-effect-free
+// reverse plan; after an actual undo it records what was reversed. Error
+// carries a plan refusal, a commit-time refusal (a newer move registered
+// while the copy ran, a target that changed mid-flight), or a resolution
+// failure.
+type undoPayload struct {
+	DryRun      bool            `json:"dry_run"`
+	Admissible  bool            `json:"admissible"`
+	Error       string          `json:"error,omitempty"`
+	EntryID     string          `json:"entry_id,omitempty"`
+	Source      string          `json:"source,omitempty"`
+	Destination string          `json:"destination,omitempty"`
+	Plan        *mover.UndoPlan `json:"plan,omitempty"`
+}
+
 func cmdList(args []string) {
+	runList(os.Stdout, args)
+}
+
+func runList(w io.Writer, args []string) {
 	fs := flag.NewFlagSet("list", flag.ExitOnError)
 	asJSON := fs.Bool("json", false, "output JSON")
 	fs.Parse(args)
@@ -68,15 +152,13 @@ func cmdList(args []string) {
 	die(err)
 
 	if *asJSON {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		die(enc.Encode(reg.Entries))
+		die(contract.Write(w, "list", listPayload{Entries: reg.Entries}))
 		return
 	}
 
-	vols, _ := disks.ListExternal()
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "SOURCE\tDISK\tSIZE\tSTATUS")
+	vols, _ := listExternal()
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "SOURCE\tDISK\tSIZE\tSTATUS")
 	for _, e := range reg.Entries {
 		status := "OK"
 		if _, err := os.Stat(e.ExternalPath); err != nil {
@@ -88,86 +170,301 @@ func cmdList(args []string) {
 				}
 			}
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", e.Source, e.DiskName, humanBytes(e.SizeBytes), status)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.Source, e.DiskName, humanBytes(e.SizeBytes), status)
 	}
-	w.Flush()
+	tw.Flush()
 }
 
-func cmdMove(args []string) {
-	source, toDisk, err := parseMoveArgs(args)
+// runStatus prints the shared live read model for every registry entry and
+// always exits 0 (unlike doctor, it is a read model, not a gate): the
+// per-entry status and summary carry the verdict.
+func runStatus(w io.Writer, args []string) int {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "usage: extmover status [--json]")
+		return 1
+	}
+
+	reg, err := registry.Load()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	vols, _ := listExternal()
+	entries, summary := status.EvaluateAll(reg, vols)
+
+	if *asJSON {
+		if err := contract.Write(w, "status", statusPayload{Entries: entries, Summary: summary}); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		return 0
+	}
+
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "STATUS\tSOURCE\tDISK\tMOUNTED")
+	for _, e := range entries {
+		mounted := "no"
+		if e.DiskMounted {
+			mounted = "yes"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.Status, e.Source, e.DiskName, mounted)
+		for _, warning := range e.Warnings {
+			fmt.Fprintf(tw, "  ! %s\n", warning)
+		}
+	}
+	tw.Flush()
+	return 0
+}
+
+// moveFlags carries the parsed `move` command line.
+type moveFlags struct {
+	source string
+	toDisk string
+	dryRun bool
+	asJSON bool
+}
+
+// runMove performs the move command and returns the process exit code.
+// Dry-run never writes: it resolves the destination exactly as the actual
+// move would and reports the shared preflight's verdict.
+func runMove(w io.Writer, args []string) int {
+	mf, err := parseMoveArgs(args)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprintln(os.Stderr, "usage: extmover move <source> [--to <disk>]")
-		os.Exit(1)
+		fmt.Fprintln(os.Stderr, "usage: extmover move <source> [--to <disk>] [--dry-run] [--json]")
+		return 1
 	}
-	src := expandHome(source)
+
+	src := expandHome(mf.source)
 	abs, err := filepath.Abs(src)
-	die(err)
-
-	vols, err := disks.ListExternal()
-	die(err)
-	if len(vols) == 0 {
-		die(fmt.Errorf("no external disks mounted"))
+	if err != nil {
+		return moveError(w, &mf, err)
 	}
 
-	var vol disks.Volume
-	if toDisk != "" {
-		found := false
-		for _, v := range vols {
-			if strings.EqualFold(v.Name, toDisk) || v.UUID == toDisk {
-				vol = v
-				found = true
-				break
-			}
-		}
-		if !found {
-			die(fmt.Errorf("disk %q not found", toDisk))
-		}
-	} else {
-		// use default or first
-		reg, _ := registry.Load()
-		if reg.DefaultDiskUUID != "" {
-			for _, v := range vols {
-				if v.UUID == reg.DefaultDiskUUID {
-					vol = v
-					break
-				}
-			}
-		}
-		if vol.MountPoint == "" {
-			vol = vols[0]
-		}
+	vols, err := listExternal()
+	if err != nil {
+		return moveError(w, &mf, err)
+	}
+	if len(vols) == 0 {
+		return moveError(w, &mf, fmt.Errorf("no external disks mounted"))
+	}
+
+	vol, err := selectMoveVolume(vols, mf.toDisk)
+	if err != nil {
+		return moveError(w, &mf, err)
 	}
 
 	dst := filepath.Join(vol.MountPoint, "extmover", filepath.Base(abs))
-	fmt.Printf("Moving %s → %s\n", abs, dst)
 
+	if mf.dryRun {
+		return runMoveDryRun(w, mf, abs, dst, vol)
+	}
+
+	if !mf.asJSON {
+		fmt.Fprintf(w, "Moving %s → %s\n", abs, dst)
+	}
+
+	// Destination low-space warning: informational only. It is emitted from
+	// the shared preflight plan right before the first write, on stderr so
+	// the JSON envelope on stdout stays parseable. The move itself is
+	// unaffected; the hard capacity refusal lives in the plan.
+	reg, _ := registry.Load()
+	warnVol := vol
 	entry, err := mover.Move(mover.MoveOptions{
 		Source:      abs,
 		Destination: dst,
 		DiskUUID:    vol.UUID,
 		DiskName:    vol.Name,
-		ProgressFn:  func(line string) { fmt.Println(line) },
+		ProgressFn: func(line string) {
+			if !mf.asJSON {
+				fmt.Fprintln(w, line)
+			}
+		},
+		OnPlan: func(plan mover.Plan) {
+			if line, warn := lowSpaceMoveWarning(reg, &warnVol, plan); warn {
+				fmt.Fprintln(os.Stderr, "warning: "+line)
+			}
+		},
 	})
-	die(err)
+	if err != nil {
+		return moveError(w, &mf, err)
+	}
 
-	reg, err := registry.Load()
-	die(err)
-	reg.Add(entry)
-	die(registry.Save(reg))
-	fmt.Println("Done. Registry updated.")
+	_, err = registry.Mutate(func(r *registry.Registry) error {
+		r.AddIfNew(entry)
+		return nil
+	})
+	if err != nil {
+		return moveError(w, &mf, err)
+	}
+
+	if mf.asJSON {
+		v := vol
+		if err := contract.Write(w, "move", movePayload{
+			DryRun:      false,
+			Admissible:  true,
+			Source:      entry.Source,
+			Destination: entry.ExternalPath,
+			Disk:        &v,
+		}); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		return 0
+	}
+	fmt.Fprintln(w, "Done. Registry updated.")
+	return 0
 }
 
-func parseMoveArgs(args []string) (source, toDisk string, err error) {
+// lowSpaceMoveWarning renders the CLI's pre-move low-space warning: the
+// projected free space after this move, against the destination volume's
+// configured threshold. Disabled volumes and healthy projections produce no
+// warning. The warning is informational — it never refuses the move; the
+// plan's own volume_capacity check is the refusal path.
+func lowSpaceMoveWarning(reg *registry.Registry, vol *disks.Volume, plan mover.Plan) (string, bool) {
+	if vol == nil {
+		return "", false
+	}
+	t := reg.EffectiveLowSpace(vol.UUID)
+	if t.Disabled {
+		return "", false
+	}
+	projected := disks.ProjectedFree(vol, plan.LogicalBytes)
+	if projected >= t.Bytes {
+		return "", false
+	}
+	return fmt.Sprintf("low space on %s: ~%s free after this move, below the %s warning threshold",
+		vol.Name, humanBytes(projected), humanBytes(t.Bytes)), true
+}
+
+// runMoveDryRun plans the move without performing any part of it and
+// returns 1 when the plan is inadmissible (the JSON envelope is still
+// written first, so callers always get the full verdict).
+func runMoveDryRun(w io.Writer, mf moveFlags, abs, dst string, vol disks.Volume) int {
+	plan := mover.PlanMove(mover.PlanOptions{Source: abs, Destination: dst, Volume: vol})
+	v := vol
+	payload := movePayload{
+		DryRun:      true,
+		Admissible:  plan.Admissible,
+		Source:      abs,
+		Destination: dst,
+		Disk:        &v,
+		Plan:        &plan,
+	}
+	if mf.asJSON {
+		if err := contract.Write(w, "move", payload); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+	} else {
+		writeMovePlanText(w, payload)
+	}
+	if !plan.Admissible {
+		fmt.Fprintln(os.Stderr, "move: plan is not admissible")
+		return 1
+	}
+	return 0
+}
+
+// moveError reports a move failure and returns exit code 1: as an
+// error-member envelope in JSON mode, or the historic "error:" line on
+// stderr otherwise. A preflight refusal carries the full failed plan in the
+// envelope.
+func moveError(w io.Writer, mf *moveFlags, err error) int {
+	if mf.asJSON {
+		payload := movePayload{
+			DryRun:     mf.dryRun,
+			Admissible: false,
+			Error:      err.Error(),
+			Source:     mf.source,
+		}
+		var pe *mover.PlanError
+		if errors.As(err, &pe) {
+			plan := pe.Plan
+			payload.Source = plan.Source
+			payload.Destination = plan.Destination
+			payload.Plan = &plan
+		}
+		if writeErr := contract.Write(w, "move", payload); writeErr != nil {
+			fmt.Fprintln(os.Stderr, "error:", writeErr)
+		}
+		return 1
+	}
+	fmt.Fprintln(os.Stderr, "error:", err)
+	return 1
+}
+
+func writeMovePlanText(w io.Writer, p movePayload) {
+	fmt.Fprintf(w, "Move plan (dry run, nothing written)\n")
+	fmt.Fprintf(w, "  source:       %s\n", p.Source)
+	fmt.Fprintf(w, "  destination:  %s\n", p.Destination)
+	fmt.Fprintf(w, "  disk:         %s (%s)\n", p.Disk.Name, p.Disk.MountPoint)
+	fmt.Fprintf(w, "  logical size: %s in %d files, %d dirs, %d symlinks\n",
+		humanBytes(p.Plan.LogicalBytes), p.Plan.FileCount, p.Plan.DirCount, p.Plan.SymlinkCount)
+	fmt.Fprintf(w, "  admissible:   %v\n", p.Plan.Admissible)
+	for _, c := range p.Plan.Checks {
+		mark := "ok  "
+		if !c.OK {
+			mark = "FAIL"
+		}
+		line := fmt.Sprintf("  [%s] %s", mark, c.Name)
+		if c.Detail != "" {
+			line += ": " + c.Detail
+		}
+		fmt.Fprintln(w, line)
+	}
+	for _, warning := range p.Plan.Warnings {
+		fmt.Fprintf(w, "  warning: %s\n", warning)
+	}
+}
+
+// selectMoveVolume resolves the destination volume: an explicit --to (name
+// or UUID, case-insensitive name), else the registry default, else the
+// first mounted external.
+func selectMoveVolume(vols []disks.Volume, toDisk string) (disks.Volume, error) {
+	if toDisk != "" {
+		for _, v := range vols {
+			if strings.EqualFold(v.Name, toDisk) || v.UUID == toDisk {
+				return v, nil
+			}
+		}
+		return disks.Volume{}, fmt.Errorf("disk %q not found", toDisk)
+	}
+	reg, _ := registry.Load()
+	if reg.DefaultDiskUUID != "" {
+		for _, v := range vols {
+			if v.UUID == reg.DefaultDiskUUID {
+				return v, nil
+			}
+		}
+	}
+	return vols[0], nil
+}
+
+func parseMoveArgs(args []string) (moveFlags, error) {
+	var mf moveFlags
 	fs := flag.NewFlagSet("move", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&toDisk, "to", "", "disk name or UUID")
+	fs.StringVar(&mf.toDisk, "to", "", "disk name or UUID")
+	fs.BoolVar(&mf.dryRun, "dry-run", false, "plan the move without performing it")
+	fs.BoolVar(&mf.asJSON, "json", false, "output JSON")
 
-	// The standard flag package stops at the first positional argument. Extract
-	// the supported flag so both `move --to Disk source` and the documented
-	// `move source --to Disk` form work.
+	// The standard flag package stops at the first positional argument.
+	// Extract the supported flags so both `move --to Disk source` and the
+	// documented `move source --to Disk` form work.
 	var flagArgs, positionals []string
-	seenTo := false
+	seen := map[string]bool{}
+	seenFlag := func(name string) error {
+		if seen[name] {
+			return fmt.Errorf("option --%s specified more than once", name)
+		}
+		seen[name] = true
+		return nil
+	}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
@@ -175,38 +472,481 @@ func parseMoveArgs(args []string) (source, toDisk string, err error) {
 			positionals = append(positionals, args[i+1:]...)
 			i = len(args)
 		case arg == "--to" || arg == "-to":
-			if seenTo {
-				return "", "", fmt.Errorf("option --to specified more than once")
+			if err := seenFlag("to"); err != nil {
+				return mf, err
 			}
 			if i+1 >= len(args) {
-				return "", "", fmt.Errorf("missing value for %s", arg)
+				return mf, fmt.Errorf("missing value for %s", arg)
 			}
-			seenTo = true
 			flagArgs = append(flagArgs, arg, args[i+1])
 			i++
 		case strings.HasPrefix(arg, "--to=") || strings.HasPrefix(arg, "-to="):
-			if seenTo {
-				return "", "", fmt.Errorf("option --to specified more than once")
+			if err := seenFlag("to"); err != nil {
+				return mf, err
 			}
-			seenTo = true
 			flagArgs = append(flagArgs, arg)
+		case arg == "--dry-run" || arg == "-dry-run" || arg == "--json" || arg == "-json" ||
+			strings.HasPrefix(arg, "--dry-run=") || strings.HasPrefix(arg, "-dry-run=") ||
+			strings.HasPrefix(arg, "--json=") || strings.HasPrefix(arg, "-json="):
+			name := strings.TrimLeft(arg, "-")
+			if err := seenFlag(name); err != nil {
+				return mf, err
+			}
+			flagArgs = append(flagArgs, "--"+name)
 		case strings.HasPrefix(arg, "-"):
-			return "", "", fmt.Errorf("unknown option %q", arg)
+			return mf, fmt.Errorf("unknown option %q", arg)
 		default:
 			positionals = append(positionals, arg)
 		}
 	}
 
 	if err := fs.Parse(flagArgs); err != nil {
-		return "", "", err
+		return mf, err
 	}
 	if len(positionals) == 0 {
-		return "", "", fmt.Errorf("missing source")
+		return mf, fmt.Errorf("missing source")
 	}
 	if len(positionals) > 1 {
-		return "", "", fmt.Errorf("expected one source, got %d", len(positionals))
+		return mf, fmt.Errorf("expected one source, got %d", len(positionals))
 	}
-	return positionals[0], toDisk, nil
+	mf.source = positionals[0]
+	return mf, nil
+}
+
+// undoFlags carries the parsed `undo` command line. Undo takes no path
+// argument: it always targets the single latest move in the registry.
+type undoFlags struct {
+	dryRun bool
+	apply  bool
+	asJSON bool
+}
+
+// runUndo reverses the most recent completed move and returns the process
+// exit code. --dry-run plans without writing; --apply (or no flag, matching
+// move/restore) performs it.
+func runUndo(w io.Writer, args []string) int {
+	uf, err := parseUndoArgs(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "usage: extmover undo [--dry-run|--apply] [--json]")
+		return 1
+	}
+
+	reg, err := registry.Load()
+	if err != nil {
+		return undoError(w, &uf, nil, err)
+	}
+
+	e := reg.Latest()
+	if e == nil {
+		if uf.asJSON {
+			if err := contract.Write(w, "undo", undoPayload{DryRun: uf.dryRun, Admissible: false,
+				Error: "no tracked moves to undo"}); err != nil {
+				fmt.Fprintln(os.Stderr, "error:", err)
+				return 1
+			}
+			return 0
+		}
+		fmt.Fprintln(w, "Nothing to undo: the registry has no tracked moves.")
+		return 0
+	}
+
+	plan := mover.PlanUndo(reg, e)
+	if uf.dryRun {
+		return runUndoDryRun(w, uf, e, plan)
+	}
+	if !plan.Admissible {
+		return undoError(w, &uf, e, &mover.UndoPlanError{Plan: plan})
+	}
+
+	if !uf.asJSON {
+		fmt.Fprintf(w, "Undoing move %s ← %s\n", e.Source, e.ExternalPath)
+	}
+
+	if err := mover.Undo(mover.UndoOptions{
+		Entry: e,
+		ProgressFn: func(line string) {
+			if !uf.asJSON {
+				fmt.Fprintln(w, line)
+			}
+		},
+	}); err != nil {
+		return undoError(w, &uf, e, err)
+	}
+
+	if uf.asJSON {
+		if err := contract.Write(w, "undo", undoPayload{
+			DryRun:      false,
+			Admissible:  true,
+			EntryID:     e.ID,
+			Source:      e.Source,
+			Destination: e.ExternalPath,
+		}); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		return 0
+	}
+	fmt.Fprintln(w, "Undone. Registry updated.")
+	return 0
+}
+
+// runUndoDryRun prints the reverse plan without performing any part of the
+// undo; an inadmissible plan exits 1 (the envelope is still written first,
+// so callers always get the full verdict).
+func runUndoDryRun(w io.Writer, uf undoFlags, e *registry.Entry, plan mover.UndoPlan) int {
+	payload := undoPayload{
+		DryRun:      true,
+		Admissible:  plan.Admissible,
+		EntryID:     e.ID,
+		Source:      plan.Source,
+		Destination: plan.Destination,
+		Plan:        &plan,
+	}
+	if uf.asJSON {
+		if err := contract.Write(w, "undo", payload); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+	} else {
+		writeUndoPlanText(w, payload)
+	}
+	if !plan.Admissible {
+		fmt.Fprintln(os.Stderr, "undo: plan is not admissible")
+		return 1
+	}
+	return 0
+}
+
+// undoError reports an undo failure and returns exit code 1: as an
+// error-member envelope in JSON mode, or the historic "error:" line on
+// stderr otherwise. A preflight refusal carries the full reverse plan in
+// the envelope.
+func undoError(w io.Writer, uf *undoFlags, e *registry.Entry, err error) int {
+	if uf.asJSON {
+		payload := undoPayload{
+			DryRun:     uf.dryRun,
+			Admissible: false,
+			Error:      err.Error(),
+		}
+		if e != nil {
+			payload.EntryID = e.ID
+			payload.Source = e.Source
+			payload.Destination = e.ExternalPath
+		}
+		var pe *mover.UndoPlanError
+		if errors.As(err, &pe) {
+			plan := pe.Plan
+			payload.Source = plan.Source
+			payload.Destination = plan.Destination
+			payload.Plan = &plan
+		}
+		if writeErr := contract.Write(w, "undo", payload); writeErr != nil {
+			fmt.Fprintln(os.Stderr, "error:", writeErr)
+		}
+		return 1
+	}
+	fmt.Fprintln(os.Stderr, "error:", err)
+	return 1
+}
+
+func writeUndoPlanText(w io.Writer, p undoPayload) {
+	fmt.Fprintf(w, "Undo plan (dry run, nothing written)\n")
+	fmt.Fprintf(w, "  original:     %s\n", p.Source)
+	fmt.Fprintf(w, "  external:     %s\n", p.Destination)
+	fmt.Fprintf(w, "  logical size: %s in %d files, %d dirs, %d symlinks\n",
+		humanBytes(p.Plan.LogicalBytes), p.Plan.FileCount, p.Plan.DirCount, p.Plan.SymlinkCount)
+	fmt.Fprintf(w, "  admissible:   %v\n", p.Plan.Admissible)
+	for _, c := range p.Plan.Checks {
+		mark := "ok  "
+		if !c.OK {
+			mark = "FAIL"
+		}
+		line := fmt.Sprintf("  [%s] %s", mark, c.Name)
+		if c.Detail != "" {
+			line += ": " + c.Detail
+		}
+		fmt.Fprintln(w, line)
+	}
+	for _, warning := range p.Plan.Warnings {
+		fmt.Fprintf(w, "  warning: %s\n", warning)
+	}
+}
+
+func parseUndoArgs(args []string) (undoFlags, error) {
+	var uf undoFlags
+	fs := flag.NewFlagSet("undo", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.BoolVar(&uf.dryRun, "dry-run", false, "plan the undo without performing it")
+	fs.BoolVar(&uf.apply, "apply", false, "perform the undo (the default without --dry-run)")
+	fs.BoolVar(&uf.asJSON, "json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return uf, err
+	}
+	if fs.NArg() > 0 {
+		return uf, fmt.Errorf("undo takes no path argument: it always reverses the latest move")
+	}
+	if uf.dryRun && uf.apply {
+		return uf, fmt.Errorf("--dry-run and --apply are mutually exclusive")
+	}
+	return uf, nil
+}
+
+// verifyFlags carries the parsed `verify` command line.
+type verifyFlags struct {
+	source   string
+	baseline bool
+	asJSON   bool
+}
+
+// verifyPayload is the `verify` command's part of the v1 JSON contract. It
+// embeds the shared verify result (internal/mover) plus command-level
+// fields. `verifiable` is false when no manifest comparison happened at
+// all — an entry with no stored manifest, or a source that is not tracked —
+// and such envelopes always carry ok=false and a non-zero exit.
+type verifyPayload struct {
+	mover.VerifyResult
+	BaselineWritten bool   `json:"baseline_written,omitempty"`
+	FilesHashed     int    `json:"files_hashed,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
+// runVerify compares an entry's external copy against the manifest persisted
+// at move time and returns the process exit code: 0 only when every node
+// matches. --baseline writes the external copy's current state as the
+// entry's manifest (the documented way to give pre-manifest entries a
+// baseline); it never reports on integrity.
+func runVerify(w io.Writer, args []string) int {
+	vf, err := parseVerifyArgs(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "usage: extmover verify <source> [--baseline] [--json]")
+		return 1
+	}
+
+	src := expandHome(vf.source)
+	abs, err := filepath.Abs(src)
+	if err != nil {
+		return verifyError(w, vf, newVerifyErrorPayload(err, vf.source, ""))
+	}
+
+	reg, err := registry.Load()
+	if err != nil {
+		return verifyError(w, vf, newVerifyErrorPayload(err, abs, ""))
+	}
+	e := reg.FindBySource(abs)
+	if e == nil {
+		return verifyError(w, vf, newVerifyErrorPayload(
+			fmt.Errorf("no registry entry for %s", abs), abs, ""))
+	}
+
+	if vf.baseline {
+		return runVerifyBaseline(w, vf, e)
+	}
+
+	res, err := mover.VerifyEntry(e)
+	if err != nil {
+		if errors.Is(err, mover.ErrNoStoredManifest) {
+			// Unverifiable — reported as a failure, never as a pass. The
+			// error string already carries the --baseline hint.
+			payload := verifyPayload{Error: err.Error()}
+			payload.VerifyResult = mover.VerifyResult{
+				OK:           false,
+				Verifiable:   false,
+				Source:       e.Source,
+				ExternalPath: e.ExternalPath,
+			}
+			if vf.asJSON {
+				if writeErr := contract.Write(w, "verify", payload); writeErr != nil {
+					fmt.Fprintln(os.Stderr, "error:", writeErr)
+				}
+				return 1
+			}
+			fmt.Fprintf(w, "UNVERIFIABLE %s\n", e.Source)
+			fmt.Fprintf(w, "  external: %s\n", e.ExternalPath)
+			fmt.Fprintf(w, "  %v\n", err)
+			return 1
+		}
+		payload := verifyPayload{Error: err.Error()}
+		payload.VerifyResult = res
+		return verifyError(w, vf, payload)
+	}
+
+	if vf.asJSON {
+		if err := contract.Write(w, "verify", verifyPayload{VerifyResult: res}); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+	} else {
+		writeVerifyText(w, res)
+	}
+	if !res.OK {
+		fmt.Fprintf(os.Stderr, "verify: external copy does not match its manifest (%d changed, %d missing, %d unexpected)\n",
+			len(res.Changed), len(res.Missing), len(res.Unexpected))
+		return 1
+	}
+	return 0
+}
+
+// runVerifyBaseline writes a manifest of the external copy as it stands now
+// and reports the baseline, not an integrity verdict.
+func runVerifyBaseline(w io.Writer, vf verifyFlags, e *registry.Entry) int {
+	stored, err := mover.WriteBaselineManifest(e)
+	if err != nil {
+		return verifyError(w, vf, newVerifyErrorPayload(err, e.Source, e.ExternalPath))
+	}
+	if vf.asJSON {
+		payload := verifyPayload{
+			BaselineWritten: true,
+			FilesHashed:     countStoredFiles(stored),
+		}
+		payload.VerifyResult = mover.VerifyResult{
+			OK:           true,
+			Verifiable:   true,
+			Source:       stored.Source,
+			ExternalPath: stored.ExternalPath,
+			ManifestPath: mover.ManifestPath(stored.EntryID),
+			ManifestAt:   &stored.CreatedAt,
+		}
+		if err := contract.Write(w, "verify", payload); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		return 0
+	}
+	fmt.Fprintf(w, "Baseline written: %s\n", mover.ManifestPath(stored.EntryID))
+	n := countStoredFiles(stored)
+	fmt.Fprintf(w, "  hashed %d file%s from %s\n", n, plural(n), stored.ExternalPath)
+	fmt.Fprintln(w, "Future `extmover verify <source>` runs compare against this baseline.")
+	return 0
+}
+
+// plural returns the plural suffix for a count of files.
+func plural(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "s"
+}
+
+// countStoredFiles counts the regular-file entries of a stored manifest.
+func countStoredFiles(stored mover.StoredManifest) int {
+	n := 0
+	for _, me := range stored.Entries {
+		if me.Kind == "file" {
+			n++
+		}
+	}
+	return n
+}
+
+// newVerifyErrorPayload builds the payload for a verify that failed before
+// any comparison could happen.
+func newVerifyErrorPayload(err error, source, externalPath string) verifyPayload {
+	p := verifyPayload{Error: err.Error()}
+	p.VerifyResult = mover.VerifyResult{OK: false, Source: source, ExternalPath: externalPath}
+	return p
+}
+
+// verifyError reports a verify failure and returns exit code 1: as an
+// error-member envelope in JSON mode, or the historic "error:" line on
+// stderr otherwise.
+func verifyError(w io.Writer, vf verifyFlags, payload verifyPayload) int {
+	if payload.Error == "" {
+		payload.Error = "verify failed"
+	}
+	payload.OK = false
+	if vf.asJSON {
+		if writeErr := contract.Write(w, "verify", payload); writeErr != nil {
+			fmt.Fprintln(os.Stderr, "error:", writeErr)
+		}
+		return 1
+	}
+	fmt.Fprintln(os.Stderr, "error:", payload.Error)
+	return 1
+}
+
+// writeVerifyText renders the per-file verdict: every changed, missing and
+// unexpected path is named, not just a total.
+func writeVerifyText(w io.Writer, res mover.VerifyResult) {
+	fmt.Fprintf(w, "Verify %s\n", res.Source)
+	fmt.Fprintf(w, "  external: %s\n", res.ExternalPath)
+	if res.ManifestAt != nil {
+		fmt.Fprintf(w, "  manifest: %s (written %s)\n", res.ManifestPath, res.ManifestAt.UTC().Format("2006-01-02 15:04:05 MST"))
+	}
+	for _, d := range res.Changed {
+		fmt.Fprintf(w, "CHANGED %s\n", d.Path)
+		for _, detail := range d.Details {
+			fmt.Fprintf(w, "    %s\n", detail)
+		}
+	}
+	for _, p := range res.Missing {
+		fmt.Fprintf(w, "MISSING %s\n", p)
+	}
+	for _, p := range res.Unexpected {
+		fmt.Fprintf(w, "UNEXPECTED %s\n", p)
+	}
+	if res.OK {
+		fmt.Fprintf(w, "OK: %d files match the manifest\n", res.FilesMatched)
+		return
+	}
+	fmt.Fprintf(w, "FAILED: %d files match; %d changed, %d missing, %d unexpected\n",
+		res.FilesMatched, len(res.Changed), len(res.Missing), len(res.Unexpected))
+}
+
+// parseVerifyArgs accepts --json/--baseline before or after the source
+// path, mirroring the move command's flag handling.
+func parseVerifyArgs(args []string) (verifyFlags, error) {
+	var vf verifyFlags
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.BoolVar(&vf.baseline, "baseline", false, "record the external copy's current state as this entry's manifest")
+	fs.BoolVar(&vf.asJSON, "json", false, "output JSON")
+
+	// The standard flag package stops at the first positional argument;
+	// extract the supported flags so `verify --json <src>` and the
+	// documented `verify <src> --json` form both work.
+	var flagArgs, positionals []string
+	seen := map[string]bool{}
+	seenFlag := func(name string) error {
+		if seen[name] {
+			return fmt.Errorf("option --%s specified more than once", name)
+		}
+		seen[name] = true
+		return nil
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			positionals = append(positionals, args[i+1:]...)
+			i = len(args)
+		case arg == "--baseline" || arg == "-baseline" || arg == "--json" || arg == "-json" ||
+			strings.HasPrefix(arg, "--baseline=") || strings.HasPrefix(arg, "-baseline=") ||
+			strings.HasPrefix(arg, "--json=") || strings.HasPrefix(arg, "-json="):
+			name := strings.TrimLeft(arg, "-")
+			if err := seenFlag(name); err != nil {
+				return vf, err
+			}
+			flagArgs = append(flagArgs, "--"+name)
+		case strings.HasPrefix(arg, "-"):
+			return vf, fmt.Errorf("unknown option %q", arg)
+		default:
+			positionals = append(positionals, arg)
+		}
+	}
+
+	if err := fs.Parse(flagArgs); err != nil {
+		return vf, err
+	}
+	if len(positionals) == 0 {
+		return vf, fmt.Errorf("missing source")
+	}
+	if len(positionals) > 1 {
+		return vf, fmt.Errorf("expected one source, got %d", len(positionals))
+	}
+	vf.source = positionals[0]
+	return vf, nil
 }
 
 func cmdRestore(args []string) {
@@ -231,8 +971,13 @@ func cmdRestore(args []string) {
 		KeepCopy:   *keep,
 		ProgressFn: func(line string) { fmt.Println(line) },
 	}))
-	reg.Remove(e.ID)
-	die(registry.Save(reg))
+	// Only the removal is transactional: the restore copy itself can take
+	// minutes and must not hold the registry lock.
+	_, err = registry.Mutate(func(r *registry.Registry) error {
+		r.Remove(e.ID)
+		return nil
+	})
+	die(err)
 	fmt.Println("Restored.")
 }
 
@@ -242,23 +987,23 @@ func cmdRepair(args []string) {
 		os.Exit(1)
 	}
 	abs, _ := filepath.Abs(expandHome(args[0]))
-	reg, err := registry.Load()
-	die(err)
-	e := reg.FindBySource(abs)
-	if e == nil {
-		die(fmt.Errorf("no registry entry for %s", abs))
-	}
-	vols, _ := disks.ListExternal()
-	// find current mount point for the disk
-	var mountPoint string
-	for _, v := range vols {
-		if v.UUID == e.DiskUUID {
-			mountPoint = v.MountPoint
-			break
+	_, err := registry.Mutate(func(r *registry.Registry) error {
+		e := r.FindBySource(abs)
+		if e == nil {
+			return fmt.Errorf("no registry entry for %s", abs)
 		}
-	}
-	die(mover.Repair(e, mountPoint))
-	die(registry.Save(reg))
+		vols, _ := disks.ListExternal()
+		// find current mount point for the disk
+		var mountPoint string
+		for _, v := range vols {
+			if v.UUID == e.DiskUUID {
+				mountPoint = v.MountPoint
+				break
+			}
+		}
+		return mover.Repair(e, mountPoint)
+	})
+	die(err)
 	fmt.Println("Repaired.")
 }
 
@@ -277,39 +1022,71 @@ func cmdImport(args []string) {
 		fmt.Println("No unregistered external symlinks found.")
 		return
 	}
+	_, err = registry.Mutate(func(r *registry.Registry) error {
+		for _, c := range candidates {
+			r.AddIfNew(&registry.Entry{
+				Source:       c.Source,
+				ExternalPath: c.ExternalPath,
+				DiskUUID:     c.DiskUUID,
+				DiskName:     c.DiskName,
+				Imported:     true,
+			})
+		}
+		return nil
+	})
+	die(err)
 	for _, c := range candidates {
-		reg.Add(&registry.Entry{
-			Source:       c.Source,
-			ExternalPath: c.ExternalPath,
-			DiskUUID:     c.DiskUUID,
-			DiskName:     c.DiskName,
-			Imported:     true,
-		})
 		fmt.Printf("Imported: %s\n", c.Source)
 	}
-	die(registry.Save(reg))
 	fmt.Printf("Imported %d entries.\n", len(candidates))
 }
 
 func cmdDisks(args []string) {
+	runDisks(os.Stdout, args)
+}
+
+func runDisks(w io.Writer, args []string) {
 	fs := flag.NewFlagSet("disks", flag.ExitOnError)
 	asJSON := fs.Bool("json", false, "output JSON")
 	fs.Parse(args)
 
-	vols, err := disks.ListExternal()
+	vols, err := listExternal()
 	die(err)
 	if *asJSON {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		die(enc.Encode(vols))
+		die(contract.Write(w, "disks", disksPayload{Disks: vols}))
 		return
 	}
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tMOUNT\tFREE\tTOTAL")
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tMOUNT\tFREE\tTOTAL")
 	for _, v := range vols {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", v.Name, v.MountPoint, humanBytes(v.FreeBytes), humanBytes(v.TotalBytes))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", v.Name, v.MountPoint, humanBytes(v.FreeBytes), humanBytes(v.TotalBytes))
 	}
-	w.Flush()
+	tw.Flush()
+}
+
+func cmdVersion(args []string) {
+	runVersion(os.Stdout, args)
+}
+
+func runVersion(w io.Writer, args []string) {
+	fs := flag.NewFlagSet("version", flag.ExitOnError)
+	asJSON := fs.Bool("json", false, "output JSON")
+	fs.Parse(args)
+
+	p := versionPayload{
+		CLIVersion:  cliVersion,
+		GoVersion:   runtime.Version(),
+		Arch:        runtime.GOARCH,
+		BuildCommit: buildCommit,
+	}
+	if *asJSON {
+		die(contract.Write(w, "version", p))
+		return
+	}
+	fmt.Fprintf(w, "extmover %s (contract v%d)\n", p.CLIVersion, contract.Version)
+	fmt.Fprintf(w, "  commit: %s\n", p.BuildCommit)
+	fmt.Fprintf(w, "  go:     %s\n", p.GoVersion)
+	fmt.Fprintf(w, "  arch:   %s\n", p.Arch)
 }
 
 func cmdDoctor(args []string) {
@@ -475,20 +1252,34 @@ func uninstallFinderService() error {
 	return nil
 }
 
-func printUsage() {
-	fmt.Print(`extmover — track files moved to external disks via symlinks
+// usageText is the `help` output. It is a variable-shaped constant so tests
+// can pin that every command is listed.
+const usageText = `extmover — track files moved to external disks via symlinks
 
 Usage:
   extmover                    open TUI
   extmover list [--json]      list tracked entries
-  extmover move <src> [--to <disk>]  move to external
+  extmover status [--json]    live state of every entry (ok/offline/broken_*)
+  extmover move <src> [--to <disk>] [--dry-run] [--json]
+                              plan (--dry-run) or perform a move
+  extmover undo [--dry-run|--apply] [--json]
+                              reverse the most recent move (no path: it
+                              always targets the single latest move)
+  extmover verify <src> [--baseline] [--json]
+                              compare the external copy with its SHA-256
+                              manifest (non-zero exit on any difference);
+                              --baseline records the copy as it stands now
   extmover restore <src> [--keep]    restore to original
   extmover repair <src>       fix broken symlink
   extmover import [<root>...] scan for existing symlinks
   extmover disks [--json]     list external disks
   extmover doctor             verify all entries
+  extmover version [--json]   show build and JSON contract version
   extmover service install|uninstall  manage Finder Quick Action
-`)
+`
+
+func printUsage() {
+	fmt.Print(usageText)
 }
 
 func die(err error) {

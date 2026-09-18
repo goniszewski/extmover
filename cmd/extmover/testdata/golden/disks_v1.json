@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "cmd": "disks",
+  "generated_at": "2026-09-11T08:30:00Z",
+  "disks": [
+    {
+      "uuid": "FD417272-B91F-4A56-9AA8-39F5BB8CC871",
+      "name": "mac_mini_ext",
+      "mount_point": "/Volumes/mac_mini_ext",
+      "free_bytes": 123456789012,
+      "total_bytes": 2000398934016
+    },
+    {
+      "uuid": "11111111-2222-3333-4444-555555555555",
+      "name": "Backup",
+      "mount_point": "/Volumes/Backup",
+      "free_bytes": 4096,
+      "total_bytes": 8192
+    }
+  ]
+}

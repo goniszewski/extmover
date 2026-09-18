@@ -195,6 +195,18 @@ func (m listModel) update(msg tea.Msg) (listModel, tea.Cmd) {
 				entry := e
 				return m, func() tea.Msg { return repairDoneMsg{err: doRepair(entry)} }
 			}
+		case key.Matches(msg, keys.RevealSource):
+			return m, runActionCmd(actRevealSource, m.selectedEntry())
+		case key.Matches(msg, keys.RevealDest):
+			return m, runActionCmd(actRevealDest, m.selectedEntry())
+		case key.Matches(msg, keys.OpenDest):
+			return m, runActionCmd(actOpenDest, m.selectedEntry())
+		case key.Matches(msg, keys.CopySource):
+			return m, runActionCmd(actCopySource, m.selectedEntry())
+		case key.Matches(msg, keys.CopyDest):
+			return m, runActionCmd(actCopyDest, m.selectedEntry())
+		case key.Matches(msg, keys.OpenVolume):
+			return m, runActionCmd(actOpenVolume, m.selectedEntry())
 		}
 	}
 
@@ -259,15 +271,25 @@ func humanAge(t time.Time) string {
 }
 
 func doRepair(e *registry.Entry) error {
-	vols, _ := disks.ListExternal()
-	var mountPoint string
-	for _, v := range vols {
-		if v.UUID == e.DiskUUID {
-			mountPoint = v.MountPoint
-			break
+	// The whole repair is one transaction: mover.Repair rewrites the entry's
+	// external path in place and the mutated registry is persisted under the
+	// same lock, so a concurrent writer cannot undo the repair.
+	_, err := registry.Mutate(func(r *registry.Registry) error {
+		cur := r.FindByID(e.ID)
+		if cur == nil {
+			return fmt.Errorf("entry no longer in registry: %s", e.Source)
 		}
-	}
-	return mover.Repair(e, mountPoint)
+		vols, _ := disks.ListExternal()
+		var mountPoint string
+		for _, v := range vols {
+			if v.UUID == cur.DiskUUID {
+				mountPoint = v.MountPoint
+				break
+			}
+		}
+		return mover.Repair(cur, mountPoint)
+	})
+	return err
 }
 
 func shortenVolPath(p string) string {

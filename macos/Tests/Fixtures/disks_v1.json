@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "cmd": "disks",
+  "generated_at": "2026-09-15T21:12:20Z",
+  "disks": [
+    {
+      "uuid": "1E4398AA-2412-4BA7-9F64-65B8799B7F98",
+      "name": "extmover-fixture",
+      "mount_point": "/Volumes/extmover-fixture",
+      "free_bytes": 7954432,
+      "total_bytes": 8347648
+    }
+  ]
+}

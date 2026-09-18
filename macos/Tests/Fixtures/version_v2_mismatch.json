@@ -1,0 +1,9 @@
+{
+  "v": 2,
+  "cmd": "version",
+  "generated_at": "2026-09-15T21:12:20Z",
+  "cli_version": "e69dd57-dirty-app06",
+  "go_version": "go1.26.6",
+  "arch": "arm64",
+  "build_commit": "e69dd57"
+}

@@ -1,0 +1,116 @@
+{
+  "v": 1,
+  "cmd": "status",
+  "generated_at": "2026-09-15T21:12:11Z",
+  "entries": [
+    {
+      "id": "01K5ZQ00000000000000000001",
+      "status": "ok",
+      "source": "/tmp/extmover-app06-fixtures/home/src/Photos",
+      "source_kind": "symlink",
+      "external_path": "/Volumes/extmover-fixture/Photos",
+      "read_target": "/Volumes/extmover-fixture/Photos",
+      "disk_uuid": "1E4398AA-2412-4BA7-9F64-65B8799B7F98",
+      "disk_name": "extmover-fixture",
+      "disk_mounted": true,
+      "disk_mount_point": "/Volumes/extmover-fixture",
+      "recorded_size_bytes": 4096,
+      "moved_at": "2026-09-01T12:00:00Z",
+      "imported": false,
+      "checked_at": "2026-09-15T21:12:11.982407Z",
+      "repair_safe": true,
+      "restore_safe": true,
+      "future_entry_field": "ignored",
+      "repair_risk_score": 0.42
+    },
+    {
+      "id": "01K5ZQ00000000000000000002",
+      "status": "offline",
+      "source": "/tmp/extmover-app06-fixtures/home/src/Archive",
+      "source_kind": "symlink",
+      "external_path": "/Volumes/Gone-Disk/archive",
+      "read_target": "/Volumes/Gone-Disk/archive",
+      "disk_uuid": "0F00D-BEEF-0000-0000-0000-NOTMOUNTED",
+      "disk_name": "Gone-Disk",
+      "disk_mounted": false,
+      "recorded_size_bytes": 4096,
+      "moved_at": "2026-09-01T12:00:00Z",
+      "imported": false,
+      "checked_at": "2026-09-15T21:12:11.982438Z",
+      "repair_safe": false,
+      "restore_safe": false,
+      "warnings": [
+        "recorded disk 0F00D-BEEF-0000-0000-0000-NOTMOUNTED is offline; external copy not verified"
+      ]
+    },
+    {
+      "id": "01K5ZQ00000000000000000003",
+      "status": "broken_symlink",
+      "source": "/tmp/extmover-app06-fixtures/home/src/Movies",
+      "source_kind": "directory",
+      "external_path": "/Volumes/extmover-fixture/docs",
+      "read_target": "",
+      "disk_uuid": "1E4398AA-2412-4BA7-9F64-65B8799B7F98",
+      "disk_name": "extmover-fixture",
+      "disk_mounted": true,
+      "disk_mount_point": "/Volumes/extmover-fixture",
+      "recorded_size_bytes": 4096,
+      "moved_at": "2026-09-01T12:00:00Z",
+      "imported": false,
+      "checked_at": "2026-09-15T21:12:11.982458Z",
+      "repair_safe": false,
+      "restore_safe": false,
+      "warnings": [
+        "source path holds a real directory, not a symlink"
+      ]
+    },
+    {
+      "id": "01K5ZQ00000000000000000004",
+      "status": "broken_external",
+      "source": "/tmp/extmover-app06-fixtures/home/src/Music",
+      "source_kind": "symlink",
+      "external_path": "/Volumes/extmover-fixture/Music",
+      "read_target": "/Volumes/extmover-fixture/Music",
+      "disk_uuid": "1E4398AA-2412-4BA7-9F64-65B8799B7F98",
+      "disk_name": "extmover-fixture",
+      "disk_mounted": true,
+      "disk_mount_point": "/Volumes/extmover-fixture",
+      "recorded_size_bytes": 4096,
+      "moved_at": "2026-09-01T12:00:00Z",
+      "imported": false,
+      "checked_at": "2026-09-15T21:12:11.982464Z",
+      "repair_safe": true,
+      "restore_safe": false
+    },
+    {
+      "id": "01K5ZQ00000000000000000005",
+      "status": "broken_both",
+      "source": "/tmp/extmover-app06-fixtures/home/src/OldBackup",
+      "source_kind": "file",
+      "external_path": "/Volumes/extmover-fixture/OldBackup",
+      "read_target": "",
+      "disk_uuid": "1E4398AA-2412-4BA7-9F64-65B8799B7F98",
+      "disk_name": "extmover-fixture",
+      "disk_mounted": true,
+      "disk_mount_point": "/Volumes/extmover-fixture",
+      "recorded_size_bytes": 4096,
+      "moved_at": "2026-09-01T12:00:00Z",
+      "imported": false,
+      "checked_at": "2026-09-15T21:12:11.982474Z",
+      "repair_safe": false,
+      "restore_safe": false
+    }
+  ],
+  "summary": {
+    "total": 5,
+    "ok": 1,
+    "offline": 1,
+    "broken_symlink": 1,
+    "broken_external": 1,
+    "broken_both": 1,
+    "future_summary_field": 7
+  },
+  "future_envelope_field": {
+    "note": "unknown additive fields must be ignored"
+  }
+}

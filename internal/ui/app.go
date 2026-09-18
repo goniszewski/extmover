@@ -40,12 +40,17 @@ type restoreCompleteMsg struct {
 	err     error
 }
 type importCompleteMsg struct {
-	count int
-	err   error
+	count   int
+	entries []*registry.Entry
+	err     error
 }
 type switchScreenMsg struct{ s screen }
 type startRestoreMsg struct{ entry *registry.Entry }
 type repairDoneMsg struct{ err error }
+type pathActionDoneMsg struct {
+	action pathAction
+	err    error
+}
 type progressMsg struct{ line string }
 type refreshVolsMsg struct{}
 
@@ -142,15 +147,20 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.screen = screenList
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
-		} else if a.reg == nil {
-			a.errMsg = "registry not loaded — move done on disk but not recorded"
-		} else if msg.entry != nil {
-			a.reg.Add(msg.entry)
-			if err := registry.Save(a.reg); err != nil {
+		} else if msg.entry == nil {
+			a.errMsg = "move finished but produced no entry — not recorded"
+		} else {
+			reg, err := registry.Mutate(func(r *registry.Registry) error {
+				r.AddIfNew(msg.entry)
+				return nil
+			})
+			if err != nil {
 				a.errMsg = err.Error()
+			} else {
+				a.reg = reg
+				a.status = fmt.Sprintf("Moved: %s", msg.entry.Source)
 			}
 			a.list.setEntries(a.reg, a.vols)
-			a.status = fmt.Sprintf("Moved: %s", msg.entry.Source)
 		}
 		return a, nil
 
@@ -158,15 +168,18 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.screen = screenList
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
-		} else if a.reg == nil {
-			a.errMsg = "registry not loaded — restored on disk but entry not removed"
 		} else {
-			a.reg.Remove(msg.entryID)
-			if err := registry.Save(a.reg); err != nil {
+			reg, err := registry.Mutate(func(r *registry.Registry) error {
+				r.Remove(msg.entryID)
+				return nil
+			})
+			if err != nil {
 				a.errMsg = err.Error()
+			} else {
+				a.reg = reg
+				a.status = "Restored successfully"
 			}
 			a.list.setEntries(a.reg, a.vols)
-			a.status = "Restored successfully"
 		}
 		return a, nil
 
@@ -174,14 +187,20 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.screen = screenList
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
-		} else if a.reg == nil {
-			a.errMsg = "registry not loaded — imports not saved"
 		} else {
-			if err := registry.Save(a.reg); err != nil {
+			reg, err := registry.Mutate(func(r *registry.Registry) error {
+				for _, e := range msg.entries {
+					r.AddIfNew(e)
+				}
+				return nil
+			})
+			if err != nil {
 				a.errMsg = err.Error()
+			} else {
+				a.reg = reg
+				a.status = fmt.Sprintf("Imported %d entries", msg.count)
 			}
 			a.list.setEntries(a.reg, a.vols)
-			a.status = fmt.Sprintf("Imported %d entries", msg.count)
 		}
 		return a, nil
 
@@ -195,13 +214,28 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case repairDoneMsg:
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
-		} else if a.reg == nil {
-			a.errMsg = "registry not loaded — repair not recorded"
 		} else {
-			if err := registry.Save(a.reg); err != nil {
-				a.errMsg = err.Error()
+			// doRepair persisted the repair in its own transaction; refresh
+			// the in-memory copy from disk.
+			if r, err := registry.Load(); err == nil {
+				a.reg = r
+				a.list.setEntries(a.reg, a.vols)
 			}
 			a.status = "Repaired"
+		}
+		return a, nil
+
+	case pathActionDoneMsg:
+		// Navigation actions never touch the registry or the table, so the
+		// selection survives both success and failure. The footer always
+		// reflects the latest action outcome, so a stale error cannot mask
+		// a later success.
+		if msg.err != nil {
+			a.errMsg = msg.err.Error()
+			a.status = ""
+		} else {
+			a.errMsg = ""
+			a.status = msg.action.successLabel()
 		}
 		return a, nil
 
@@ -250,7 +284,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case screenRestore:
 		a.restore, cmd = a.restore.update(msg)
 	case screenImport:
-		a.importW, cmd = a.importW.update(msg, a.reg)
+		a.importW, cmd = a.importW.update(msg)
 	case screenDisks:
 		a.disksP, cmd = a.disksP.update(msg, a)
 	}
@@ -297,8 +331,15 @@ func helpView() string {
   m        Move a file/directory to external disk
   r        Restore selected entry to original location
   f        Repair a broken symlink
+  s        Reveal the selected entry's source link in Finder
+  o        Reveal the destination (external copy) in Finder
+  O        Open the destination in Finder
+  y        Copy the source path to the clipboard
+  Y        Copy the destination path to the clipboard
+  v        Open the destination volume in Finder
   i        Import existing symlinks from disk scan
   d        Show external disks panel
+  t        Toggle the low-space warning for the selected disk (disks panel)
   /        Filter entries
   esc      Go back / cancel
   enter    Confirm action
@@ -307,4 +348,3 @@ func helpView() string {
   q        Quit
 `
 }
-
