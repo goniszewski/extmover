@@ -32,6 +32,11 @@ final class LifecycleTests: XCTestCase {
         ]))
     }
 
+    func testClosingLastWindowDoesNotTerminateMenuBarAgent() {
+        let delegate = AppDelegate()
+        XCTAssertFalse(delegate.applicationShouldTerminateAfterLastWindowClosed(NSApp))
+    }
+
     /// Mount-event simulation: post real NSWorkspace notifications and prove
     /// exactly one debounced refresh happens.
     func testMountEventSimulationTriggersOneDebouncedRefresh() async throws {

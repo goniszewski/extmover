@@ -23,9 +23,9 @@ open macos/build/DerivedData/Build/Products/Debug/Extmover.app
 
 ## What the app shows
 
-- A `MenuBarExtra(.window)` panel: verdict line, one row per registry entry
-  with its state chip, per-disk capacity cards, last-checked time, and the
-  actions Refresh (⌘R), Open Manager (⌘O), Settings (⌘,), Quit (⌘Q).
+- A compact `MenuBarExtra(.window)` panel: verdict, link-state distribution,
+  disk/link counts, last-checked time, and the actions Refresh (⌘R), Open
+  Manager (⌘O), Settings (⌘,), Quit (⌘Q).
 - A regular manager window with the same truth as a table.
 - Five states from `status --json`, each rendered as word + symbol + color:
   `ok` Linked · `offline` Sleeping · `broken_symlink` Link broken ·
@@ -41,8 +41,8 @@ open macos/build/DerivedData/Build/Products/Debug/Extmover.app
   one debounced refresh (0.5 s window) — no polling.
 - Single instance: a second launch activates the existing app and exits.
 - Unknown additive JSON fields are ignored (the contract's consumer rule).
-- `LSUIElement` agent app; hiding or removing the menu bar extra never
-  corrupts state — the manager window shows the same data.
+- `LSUIElement` agent app; closing Manager or Settings keeps the menu-bar
+  process and mount watcher running. Quit is the explicit exit path.
 
 ## Permissions (TCC)
 

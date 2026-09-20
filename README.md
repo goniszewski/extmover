@@ -15,6 +15,7 @@ Replaces the one-shot `move-and-symlink.zsh` pattern with full tracking: every m
 - **Import** pre-existing symlinks that point to an external volume into the registry
 - **Status** — one truthful live read model per entry (`ok`, `offline`, `broken_symlink`, `broken_external`, `broken_both`) with safe-action flags
 - **Verify** — re-check an external copy against the SHA-256 manifest written at move time; per-file changed/missing/unexpected report, non-zero exit on any difference
+- **History** — an append-only JSONL journal of every lifecycle event (move, undo, restore, repair, import), readable with `history` and optionally filtered to one source path
 - **Dry-run** — plan a move (`--dry-run --json`) and get collision, readability, symlink, volume-identity, and capacity verdicts before anything is written
 - **Doctor** — validate all tracked entries (symlink intact, target reachable); exits 1 when any entry needs attention
 - **Disks panel** — mounted externals with free/total space and per-disk entry counts, plus a low-space warning state per disk
@@ -81,6 +82,7 @@ extmover undo [--dry-run|--apply] [--json]
                                         # reverse the most recent move
 extmover verify <src> [--baseline] [--json]
                                         # compare the external copy with its SHA-256 manifest
+extmover history [<src>] [--json]       # lifecycle journal, optionally filtered to one source
 extmover restore <src> [--keep]         # restore in place
 extmover repair <src>                   # re-link to current mount point
 extmover import [<root>...]             # scan roots for unregistered symlinks
@@ -186,6 +188,24 @@ FAILED: 118 files match; 1 changed, 1 missing, 1 unexpected
 
 ---
 
+## Lifecycle journal (`history`)
+
+Every completed lifecycle operation appends one JSON line to an **append-only** journal at `~/Library/Application Support/extmover/journal.jsonl`: `move`, `undo`, `restore`, and `repair` append one record each; `import` appends one record per entry actually imported (already-registered sources are skipped by the scan and record nothing). Dry runs and refused operations record nothing. Each record carries:
+
+- `at` — timestamp (RFC 3339, local time with offset)
+- `event` — `move`, `undo`, `restore`, `repair`, or `import`
+- `entry_id` — the registry entry's ID
+- `source` — the tracked source path
+- `external_path` — the external destination (after a repair, the relinked path)
+
+No command ever rewrites or removes an existing line, so history outlives the registry: after a `restore` deletes the entry outright, `extmover history` still shows that path's full past. The journal is a historical record only — nothing reads it back into the registry, and `undo` never consults it.
+
+`extmover history` prints the journal oldest-first as a table and accepts an optional source path filter (`extmover history ~/Projects/BigLib`, `~` expanded like every other path argument). `--json` prints the v1 envelope with an `events` array (empty, never `null`, when nothing matches). Like `status`, `history` is a read model: it exits `0` even when there are no records, and `1` only when the journal itself cannot be read. Lines damaged by a crash mid-append are skipped, never fatal.
+
+**Journal failure contract:** the journal is written only after the operation it describes has fully completed, and a journal write failure never fails that operation. The move/undo/restore/repair/import still exits with its normal code (0 on success), and the loss of the record is reported on stderr as `warning: journal write failed (...)`. The event is simply not recorded.
+
+---
+
 ## How it works
 
 `move` first runs the shared preflight (source readable, not already a symlink, destination free, external volume identity, free capacity) and refuses inadmissible moves before writing anything. It then copies the source to the external disk with `rsync -aH --extended-attributes` (directories) or `ditto` (files), then verifies the copy against a manifest of the original — relative paths, node kinds, SHA-256 content, logical sizes, permission modes, symlink targets, and macOS extended attributes — before anything destructive happens. Only if the manifests match is the original renamed to a `.pre-symlink-backup`, replaced with a symlink, and the backup removed. Any mismatch keeps the original byte-for-byte intact, discards only the destination copy, and reports the differences per path (bounded to the first 10, never file content).
@@ -221,6 +241,8 @@ The registry stores the source path, external path, disk UUID, disk name, size, 
 ```
 
 All mutations go through a single registry transaction: an advisory lock (`registry.json.lock`) is held across reload → mutation → serialize → write of a unique temp file → `fsync` → atomic `os.Rename` → directory `fsync`. Concurrent writers (CLI, TUI, Finder Quick Action) therefore cannot overwrite each other's entries, and a crash leaves either the previous or the new registry intact — stale `registry.json.tmp-*` files are never read and are safe to delete.
+
+Two siblings live beside the registry: `manifests/<entry-id>.json` (the per-entry verify baselines) and `journal.jsonl` (the append-only lifecycle journal, written under its own advisory lock).
 
 ---
 

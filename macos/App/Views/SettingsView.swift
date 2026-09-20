@@ -1,17 +1,14 @@
 import SwiftUI
 
-/// Settings: menu bar extra visibility, CLI identity, and the
-/// removable-volumes permission explanation (TCC prompts on first real
-/// removable-volume access).
+/// Settings: app lifecycle, CLI identity, and the removable-volumes
+/// permission explanation (TCC prompts on first real volume access).
 struct SettingsView: View {
     @EnvironmentObject private var app: AppState
-    @AppStorage("showMenuBarExtra") private var showMenuBarExtra = true
 
     var body: some View {
         Form {
             Section("Menu bar") {
-                Toggle("Show menu bar extra", isOn: $showMenuBarExtra)
-                Text("Hiding the extra does not stop Extmover; the manager window (⌘O via the Dock or re-enabling here) shows the same status. The system may also hide menu bar extras on its own — no state depends on the icon being visible.")
+                Text("Extmover stays available from the menu bar while it is running. Closing Manager or Settings leaves status monitoring active; use Quit in the menu panel to stop the app.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

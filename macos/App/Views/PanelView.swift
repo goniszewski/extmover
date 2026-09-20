@@ -1,9 +1,8 @@
 import SwiftUI
 
-/// Content of the MenuBarExtra `.window` panel: verdict, per-entry state
-/// rows, disk capacity, and the four actions (Refresh, Open Manager,
-/// Settings, Quit). Fail-closed: without a passed handshake only the gate
-/// card is shown — never stale or unverified status.
+/// Compact MenuBarExtra summary. Full per-entry and per-disk detail belongs
+/// in Manager so a large registry never turns the panel into a tall window.
+/// Fail-closed: without a passed handshake only the gate card is shown.
 struct PanelView: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.openWindow) private var openWindow
@@ -15,8 +14,8 @@ struct PanelView: View {
             gate
             if app.phase == .ready {
                 verdict
-                entryRows
-                diskSection
+                statusSummary
+                diskSummary
                 Divider()
                 footer
             }
@@ -81,48 +80,39 @@ struct PanelView: View {
         }
     }
 
-    private var entryRows: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array((app.status?.entries ?? []).enumerated()), id: \.element.id) { _, entry in
-                HStack(alignment: .top, spacing: 8) {
-                    StateChip(entry: entry)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(entry.sourceName).fontWeight(.medium)
-                        Text(entry.diskName).font(.caption).foregroundStyle(.secondary)
-                        ForEach(entry.warningTexts, id: \.self) { warning in
-                            Text(warning).font(.caption2).foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer()
-                    Text(DiskCard.bytes(entry.recordedSizeBytes))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+    @ViewBuilder
+    private var statusSummary: some View {
+        if let summary = app.status?.summary {
+            VStack(alignment: .leading, spacing: 6) {
+                StatusDistributionBar(summary: summary)
+                    .frame(height: 7)
+                HStack(spacing: 12) {
+                    SummaryCount(label: "Linked", count: summary.ok, tint: .green)
+                    SummaryCount(label: "Sleeping", count: summary.offline, tint: .secondary)
+                    SummaryCount(label: "Broken", count: summary.brokenCount,
+                                 tint: summary.brokenCount > 0 ? .orange : .secondary)
                 }
-                .padding(.vertical, 2)
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("\(entry.sourceName), \(StateChip(entry: entry).label), disk \(entry.diskName), \(DiskCard.bytes(entry.recordedSizeBytes))")
-            }
-            if (app.status?.entries ?? []).isEmpty {
-                Text("No links tracked yet.").foregroundStyle(.secondary)
             }
         }
     }
 
     @ViewBuilder
-    private var diskSection: some View {
-        if let disks = app.disks, !disks.disks.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Disks").font(.caption).fontWeight(.semibold).foregroundStyle(.secondary)
-                ForEach(disks.disks, id: \.uuid) { volume in
-                    DiskCard(volume: volume, trackedLinks: trackedLinks(on: volume))
-                }
+    private var diskSummary: some View {
+        if let volumes = app.disks?.disks, !volumes.isEmpty {
+            HStack {
+                Label(volumes.count == 1 ? "1 disk" : "\(volumes.count) disks",
+                      systemImage: "externaldrive")
+                Spacer()
+                Text("\(volumes.reduce(0) { $0 + trackedLinks(on: $1) }) tracked links")
             }
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
     }
 
     private var footer: some View {
         HStack {
-            Button("Open Manager") { openWindow(id: "manager") }
+            Button("Open Manager") { SystemScenes.openManager(openWindow: openWindow) }
                 .keyboardShortcut("o", modifiers: .command)
             Button("Settings…") { SystemScenes.openSettings() }
                 .keyboardShortcut(",", modifiers: .command)
@@ -134,6 +124,41 @@ struct PanelView: View {
 
     private func trackedLinks(on volume: DiskVolume) -> Int {
         app.status?.entries.filter { $0.diskUUID == volume.uuid }.count ?? 0
+    }
+}
+
+private struct SummaryCount: View {
+    let label: String
+    let count: Int
+    let tint: Color
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle().fill(tint).frame(width: 7, height: 7)
+            Text("\(count) \(label.lowercased())")
+        }
+        .font(.caption)
+        .foregroundStyle(count == 0 ? .secondary : .primary)
+    }
+}
+
+private struct StatusDistributionBar: View {
+    let summary: StatusSummary
+
+    var body: some View {
+        GeometryReader { proxy in
+            HStack(spacing: 1) {
+                segment(summary.ok, color: .green, width: proxy.size.width)
+                segment(summary.offline, color: .gray, width: proxy.size.width)
+                segment(summary.brokenCount, color: .orange, width: proxy.size.width)
+            }
+        }
+        .clipShape(Capsule())
+        .accessibilityHidden(true)
+    }
+
+    private func segment(_ count: Int, color: Color, width: CGFloat) -> some View {
+        color.frame(width: summary.total > 0 ? width * CGFloat(count) / CGFloat(summary.total) : 0)
     }
 }
 

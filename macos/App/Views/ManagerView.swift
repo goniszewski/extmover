@@ -1,8 +1,7 @@
 import SwiftUI
 
 /// The regular manager window (⌘O): the same read-only truth as the panel,
-/// laid out as a table with disk capacity and warnings. Reachable even when
-/// the menu bar extra is hidden, so nothing lives only behind the icon.
+/// laid out as a table with disk capacity and warnings.
 struct ManagerView: View {
     @EnvironmentObject private var app: AppState
     /// Off-screen renderers (ImageRenderer) draw ScrollView content blank;

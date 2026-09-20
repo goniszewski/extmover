@@ -15,6 +15,7 @@ import (
 
 	"extmover/internal/contract"
 	"extmover/internal/disks"
+	"extmover/internal/journal"
 	"extmover/internal/mover"
 	"extmover/internal/registry"
 	"extmover/internal/scanner"
@@ -33,6 +34,19 @@ var (
 // listExternal is a seam so tests can pin the mounted-volume list.
 var listExternal = disks.ListExternal
 
+// journalAppend is a seam so tests can inject a journal write failure.
+var journalAppend = journal.Append
+
+// journalEvent appends a lifecycle record to the journal after the
+// operation it describes has already completed. A journal failure is never
+// the operation's failure: the command still exits with its normal code,
+// and the loss of the record is reported on stderr only.
+func journalEvent(rec journal.Record) {
+	if err := journalAppend(rec); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: journal write failed (%s already completed; this event is not recorded): %v\n", rec.Event, err)
+	}
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		runTUI()
@@ -49,12 +63,14 @@ func main() {
 		os.Exit(runUndo(os.Stdout, os.Args[2:]))
 	case "verify":
 		os.Exit(runVerify(os.Stdout, os.Args[2:]))
+	case "history":
+		os.Exit(runHistory(os.Stdout, os.Args[2:]))
 	case "restore":
-		cmdRestore(os.Args[2:])
+		os.Exit(runRestore(os.Stdout, os.Args[2:]))
 	case "repair":
-		cmdRepair(os.Args[2:])
+		os.Exit(runRepair(os.Stdout, os.Args[2:]))
 	case "import":
-		cmdImport(os.Args[2:])
+		os.Exit(runImport(os.Stdout, os.Args[2:]))
 	case "disks":
 		cmdDisks(os.Args[2:])
 	case "doctor":
@@ -301,6 +317,13 @@ func runMove(w io.Writer, args []string) int {
 	if err != nil {
 		return moveError(w, &mf, err)
 	}
+
+	journalEvent(journal.Record{
+		Event:        journal.Move,
+		EntryID:      entry.ID,
+		Source:       entry.Source,
+		ExternalPath: entry.ExternalPath,
+	})
 
 	if mf.asJSON {
 		v := vol
@@ -573,6 +596,13 @@ func runUndo(w io.Writer, args []string) int {
 	}); err != nil {
 		return undoError(w, &uf, e, err)
 	}
+
+	journalEvent(journal.Record{
+		Event:        journal.Undo,
+		EntryID:      e.ID,
+		Source:       e.Source,
+		ExternalPath: e.ExternalPath,
+	})
 
 	if uf.asJSON {
 		if err := contract.Write(w, "undo", undoPayload{
@@ -949,50 +979,202 @@ func parseVerifyArgs(args []string) (verifyFlags, error) {
 	return vf, nil
 }
 
-func cmdRestore(args []string) {
-	fs := flag.NewFlagSet("restore", flag.ExitOnError)
+// historyPayload is the "history" command's part of the v1 JSON contract:
+// the journal records, oldest first.
+type historyPayload struct {
+	Events []journal.Record `json:"events"`
+}
+
+// historyFlags carries the parsed `history` command line.
+type historyFlags struct {
+	source string
+	asJSON bool
+}
+
+// runHistory prints the lifecycle journal, optionally filtered to one
+// source path. Like status it is a read model: it exits 0 even when the
+// journal has no matching records, and 1 only when the journal itself
+// cannot be read.
+func runHistory(w io.Writer, args []string) int {
+	hf, err := parseHistoryArgs(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "usage: extmover history [<source>] [--json]")
+		return 1
+	}
+
+	recs, err := journal.Load()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+
+	if hf.source != "" {
+		abs, err := filepath.Abs(expandHome(hf.source))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		filtered := make([]journal.Record, 0, len(recs))
+		for _, rec := range recs {
+			if rec.Source == abs {
+				filtered = append(filtered, rec)
+			}
+		}
+		recs = filtered
+	}
+
+	if hf.asJSON {
+		if recs == nil {
+			recs = []journal.Record{}
+		}
+		if err := contract.Write(w, "history", historyPayload{Events: recs}); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		return 0
+	}
+
+	if len(recs) == 0 {
+		fmt.Fprintln(w, "No history: the journal has no matching records.")
+		return 0
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "TIME\tEVENT\tENTRY\tSOURCE\tDESTINATION")
+	for _, rec := range recs {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+			rec.At.Local().Format("2006-01-02 15:04:05"),
+			rec.Event, rec.EntryID, rec.Source, rec.ExternalPath)
+	}
+	tw.Flush()
+	return 0
+}
+
+// parseHistoryArgs accepts --json before or after the optional source path,
+// mirroring the verify command's flag handling.
+func parseHistoryArgs(args []string) (historyFlags, error) {
+	var hf historyFlags
+	fs := flag.NewFlagSet("history", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.BoolVar(&hf.asJSON, "json", false, "output JSON")
+
+	// The standard flag package stops at the first positional argument;
+	// extract the supported flags so `history --json <src>` and the
+	// documented `history <src> --json` form both work.
+	var flagArgs, positionals []string
+	seen := map[string]bool{}
+	seenFlag := func(name string) error {
+		if seen[name] {
+			return fmt.Errorf("option --%s specified more than once", name)
+		}
+		seen[name] = true
+		return nil
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			positionals = append(positionals, args[i+1:]...)
+			i = len(args)
+		case arg == "--json" || arg == "-json" ||
+			strings.HasPrefix(arg, "--json=") || strings.HasPrefix(arg, "-json="):
+			if err := seenFlag("json"); err != nil {
+				return hf, err
+			}
+			flagArgs = append(flagArgs, "--"+strings.TrimLeft(arg, "-"))
+		case strings.HasPrefix(arg, "-"):
+			return hf, fmt.Errorf("unknown option %q", arg)
+		default:
+			positionals = append(positionals, arg)
+		}
+	}
+
+	if err := fs.Parse(flagArgs); err != nil {
+		return hf, err
+	}
+	if len(positionals) > 1 {
+		return hf, fmt.Errorf("expected at most one source path, got %d", len(positionals))
+	}
+	if len(positionals) == 1 {
+		hf.source = positionals[0]
+	}
+	return hf, nil
+}
+
+// runRestore copies the external copy back and untracks the entry, then
+// records the restore in the journal — which is why the path's history
+// outlives its registry entry.
+func runRestore(w io.Writer, args []string) int {
+	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	keep := fs.Bool("keep", false, "keep external copy after restore")
-	fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "usage: extmover restore <source> [--keep]")
+		return 1
+	}
 	if fs.NArg() < 1 {
 		fmt.Fprintln(os.Stderr, "usage: extmover restore <source> [--keep]")
-		os.Exit(1)
+		return 1
 	}
 	src := expandHome(fs.Arg(0))
 	abs, _ := filepath.Abs(src)
 
 	reg, err := registry.Load()
-	die(err)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
 	e := reg.FindBySource(abs)
 	if e == nil {
-		die(fmt.Errorf("no registry entry for %s", abs))
+		fmt.Fprintln(os.Stderr, "error:", fmt.Errorf("no registry entry for %s", abs))
+		return 1
 	}
-	die(mover.Restore(mover.RestoreOptions{
+	if err := mover.Restore(mover.RestoreOptions{
 		Entry:      e,
 		KeepCopy:   *keep,
-		ProgressFn: func(line string) { fmt.Println(line) },
-	}))
+		ProgressFn: func(line string) { fmt.Fprintln(w, line) },
+	}); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
 	// Only the removal is transactional: the restore copy itself can take
 	// minutes and must not hold the registry lock.
 	_, err = registry.Mutate(func(r *registry.Registry) error {
 		r.Remove(e.ID)
 		return nil
 	})
-	die(err)
-	fmt.Println("Restored.")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+
+	journalEvent(journal.Record{
+		Event:        journal.Restore,
+		EntryID:      e.ID,
+		Source:       e.Source,
+		ExternalPath: e.ExternalPath,
+	})
+
+	fmt.Fprintln(w, "Restored.")
+	return 0
 }
 
-func cmdRepair(args []string) {
+// runRepair relinks a broken or stale symlink, then records the repair in
+// the journal with the external path the link now points at.
+func runRepair(w io.Writer, args []string) int {
 	if len(args) < 1 {
 		fmt.Fprintln(os.Stderr, "usage: extmover repair <source>")
-		os.Exit(1)
+		return 1
 	}
 	abs, _ := filepath.Abs(expandHome(args[0]))
+	var repaired *registry.Entry
 	_, err := registry.Mutate(func(r *registry.Registry) error {
 		e := r.FindBySource(abs)
 		if e == nil {
 			return fmt.Errorf("no registry entry for %s", abs)
 		}
-		vols, _ := disks.ListExternal()
+		vols, _ := listExternal()
 		// find current mount point for the disk
 		var mountPoint string
 		for _, v := range vols {
@@ -1001,44 +1183,89 @@ func cmdRepair(args []string) {
 				break
 			}
 		}
-		return mover.Repair(e, mountPoint)
+		if err := mover.Repair(e, mountPoint); err != nil {
+			return err
+		}
+		// Repair may re-point the entry at a remounted volume's path; the
+		// journal records the link's destination as it stands after the
+		// transaction persisted.
+		repaired = e
+		return nil
 	})
-	die(err)
-	fmt.Println("Repaired.")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+
+	journalEvent(journal.Record{
+		Event:        journal.Repair,
+		EntryID:      repaired.ID,
+		Source:       repaired.Source,
+		ExternalPath: repaired.ExternalPath,
+	})
+
+	fmt.Fprintln(w, "Repaired.")
+	return 0
 }
 
-func cmdImport(args []string) {
+// runImport registers untracked external symlinks and journals one record
+// per entry actually added; sources already in the registry are skipped by
+// AddIfNew and record nothing.
+func runImport(w io.Writer, args []string) int {
 	roots := args
 	if len(roots) == 0 {
 		roots = scanner.DefaultRoots()
 	}
-	vols, err := disks.ListExternal()
-	die(err)
-	reg, err := registry.Load()
-	die(err)
-	candidates, err := scanner.Scan(roots, vols, reg)
-	die(err)
-	if len(candidates) == 0 {
-		fmt.Println("No unregistered external symlinks found.")
-		return
+	vols, err := listExternal()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
 	}
+	reg, err := registry.Load()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	candidates, err := scanner.Scan(roots, vols, reg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	if len(candidates) == 0 {
+		fmt.Fprintln(w, "No unregistered external symlinks found.")
+		return 0
+	}
+	var added []*registry.Entry
 	_, err = registry.Mutate(func(r *registry.Registry) error {
 		for _, c := range candidates {
-			r.AddIfNew(&registry.Entry{
+			e := &registry.Entry{
 				Source:       c.Source,
 				ExternalPath: c.ExternalPath,
 				DiskUUID:     c.DiskUUID,
 				DiskName:     c.DiskName,
 				Imported:     true,
-			})
+			}
+			if r.AddIfNew(e) {
+				added = append(added, e)
+			}
 		}
 		return nil
 	})
-	die(err)
-	for _, c := range candidates {
-		fmt.Printf("Imported: %s\n", c.Source)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
 	}
-	fmt.Printf("Imported %d entries.\n", len(candidates))
+	for _, e := range added {
+		journalEvent(journal.Record{
+			Event:        journal.Import,
+			EntryID:      e.ID,
+			Source:       e.Source,
+			ExternalPath: e.ExternalPath,
+		})
+		fmt.Fprintf(w, "Imported: %s\n", e.Source)
+	}
+	fmt.Fprintf(w, "Imported %d entries.\n", len(added))
+	return 0
 }
 
 func cmdDisks(args []string) {
@@ -1269,6 +1496,10 @@ Usage:
                               compare the external copy with its SHA-256
                               manifest (non-zero exit on any difference);
                               --baseline records the copy as it stands now
+  extmover history [<src>] [--json]
+                              show the append-only lifecycle journal (move,
+                              undo, restore, repair, import), optionally
+                              filtered to one source path
   extmover restore <src> [--keep]    restore to original
   extmover repair <src>       fix broken symlink
   extmover import [<root>...] scan for existing symlinks
