@@ -123,7 +123,7 @@ func (m importModel) update(msg tea.Msg) (importModel, tea.Cmd) {
 					})
 				}
 				return m, func() tea.Msg {
-					return importCompleteMsg{count: len(selected), entries: selected}
+					return importCompleteMsg{entries: selected}
 				}
 			}
 		}

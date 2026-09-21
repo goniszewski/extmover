@@ -190,7 +190,7 @@ FAILED: 118 files match; 1 changed, 1 missing, 1 unexpected
 
 ## Lifecycle journal (`history`)
 
-Every completed lifecycle operation appends one JSON line to an **append-only** journal at `~/Library/Application Support/extmover/journal.jsonl`: `move`, `undo`, `restore`, and `repair` append one record each; `import` appends one record per entry actually imported (already-registered sources are skipped by the scan and record nothing). Dry runs and refused operations record nothing. Each record carries:
+Every completed lifecycle operation appends one JSON line to an **append-only** journal at `~/Library/Application Support/extmover/journal.jsonl`, whichever entry point performed it — the CLI, the TUI, or the Finder Quick Action (which shells out to the CLI's `move`): `move`, `undo`, `restore`, and `repair` append one record each; `import` appends one record per entry actually imported (already-registered sources are skipped by the scan and record nothing). Dry runs and refused operations record nothing. Each record carries:
 
 - `at` — timestamp (RFC 3339, local time with offset)
 - `event` — `move`, `undo`, `restore`, `repair`, or `import`
@@ -202,7 +202,7 @@ No command ever rewrites or removes an existing line, so history outlives the re
 
 `extmover history` prints the journal oldest-first as a table and accepts an optional source path filter (`extmover history ~/Projects/BigLib`, `~` expanded like every other path argument). `--json` prints the v1 envelope with an `events` array (empty, never `null`, when nothing matches). Like `status`, `history` is a read model: it exits `0` even when there are no records, and `1` only when the journal itself cannot be read. Lines damaged by a crash mid-append are skipped, never fatal.
 
-**Journal failure contract:** the journal is written only after the operation it describes has fully completed, and a journal write failure never fails that operation. The move/undo/restore/repair/import still exits with its normal code (0 on success), and the loss of the record is reported on stderr as `warning: journal write failed (...)`. The event is simply not recorded.
+**Journal failure contract:** the journal is written only after the operation it describes has fully completed, and a journal write failure never fails that operation. Every entry point enforces this through the same code path (`journal.Event`), so a move performed in the TUI is journaled — and survives a journal failure — exactly as a CLI move is. The operation still succeeds (the CLI exits with its normal code, the TUI shows its normal success status), and the loss of the record is reported on stderr as `warning: journal write failed (...)`. The event is simply not recorded.
 
 ---
 

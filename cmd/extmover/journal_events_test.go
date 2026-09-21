@@ -273,9 +273,8 @@ func TestJournalFailureNeverFailsTheOperation(t *testing.T) {
 	src, volMount, _ := moveFixture(t, root)
 	pinVolumes(t, []disks.Volume{{UUID: "V-1", Name: "TestDisk", MountPoint: volMount}})
 
-	orig := journalAppend
-	journalAppend = func(journal.Record) error { return fmt.Errorf("input/output error") }
-	t.Cleanup(func() { journalAppend = orig })
+	restore := journal.SetAppendForTest(func(journal.Record) error { return fmt.Errorf("input/output error") })
+	t.Cleanup(restore)
 
 	var buf bytes.Buffer
 	stderrText := captureStderr(t, func() {

@@ -196,7 +196,16 @@ func (m listModel) update(msg tea.Msg) (listModel, tea.Cmd) {
 		case key.Matches(msg, keys.Repair):
 			if e := m.selectedEntry(); e != nil {
 				entry := e
-				return m, func() tea.Msg { return repairDoneMsg{err: doRepair(entry)} }
+				return m, func() tea.Msg {
+					repaired, err := doRepair(entry)
+					msg := repairDoneMsg{err: err}
+					if repaired != nil {
+						msg.entryID = repaired.ID
+						msg.source = repaired.Source
+						msg.externalPath = repaired.ExternalPath
+					}
+					return msg
+				}
 			}
 		case key.Matches(msg, keys.RevealSource):
 			return m, runActionCmd(actRevealSource, m.selectedEntry())
@@ -273,10 +282,11 @@ func humanAge(t time.Time) string {
 	}
 }
 
-func doRepair(e *registry.Entry) error {
+func doRepair(e *registry.Entry) (*registry.Entry, error) {
 	// The whole repair is one transaction: mover.Repair rewrites the entry's
 	// external path in place and the mutated registry is persisted under the
 	// same lock, so a concurrent writer cannot undo the repair.
+	var repaired *registry.Entry
 	_, err := registry.Mutate(func(r *registry.Registry) error {
 		cur := r.FindByID(e.ID)
 		if cur == nil {
@@ -290,9 +300,16 @@ func doRepair(e *registry.Entry) error {
 				break
 			}
 		}
-		return mover.Repair(cur, mountPoint)
+		if err := mover.Repair(cur, mountPoint); err != nil {
+			return err
+		}
+		// Repair may re-point the entry at a remounted volume's path; capture
+		// the entry as it stands after the transaction persisted so the
+		// journal records the link's live destination.
+		repaired = cur
+		return nil
 	})
-	return err
+	return repaired, err
 }
 
 func shortenVolPath(p string) string {

@@ -34,17 +34,15 @@ var (
 // listExternal is a seam so tests can pin the mounted-volume list.
 var listExternal = disks.ListExternal
 
-// journalAppend is a seam so tests can inject a journal write failure.
-var journalAppend = journal.Append
-
 // journalEvent appends a lifecycle record to the journal after the
-// operation it describes has already completed. A journal failure is never
-// the operation's failure: the command still exits with its normal code,
-// and the loss of the record is reported on stderr only.
+// operation it describes has already completed. It delegates to
+// journal.Event, the single enforcement point of the journal failure
+// contract shared by the CLI, the TUI, and the Finder Quick Action: a
+// journal failure is never the operation's failure — the command still
+// exits with its normal code, and the loss of the record is reported on
+// stderr only.
 func journalEvent(rec journal.Record) {
-	if err := journalAppend(rec); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: journal write failed (%s already completed; this event is not recorded): %v\n", rec.Event, err)
-	}
+	journal.Event(rec)
 }
 
 func main() {

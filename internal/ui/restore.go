@@ -65,6 +65,8 @@ func (m restoreModel) update(msg tea.Msg) (restoreModel, tea.Cmd) {
 
 func (m restoreModel) doRestore() tea.Cmd {
 	entryID := m.entry.ID
+	source := m.entry.Source
+	externalPath := m.entry.ExternalPath
 	return func() tea.Msg {
 		err := mover.Restore(mover.RestoreOptions{
 			Entry:    m.entry,
@@ -73,7 +75,7 @@ func (m restoreModel) doRestore() tea.Cmd {
 				// fire-and-forget; main loop picks up via progressMsg if needed
 			},
 		})
-		return restoreCompleteMsg{entryID: entryID, err: err}
+		return restoreCompleteMsg{entryID: entryID, source: source, externalPath: externalPath, err: err}
 	}
 }
 

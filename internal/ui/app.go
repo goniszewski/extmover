@@ -7,6 +7,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"extmover/internal/disks"
+	"extmover/internal/journal"
 	"extmover/internal/registry"
 )
 
@@ -36,17 +37,23 @@ type moveCompleteMsg struct {
 	err   error
 }
 type restoreCompleteMsg struct {
-	entryID string
-	err     error
+	entryID      string
+	source       string
+	externalPath string
+	err          error
 }
 type importCompleteMsg struct {
-	count   int
 	entries []*registry.Entry
 	err     error
 }
 type switchScreenMsg struct{ s screen }
 type startRestoreMsg struct{ entry *registry.Entry }
-type repairDoneMsg struct{ err error }
+type repairDoneMsg struct {
+	entryID      string
+	source       string
+	externalPath string
+	err          error
+}
 type pathActionDoneMsg struct {
 	action pathAction
 	err    error
@@ -159,6 +166,14 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				a.reg = reg
 				a.status = fmt.Sprintf("Moved: %s", msg.entry.Source)
+				// The move is complete and registered; journal it. A journal
+				// failure never fails the move (reported on stderr only).
+				journal.Event(journal.Record{
+					Event:        journal.Move,
+					EntryID:      msg.entry.ID,
+					Source:       msg.entry.Source,
+					ExternalPath: msg.entry.ExternalPath,
+				})
 			}
 			a.list.setEntries(a.reg, a.vols)
 		}
@@ -178,6 +193,14 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				a.reg = reg
 				a.status = "Restored successfully"
+				// The restore is complete and the entry untracked; journal it
+				// so the path's history outlives its registry entry.
+				journal.Event(journal.Record{
+					Event:        journal.Restore,
+					EntryID:      msg.entryID,
+					Source:       msg.source,
+					ExternalPath: msg.externalPath,
+				})
 			}
 			a.list.setEntries(a.reg, a.vols)
 		}
@@ -188,9 +211,12 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
 		} else {
+			var added []*registry.Entry
 			reg, err := registry.Mutate(func(r *registry.Registry) error {
 				for _, e := range msg.entries {
-					r.AddIfNew(e)
+					if r.AddIfNew(e) {
+						added = append(added, e)
+					}
 				}
 				return nil
 			})
@@ -198,7 +224,18 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.errMsg = err.Error()
 			} else {
 				a.reg = reg
-				a.status = fmt.Sprintf("Imported %d entries", msg.count)
+				a.status = fmt.Sprintf("Imported %d entries", len(added))
+				// One record per entry actually imported; already-registered
+				// sources are skipped by AddIfNew and record nothing, matching
+				// the CLI import path and the documented contract.
+				for _, e := range added {
+					journal.Event(journal.Record{
+						Event:        journal.Import,
+						EntryID:      e.ID,
+						Source:       e.Source,
+						ExternalPath: e.ExternalPath,
+					})
+				}
 			}
 			a.list.setEntries(a.reg, a.vols)
 		}
@@ -222,6 +259,14 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.list.setEntries(a.reg, a.vols)
 			}
 			a.status = "Repaired"
+			// The repair is persisted; journal it with the (possibly
+			// relinked) external path the link now points at.
+			journal.Event(journal.Record{
+				Event:        journal.Repair,
+				EntryID:      msg.entryID,
+				Source:       msg.source,
+				ExternalPath: msg.externalPath,
+			})
 		}
 		return a, nil
 

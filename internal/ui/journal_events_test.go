@@ -1,0 +1,278 @@
+package ui
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"testing"
+
+	"extmover/internal/journal"
+	"extmover/internal/registry"
+)
+
+// The TUI is the default entry point (bare `extmover`), so its lifecycle
+// operations must honour the same journal contract as the CLI: every
+// completed move, restore, repair, and import appends exactly one record,
+// dry runs and refusals record nothing, and a journal write failure never
+// fails the operation. These tests drive the App's completion handlers
+// directly and assert the journal that results.
+
+func inTempHome(t *testing.T) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+}
+
+func loadJournal(t *testing.T) []journal.Record {
+	t.Helper()
+	recs, err := journal.Load()
+	if err != nil {
+		t.Fatalf("journal.Load: %v", err)
+	}
+	return recs
+}
+
+// captureStderr redirects os.Stderr for the duration of fn and returns
+// whatever was written, so tests can assert the journal-failure warning.
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := os.Stderr
+	os.Stderr = w
+	done := make(chan string, 1)
+	go func() {
+		data, _ := io.ReadAll(r)
+		done <- string(data)
+	}()
+	fn()
+	w.Close()
+	os.Stderr = orig
+	return <-done
+}
+
+func newTestApp() *App {
+	a := NewApp()
+	a.reg = &registry.Registry{}
+	return a
+}
+
+func TestTUIMoveJournalsExactlyOnce(t *testing.T) {
+	inTempHome(t)
+	a := newTestApp()
+
+	entry := &registry.Entry{
+		ID:           "E-move",
+		Source:       "/Users/demo/Projects/Big",
+		ExternalPath: "/Volumes/ext/extmover/Big",
+		DiskUUID:     "V-1",
+		DiskName:     "ext",
+	}
+	a.Update(moveCompleteMsg{entry: entry})
+
+	recs := loadJournal(t)
+	if len(recs) != 1 {
+		t.Fatalf("move journaled %d records, want 1: %+v", len(recs), recs)
+	}
+	r := recs[0]
+	if r.Event != journal.Move || r.EntryID != entry.ID ||
+		r.Source != entry.Source || r.ExternalPath != entry.ExternalPath {
+		t.Fatalf("move record = %+v, want move/%s/%s/%s", r, entry.ID, entry.Source, entry.ExternalPath)
+	}
+}
+
+func TestTUIMoveErrorJournalsNothing(t *testing.T) {
+	inTempHome(t)
+	a := newTestApp()
+
+	a.Update(moveCompleteMsg{err: fmt.Errorf("copy failed")})
+	if recs := loadJournal(t); len(recs) != 0 {
+		t.Fatalf("failed move journaled %+v, want nothing", recs)
+	}
+
+	// A move that finished but produced no entry is not recorded either.
+	a.Update(moveCompleteMsg{entry: nil})
+	if recs := loadJournal(t); len(recs) != 0 {
+		t.Fatalf("entry-less move journaled %+v, want nothing", recs)
+	}
+}
+
+func TestTUIRestoreJournalsWithPathsAfterUntracking(t *testing.T) {
+	inTempHome(t)
+	a := newTestApp()
+
+	// Seed the registry with the entry restore will remove.
+	entry := &registry.Entry{
+		ID:           "E-restore",
+		Source:       "/Users/demo/Projects/Lib",
+		ExternalPath: "/Volumes/ext/extmover/Lib",
+		DiskUUID:     "V-1",
+		DiskName:     "ext",
+	}
+	if _, err := registry.Mutate(func(r *registry.Registry) error {
+		r.AddIfNew(entry)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	a.Update(restoreCompleteMsg{
+		entryID:      entry.ID,
+		source:       entry.Source,
+		externalPath: entry.ExternalPath,
+	})
+
+	// The entry is gone from the registry...
+	reg, err := registry.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reg.FindByID(entry.ID) != nil {
+		t.Fatalf("restore did not untrack the entry: %+v", reg.Entries)
+	}
+	// ...but the journal still carries its full past.
+	recs := loadJournal(t)
+	if len(recs) != 1 {
+		t.Fatalf("restore journaled %d records, want 1: %+v", len(recs), recs)
+	}
+	r := recs[0]
+	if r.Event != journal.Restore || r.Source != entry.Source || r.ExternalPath != entry.ExternalPath {
+		t.Fatalf("restore record = %+v, want restore/%s/%s", r, entry.Source, entry.ExternalPath)
+	}
+}
+
+func TestTUIRestoreErrorJournalsNothing(t *testing.T) {
+	inTempHome(t)
+	a := newTestApp()
+	a.Update(restoreCompleteMsg{entryID: "x", err: fmt.Errorf("verify failed")})
+	if recs := loadJournal(t); len(recs) != 0 {
+		t.Fatalf("failed restore journaled %+v, want nothing", recs)
+	}
+}
+
+func TestTUIRepairJournalsRelinkedPath(t *testing.T) {
+	inTempHome(t)
+	a := newTestApp()
+
+	a.Update(repairDoneMsg{
+		entryID:      "E-repair",
+		source:       "/Users/demo/Projects/Assets",
+		externalPath: "/Volumes/ext1/extmover/Assets", // relinked path
+	})
+
+	recs := loadJournal(t)
+	if len(recs) != 1 {
+		t.Fatalf("repair journaled %d records, want 1: %+v", len(recs), recs)
+	}
+	r := recs[0]
+	if r.Event != journal.Repair || r.EntryID != "E-repair" ||
+		r.ExternalPath != "/Volumes/ext1/extmover/Assets" {
+		t.Fatalf("repair record = %+v, want repair with the relinked external path", r)
+	}
+}
+
+func TestTUIRepairErrorJournalsNothing(t *testing.T) {
+	inTempHome(t)
+	a := newTestApp()
+	a.Update(repairDoneMsg{err: fmt.Errorf("disk offline")})
+	if recs := loadJournal(t); len(recs) != 0 {
+		t.Fatalf("failed repair journaled %+v, want nothing", recs)
+	}
+}
+
+func TestTUIImportJournalsOnlyAddedEntries(t *testing.T) {
+	inTempHome(t)
+	a := newTestApp()
+
+	// Pre-register one source so the import scan's AddIfNew skips it.
+	existing := &registry.Entry{
+		ID:           "E-existing",
+		Source:       "/Users/demo/Already",
+		ExternalPath: "/Volumes/ext/extmover/Already",
+		DiskUUID:     "V-1",
+		DiskName:     "ext",
+	}
+	if _, err := registry.Mutate(func(r *registry.Registry) error {
+		r.AddIfNew(existing)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.reg, _ = registry.Load()
+
+	// Two candidates: one duplicate of the existing source, one new.
+	dup := &registry.Entry{
+		Source:       existing.Source,
+		ExternalPath: existing.ExternalPath,
+		DiskUUID:     "V-1",
+		DiskName:     "ext",
+		Imported:     true,
+	}
+	fresh := &registry.Entry{
+		Source:       "/Users/demo/New",
+		ExternalPath: "/Volumes/ext/extmover/New",
+		DiskUUID:     "V-1",
+		DiskName:     "ext",
+		Imported:     true,
+	}
+	a.Update(importCompleteMsg{entries: []*registry.Entry{dup, fresh}})
+
+	// The status line counts what was actually imported, not the selection.
+	if a.status != "Imported 1 entries" {
+		t.Fatalf("status = %q, want %q", a.status, "Imported 1 entries")
+	}
+
+	recs := loadJournal(t)
+	if len(recs) != 1 {
+		t.Fatalf("import journaled %d records, want 1 (only the new source): %+v", len(recs), recs)
+	}
+	if recs[0].Event != journal.Import || recs[0].Source != fresh.Source {
+		t.Fatalf("import record = %+v, want import of %s only", recs[0], fresh.Source)
+	}
+	// AddIfNew assigns the ULID in place, so the record carries the ID the
+	// registry persisted — not an empty one.
+	if recs[0].EntryID == "" {
+		t.Fatalf("import record has no entry id: %+v", recs[0])
+	}
+	reg, err := registry.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := reg.FindBySource(fresh.Source); e == nil || e.ID != recs[0].EntryID {
+		t.Fatalf("journal entry id %q does not match the registered entry: %+v / %+v", recs[0].EntryID, e, reg.Entries)
+	}
+}
+
+func TestTUIJournalFailureNeverFailsTheOperation(t *testing.T) {
+	inTempHome(t)
+	a := newTestApp()
+
+	restore := journal.SetAppendForTest(func(journal.Record) error {
+		return fmt.Errorf("input/output error")
+	})
+	t.Cleanup(restore)
+
+	stderr := captureStderr(t, func() {
+		a.Update(moveCompleteMsg{entry: &registry.Entry{
+			ID:           "E-move",
+			Source:       "/Users/demo/Projects/Big",
+			ExternalPath: "/Volumes/ext/extmover/Big",
+			DiskUUID:     "V-1",
+			DiskName:     "ext",
+		}})
+	})
+
+	if !strings.Contains(stderr, "journal write failed") {
+		t.Fatalf("journal failure must be reported on stderr, got %q", stderr)
+	}
+	// The move still registered its entry despite the journal failure.
+	reg, err := registry.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reg.FindByID("E-move") == nil {
+		t.Fatalf("move must still register its entry when the journal write fails: %+v", reg.Entries)
+	}
+}

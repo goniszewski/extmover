@@ -52,6 +52,33 @@ func Append(rec Record) error {
 	return appendRec(Path(), rec)
 }
 
+// appendEvent is the seam Event writes through; tests override it to inject
+// a write failure. It defaults to Append.
+var appendEvent = Append
+
+// Event records a completed lifecycle operation after the operation it
+// describes has already succeeded. It is the single enforcement point of
+// the journal failure contract shared by every entry point (CLI, TUI,
+// Finder Quick Action): a journal write failure is never the operation's
+// failure. The operation still reports success (the CLI exits with its
+// normal code, the TUI shows its normal success status), and the loss of
+// the record is reported on stderr as a warning and nothing else changes.
+func Event(rec Record) {
+	if err := appendEvent(rec); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: journal write failed (%s already completed; this event is not recorded): %v\n", rec.Event, err)
+	}
+}
+
+// SetAppendForTest replaces the append seam Event writes through and returns
+// a restore func. It exists so tests in other packages (the CLI and TUI
+// entry points) can drive the shared journal-failure contract by injecting a
+// write failure without reaching into unexported state.
+func SetAppendForTest(fn func(Record) error) (restore func()) {
+	prev := appendEvent
+	appendEvent = fn
+	return func() { appendEvent = prev }
+}
+
 // appendRec is Append against an explicit path; tests use it to exercise
 // appends on temporary files.
 var appendRec = func(path string, rec Record) error {
