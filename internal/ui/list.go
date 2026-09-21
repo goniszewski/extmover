@@ -65,8 +65,11 @@ func newListModel() listModel {
 
 func (m *listModel) resize(w, h int) {
 	m.table.SetHeight(h)
-	// distribute width: fixed cols take 40, rest to source
-	srcWidth := w - 44
+	// fixed widths take 40; the bubbles table pads each cell one space per
+	// side, adding 2 per column (5 columns = 10), so the table only fits
+	// when the source column gets w-50. The floor keeps the path column
+	// alive below the 70-cell minimum (width <= 0 hides a column).
+	srcWidth := w - 50
 	if srcWidth < 20 {
 		srcWidth = 20
 	}
