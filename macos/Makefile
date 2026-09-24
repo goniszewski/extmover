@@ -1,4 +1,4 @@
-# Native macOS MenuBarExtra shell over the bundled extmover CLI.
+# Native macOS status-item shell over the bundled extmover CLI.
 # The app build never touches the root Makefile: the Go CLI is built from
 # the same tree and embedded at <bundle>/Contents/MacOS/extmover.
 

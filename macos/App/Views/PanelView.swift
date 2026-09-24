@@ -1,11 +1,11 @@
 import SwiftUI
 
-/// Compact MenuBarExtra summary. Full per-entry and per-disk detail belongs
+/// Compact status-item summary. Full per-entry and per-disk detail belongs
 /// in Manager so a large registry never turns the panel into a tall window.
 /// Fail-closed: without a passed handshake only the gate card is shown.
 struct PanelView: View {
     @EnvironmentObject private var app: AppState
-    @Environment(\.openWindow) private var openWindow
+    var openManager: () -> Void = { AppDelegate.openManagerWindow() }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -112,7 +112,7 @@ struct PanelView: View {
 
     private var footer: some View {
         HStack {
-            Button("Open Manager") { SystemScenes.openManager(openWindow: openWindow) }
+            Button("Open Manager", action: openManager)
                 .keyboardShortcut("o", modifiers: .command)
             Button("Settings…") { SystemScenes.openSettings() }
                 .keyboardShortcut(",", modifiers: .command)

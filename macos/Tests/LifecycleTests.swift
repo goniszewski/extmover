@@ -37,6 +37,88 @@ final class LifecycleTests: XCTestCase {
         XCTAssertFalse(delegate.applicationShouldTerminateAfterLastWindowClosed(NSApp))
     }
 
+    func testNativeStatusItemOpensCompactPopover() async throws {
+        let app = AppState(runner: FakeCLIRunner(responses: [:]))
+        let controller = StatusBarController(app: app)
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertNotNil(controller.statusButton?.image)
+        for _ in 0..<20 where controller.statusButton?.window == nil {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertNotNil(controller.statusButton?.window)
+        controller.togglePopover()
+        try await waitForPopover(controller, shown: true)
+        XCTAssertTrue(controller.isPopoverShown)
+        controller.togglePopover()
+        try await waitForPopover(controller, shown: false)
+        XCTAssertFalse(controller.isPopoverShown)
+    }
+
+    // MARK: Menu-bar-only agent
+
+    /// The agent declares itself as a menu-bar-only app in its own bundle.
+    func testInfoPlistDeclaresMenuBarOnlyAgent() {
+        XCTAssertEqual(Bundle.main.object(forInfoDictionaryKey: "LSUIElement") as? Bool, true)
+    }
+
+    /// Repeated opens route through one AppKit-owned window: two opener
+    /// calls must leave exactly one Manager window, and it must be visible.
+    func testManagerOpenerShowsExactlyOneVisibleWindow() {
+        let delegate = AppDelegate()
+        addTeardownBlock {
+            NSApp.windows
+                .filter { $0.title == ManagerWindowController.windowTitle }
+                .forEach { $0.close() }
+        }
+
+        delegate.openManager()
+        delegate.openManager()
+
+        let windows = NSApp.windows.filter { $0.title == ManagerWindowController.windowTitle }
+        XCTAssertEqual(windows.count, 1, "repeated opens must reuse one Manager window")
+        XCTAssertTrue(windows.first?.isVisible ?? false)
+    }
+
+    /// Finder reopen is routed to the Manager opener unconditionally.
+    func testReopenBringsManagerBackThroughSingleOpener() {
+        let delegate = AppDelegate()
+        var calls = 0
+        delegate.openManager = { calls += 1 }
+
+        let handled = delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
+
+        XCTAssertFalse(handled, "reopen is handled by bringing the Manager back")
+        XCTAssertEqual(calls, 1)
+    }
+
+    /// The popover's Manager button performs the injected opener exactly
+    /// once and dismisses the popover.
+    func testPopoverOpenManagerActionCallsOpenerOnceAndClosesPopover() async throws {
+        let app = AppState(runner: FakeCLIRunner(responses: [:]))
+        var calls = 0
+        let controller = StatusBarController(app: app, openManager: { calls += 1 })
+        for _ in 0..<20 where controller.statusButton?.window == nil {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertNotNil(controller.statusButton?.window)
+
+        controller.togglePopover()
+        try await waitForPopover(controller, shown: true)
+        XCTAssertTrue(controller.isPopoverShown)
+
+        controller.performOpenManagerAction()
+        XCTAssertEqual(calls, 1, "one action press performs the opener exactly once")
+        try await waitForPopover(controller, shown: false)
+        XCTAssertFalse(controller.isPopoverShown, "the popover is dismissed when the Manager opens")
+    }
+
+    private func waitForPopover(_ controller: StatusBarController, shown: Bool) async throws {
+        for _ in 0..<20 {
+            if controller.isPopoverShown == shown { return }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
     /// Mount-event simulation: post real NSWorkspace notifications and prove
     /// exactly one debounced refresh happens.
     func testMountEventSimulationTriggersOneDebouncedRefresh() async throws {
