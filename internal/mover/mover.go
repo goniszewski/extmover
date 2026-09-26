@@ -24,6 +24,15 @@ var (
 	ErrUnsafeSource    = errors.New("source path holds a real file or directory, refusing to replace it with a symlink")
 )
 
+// Temp-name conventions of the swap files Repair and Restore stage beside
+// the source before renaming it into place. Exported so read-only residue
+// detection (repair --plan) inspects exactly the paths an interrupted
+// operation would have left, instead of restating the names.
+const (
+	RepairTmpSuffix  = ".repair-tmp"
+	RestoreTmpSuffix = ".restore-tmp"
+)
+
 type MoveOptions struct {
 	Source      string
 	Destination string // full destination path (not parent dir)
@@ -220,7 +229,9 @@ func Restore(opts RestoreOptions) error {
 // directly; an existing symlink is replaced by creating the new link beside
 // it and renaming it over the old one, so a failure leaves the prior link in
 // place. The entry's ExternalPath is updated only after the replacement
-// symlink is in place.
+// symlink is in place — or, when the link already sits on the live target
+// (the crash window of an interrupted repair), immediately: the completion
+// is then registry-only and writes nothing to the filesystem.
 func Repair(e *registry.Entry, currentMountPoint string) error {
 	hadSymlink := false
 	fi, err := os.Lstat(e.Source)
@@ -257,11 +268,19 @@ func Repair(e *registry.Entry, currentMountPoint string) error {
 	if hadSymlink {
 		if target, err := os.Readlink(e.Source); err == nil &&
 			filepath.Clean(target) == filepath.Clean(desired) {
-			return nil // already linked to the live target
+			// Already linked to the live target — the filesystem needs no
+			// change, but a previous repair may have crashed between the
+			// link swap and the registry persist, leaving the entry
+			// recorded under the old mount point. Complete the repair
+			// registry-side only; the caller persists e.
+			if desired != e.ExternalPath {
+				e.ExternalPath = desired
+			}
+			return nil
 		}
 		// Build the replacement beside the old link and swap it in, so a
 		// failure leaves the prior link in place.
-		tmp := e.Source + ".repair-tmp"
+		tmp := e.Source + RepairTmpSuffix
 		_ = os.Remove(tmp)
 		if err := os.Symlink(desired, tmp); err != nil {
 			return fmt.Errorf("create repaired symlink: %w", err)

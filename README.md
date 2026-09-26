@@ -84,7 +84,10 @@ extmover verify <src> [--baseline] [--json]
                                         # compare the external copy with its SHA-256 manifest
 extmover history [<src>] [--json]       # lifecycle journal, optionally filtered to one source
 extmover restore <src> [--keep]         # restore in place
-extmover repair <src>                   # re-link to current mount point
+extmover repair [--plan] [<src>] [--json]
+                                        # repair center: --plan is the read-only
+                                        # plan; without it, relink one source
+                                        # after a fresh preflight
 extmover import [<root>...]             # scan roots for unregistered symlinks
 extmover disks [--json]                 # list mounted externals
 extmover doctor                         # validate all entries (exit 1 on issues)
@@ -142,6 +145,26 @@ Statuses map deterministically to fixture states:
 - `broken_symlink` — the source is missing, replaced by a real file/directory, or the symlink points somewhere other than the recorded external path. This is locally certain, so it is reported even while the disk is offline (with a warning that the external copy is unverified).
 - `broken_external` — disk mounted and link correct, but the external copy is not reachable at the recorded path (includes a volume that remounted under a new name until repair).
 - `broken_both` — disk mounted, but neither the link nor the external copy is usable.
+
+### `repair --plan` and `repair <src>` (repair center)
+
+`extmover repair --plan [<src>] [--json]` is the repair center's read model. For every tracked entry (or one filtered source) it reports the repair-center state, the bounded actions it offers with exact paths and byte counts, residue of interrupted operations, and the entry's most recent journal event. Like `status`, it is read-only — the registry, journal, manifests and tracked trees are never written — and always exits 0. The `--json` form is a `repair` envelope with `dry_run: true` and an `entries` array; each entry carries `state`, the underlying `status`, the recorded and live paths (`source`, `external_path`, `link_target`), `actions`, `residue`, `last_event` and `warnings`.
+
+Every entry maps to exactly one repair-center state, derived from the same classifier as `status`:
+
+| state | means | actions offered |
+| --- | --- | --- |
+| `healthy` | status `ok` | `restore-source` (when `restore_safe`, with the live byte count to copy back), `reveal` |
+| `offline` | recorded disk not mounted; the copy cannot be verified, so the entry is read-only | `reveal` |
+| `link-broken` | `broken_symlink` with the source missing or a symlink aimed elsewhere — includes the interrupted-repair crash window | `recreate-link` (when `repair_safe` and the relink target verifies), `restore-source` (when `restore_safe`), `reveal` |
+| `destination-missing` | `broken_external`: the recorded external copy is gone, including a volume that remounted under a new name | `recreate-link` aimed at the recomputed path under the current mount point, `reveal` |
+| `ambiguous` | `broken_both`, or a real file or directory at the source path — two candidate copies, so no automatic action | `reveal` |
+
+`forget-entry` is listed for every entry and always reported unavailable: this build has no forget verb.
+
+Only offered actions are listed. `recreate-link` is the existing `repair`; `restore-source` is the existing `restore`; `reveal` lists the exact source, link target and external paths. `repair --plan` also reports interrupted-operation residue with exact paths and sizes: a leftover `<source>.repair-tmp` or `<source>.restore-tmp`, and the crash window where a previous repair already swapped the source link to the recomputed external path under the disk's current mount point but the registry still records the old path. For that window the plan offers `recreate-link` as a **registry-only completion**: the link needs no change, and a rerun of `repair <src>` updates only the recorded external path.
+
+`extmover repair <src>` refuses to act on a stale plan. Immediately before any filesystem change — inside the registry transaction — the entry is re-evaluated with the same classifier, and the repair is refused with a one-line error naming the live state when that state is `healthy`, `offline` or `ambiguous`, or when `repair_safe` is false. A successful repair journals exactly as before.
 
 ### `move --dry-run --json`
 

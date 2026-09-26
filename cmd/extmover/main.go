@@ -1158,14 +1158,215 @@ func runRestore(w io.Writer, args []string) int {
 	return 0
 }
 
-// runRepair relinks a broken or stale symlink, then records the repair in
-// the journal with the external path the link now points at.
+// repairPlanPayload is the `repair --plan` part of the v1 JSON contract:
+// the repair-center read model for every tracked entry (or the one filtered
+// source). Additive fields on a "repair" envelope; dry_run marks it as the
+// read-only form of the command.
+type repairPlanPayload struct {
+	DryRun  bool                     `json:"dry_run"`
+	Entries []status.RepairPlanEntry `json:"entries"`
+}
+
+// repairFlags carries the parsed `repair` command line.
+type repairFlags struct {
+	plan   bool
+	asJSON bool
+	source string
+}
+
+// runRepair dispatches the repair command. --plan prints the read-only
+// repair-center plan; without it, the source is relinked — after a fresh
+// preflight re-evaluates the entry inside the registry transaction.
 func runRepair(w io.Writer, args []string) int {
-	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: extmover repair <source>")
+	rf, err := parseRepairArgs(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "usage: extmover repair [--plan] [<source>] [--json]")
 		return 1
 	}
-	abs, _ := filepath.Abs(expandHome(args[0]))
+	if rf.plan {
+		return runRepairPlan(w, rf)
+	}
+	if rf.source == "" {
+		fmt.Fprintln(os.Stderr, "repair: missing source")
+		fmt.Fprintln(os.Stderr, "usage: extmover repair [--plan] [<source>] [--json]")
+		return 1
+	}
+	return runRepairApply(w, rf.source)
+}
+
+// runRepairPlan prints the repair-center read model: for every tracked
+// entry (or one filtered source) the repair-center state, the offered
+// actions with exact paths and byte counts, residue of interrupted
+// operations, and the entry's most recent journal event. It writes nothing:
+// the registry, journal, manifests and tracked trees are only ever read,
+// and like status it is a read model that exits 0.
+func runRepairPlan(w io.Writer, rf repairFlags) int {
+	reg, err := registry.Load()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	vols, _ := listExternal()
+	recs, err := journal.Load()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+
+	plan := status.BuildRepairPlan(reg, vols, recs)
+	if rf.source != "" {
+		abs, err := filepath.Abs(expandHome(rf.source))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		var match *status.RepairPlanEntry
+		for i := range plan {
+			if plan[i].Source == abs {
+				match = &plan[i]
+				break
+			}
+		}
+		if match == nil {
+			fmt.Fprintln(os.Stderr, "error:", fmt.Errorf("no registry entry for %s", abs))
+			return 1
+		}
+		plan = []status.RepairPlanEntry{*match}
+	}
+
+	if rf.asJSON {
+		if err := contract.Write(w, "repair", repairPlanPayload{DryRun: true, Entries: plan}); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		return 0
+	}
+	writeRepairPlanText(w, plan)
+	return 0
+}
+
+// writeRepairPlanText renders the plan for a human: one block per entry
+// with its state, offered actions, interrupted-operation residue, and last
+// journal event.
+func writeRepairPlanText(w io.Writer, entries []status.RepairPlanEntry) {
+	if len(entries) == 0 {
+		fmt.Fprintln(w, "Repair plan: the registry has no tracked entries.")
+		return
+	}
+	fmt.Fprintln(w, "Repair plan (read-only, nothing written):")
+	for _, p := range entries {
+		fmt.Fprintf(w, "%s  %s\n", p.State, p.Source)
+		fmt.Fprintf(w, "  status %s, disk %s, mounted: %v\n", p.Status, displayDiskName(p), p.DiskMounted)
+		for _, a := range p.Actions {
+			switch a.Action {
+			case status.ActionRecreateLink:
+				if a.Available {
+					fmt.Fprintf(w, "  recreate-link: %s -> %s\n", a.Paths[0], a.Paths[1])
+					if a.Note != "" {
+						fmt.Fprintf(w, "    %s\n", a.Note)
+					}
+				} else {
+					fmt.Fprintf(w, "  recreate-link: unavailable (%s)\n", a.Reason)
+				}
+			case status.ActionRestoreSource:
+				fmt.Fprintf(w, "  restore-source: %s -> %s (%s to copy back)\n",
+					a.Paths[0], a.Paths[1], humanBytes(a.Bytes))
+			case status.ActionReveal:
+				fmt.Fprintf(w, "  reveal: source %s", a.Paths[0])
+				if len(a.Paths) == 3 {
+					fmt.Fprintf(w, ", link -> %s", a.Paths[1])
+				}
+				fmt.Fprintf(w, ", external %s\n", a.Paths[len(a.Paths)-1])
+			case status.ActionForgetEntry:
+				fmt.Fprintf(w, "  forget-entry: unavailable (%s)\n", a.Reason)
+			}
+		}
+		for _, r := range p.Residue {
+			fmt.Fprintf(w, "  residue %s: %s (%s)\n", r.Kind, r.Path, humanBytes(r.Bytes))
+			if r.Note != "" {
+				fmt.Fprintf(w, "    %s\n", r.Note)
+			}
+		}
+		if p.LastEvent != nil {
+			fmt.Fprintf(w, "  last event: %s %s -> %s\n",
+				p.LastEvent.At.Local().Format("2006-01-02 15:04:05"), p.LastEvent.Event, p.LastEvent.ExternalPath)
+		}
+		for _, warning := range p.Warnings {
+			fmt.Fprintf(w, "  ! %s\n", warning)
+		}
+	}
+}
+
+// displayDiskName falls back to the recorded UUID when an entry has no
+// disk name (imported entries can lack one).
+func displayDiskName(p status.RepairPlanEntry) string {
+	if p.DiskName != "" {
+		return p.DiskName
+	}
+	return p.DiskUUID
+}
+
+// parseRepairArgs accepts --plan/--json before or after the optional source
+// path, mirroring the verify and history commands' flag handling.
+func parseRepairArgs(args []string) (repairFlags, error) {
+	var rf repairFlags
+	fs := flag.NewFlagSet("repair", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.BoolVar(&rf.plan, "plan", false, "print the read-only repair plan for every tracked entry")
+	fs.BoolVar(&rf.asJSON, "json", false, "output JSON")
+
+	// The standard flag package stops at the first positional argument;
+	// extract the supported flags so `repair --plan <src>` and the
+	// documented `repair <src> --plan` form both work.
+	var flagArgs, positionals []string
+	seen := map[string]bool{}
+	seenFlag := func(name string) error {
+		if seen[name] {
+			return fmt.Errorf("option --%s specified more than once", name)
+		}
+		seen[name] = true
+		return nil
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			positionals = append(positionals, args[i+1:]...)
+			i = len(args)
+		case arg == "--plan" || arg == "-plan" || arg == "--json" || arg == "-json" ||
+			strings.HasPrefix(arg, "--plan=") || strings.HasPrefix(arg, "-plan=") ||
+			strings.HasPrefix(arg, "--json=") || strings.HasPrefix(arg, "-json="):
+			name := strings.TrimLeft(arg, "-")
+			if err := seenFlag(name); err != nil {
+				return rf, err
+			}
+			flagArgs = append(flagArgs, "--"+name)
+		case strings.HasPrefix(arg, "-"):
+			return rf, fmt.Errorf("unknown option %q", arg)
+		default:
+			positionals = append(positionals, arg)
+		}
+	}
+
+	if err := fs.Parse(flagArgs); err != nil {
+		return rf, err
+	}
+	if len(positionals) > 1 {
+		return rf, fmt.Errorf("expected at most one source path, got %d", len(positionals))
+	}
+	if len(positionals) == 1 {
+		rf.source = positionals[0]
+	}
+	return rf, nil
+}
+
+// runRepairApply relinks a broken or stale symlink, then records the repair
+// in the journal with the external path the link now points at. Immediately
+// before any filesystem change the entry is re-evaluated inside the
+// registry transaction, so a plan that has gone stale cannot be acted on.
+func runRepairApply(w io.Writer, source string) int {
+	abs, _ := filepath.Abs(expandHome(source))
 	var repaired *registry.Entry
 	_, err := registry.Mutate(func(r *registry.Registry) error {
 		e := r.FindBySource(abs)
@@ -1173,6 +1374,14 @@ func runRepair(w io.Writer, args []string) int {
 			return fmt.Errorf("no registry entry for %s", abs)
 		}
 		vols, _ := listExternal()
+		// Fresh preflight, inside the transaction: the live state is
+		// classified from disk here, so only a state that recreate-link can
+		// actually complete reaches mover.Repair.
+		m := status.Evaluate(e, vols)
+		state := status.RepairStateOf(e, m)
+		if reason := repairPreflightRefusal(state, m); reason != "" {
+			return fmt.Errorf("repair refused: %s is %s (%s)", abs, state, reason)
+		}
 		// find current mount point for the disk
 		var mountPoint string
 		for _, v := range vols {
@@ -1204,6 +1413,25 @@ func runRepair(w io.Writer, args []string) int {
 
 	fmt.Fprintln(w, "Repaired.")
 	return 0
+}
+
+// repairPreflightRefusal names why recreate-link must not run against this
+// live state; "" means the relink may proceed. The refusal always names the
+// state: healthy, offline and ambiguous entries are never relinked, and a
+// false repair_safe means the relink target cannot be verified.
+func repairPreflightRefusal(state status.RepairState, m status.Entry) string {
+	switch state {
+	case status.RepairHealthy:
+		return "nothing to relink"
+	case status.RepairOffline:
+		return "the recorded disk is not mounted, so the relink target cannot be verified"
+	case status.RepairAmbiguous:
+		return "two candidate copies; resolve manually"
+	}
+	if !m.RepairSafe {
+		return "the relink target cannot be verified from this state"
+	}
+	return ""
 }
 
 // runImport registers untracked external symlinks and journals one record
@@ -1499,7 +1727,12 @@ Usage:
                               undo, restore, repair, import), optionally
                               filtered to one source path
   extmover restore <src> [--keep]    restore to original
-  extmover repair <src>       fix broken symlink
+  extmover repair [--plan] [<source>] [--json]
+                              repair center: --plan shows every entry's
+                              repair-center state, the bounded actions it
+                              offers, and residue of interrupted operations
+                              (read-only); without --plan, relink one source
+                              after a fresh preflight re-check
   extmover import [<root>...] scan for existing symlinks
   extmover disks [--json]     list external disks
   extmover doctor             verify all entries

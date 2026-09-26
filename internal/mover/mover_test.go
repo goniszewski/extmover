@@ -290,3 +290,36 @@ func TestRepair(t *testing.T) {
 		})
 	}
 }
+
+// TestRepairCrashWindowCompletesRegistryOnly covers the interrupted-repair
+// crash window: the link already points at the recomputed path under the
+// new mount point, but the registry still records the old one. Repair must
+// write nothing to the filesystem and complete the entry's recorded path.
+func TestRepairCrashWindowCompletesRegistryOnly(t *testing.T) {
+	root := t.TempDir()
+	mount := filepath.Join(root, "NewDisk")
+	newExt := filepath.Join(mount, "data", "item")
+	writeFile(t, newExt, testPayload)
+	src := filepath.Join(root, "item")
+	mustSymlink(t, newExt, src)
+
+	oldExternal := "/Volumes/OldDisk/data/item"
+	e := &registry.Entry{Source: src, ExternalPath: oldExternal}
+
+	before, err := os.Readlink(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Repair(e, mount); err != nil {
+		t.Fatalf("Repair() error = %v, want nil", err)
+	}
+
+	if got := linkTarget(t, src); got != before {
+		t.Fatalf("link was rewritten in the crash window: %q, want %q", got, before)
+	}
+	if e.ExternalPath != newExt {
+		t.Fatalf("ExternalPath = %q, want the completion to %q", e.ExternalPath, newExt)
+	}
+	assertFileContent(t, newExt, testPayload)
+}
