@@ -8,7 +8,7 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section("Menu bar") {
-                Text("Extmover stays available from its menu-bar icon while it runs. Closing the Manager or Settings leaves monitoring active; Quit in the menu-bar popover stops the app. If macOS hides the icon, opening Extmover again from Finder brings back the Manager.")
+                Text("Extmover stays available from the Dock, app menu, and menu-bar icon while it runs. Closing the Manager or Settings leaves monitoring active; use Quit to stop the app. If macOS hides the icon, reopen the Manager from the Dock or File menu.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

@@ -4,9 +4,8 @@ import SwiftUI
 
 /// Owns one native, square status item for the entire app lifetime. SwiftUI
 /// menu-bar scenes can vanish from the menu bar while their scene stays
-/// alive; this item is installed explicitly and re-inserted on every launch,
-/// so the menu-bar-only (LSUIElement) agent always keeps its control
-/// surface.
+/// alive; this item is installed explicitly so the regular app keeps its
+/// compact control surface beside the Dock and app menu.
 @MainActor
 final class StatusBarController: NSObject {
     private let app: AppState

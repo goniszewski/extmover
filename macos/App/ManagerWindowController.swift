@@ -3,8 +3,8 @@ import SwiftUI
 
 /// AppKit owns the Manager window: one reused NSWindow hosting ManagerView
 /// in an NSHostingController. Opening it never depends on a SwiftUI scene
-/// or on an app menu, which is what a menu-bar-only (LSUIElement) agent
-/// needs — the popover and the Finder reopen event both call open(), and
+/// or on a SwiftUI window scene. The popover, File menu, and Finder reopen
+/// event all call open(), and
 /// repeated calls always bring forward the same window.
 @MainActor
 final class ManagerWindowController {

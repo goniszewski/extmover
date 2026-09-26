@@ -32,7 +32,7 @@ final class LifecycleTests: XCTestCase {
         ]))
     }
 
-    func testClosingLastWindowDoesNotTerminateMenuBarAgent() {
+    func testClosingLastWindowDoesNotTerminateApp() {
         let delegate = AppDelegate()
         XCTAssertFalse(delegate.applicationShouldTerminateAfterLastWindowClosed(NSApp))
     }
@@ -54,11 +54,11 @@ final class LifecycleTests: XCTestCase {
         XCTAssertFalse(controller.isPopoverShown)
     }
 
-    // MARK: Menu-bar-only agent
+    // MARK: Regular app with a native status item
 
-    /// The agent declares itself as a menu-bar-only app in its own bundle.
-    func testInfoPlistDeclaresMenuBarOnlyAgent() {
-        XCTAssertEqual(Bundle.main.object(forInfoDictionaryKey: "LSUIElement") as? Bool, true)
+    /// The regular app retains a Dock icon and app menu alongside its status item.
+    func testInfoPlistKeepsRegularAppMenu() {
+        XCTAssertNil(Bundle.main.object(forInfoDictionaryKey: "LSUIElement"))
     }
 
     /// Repeated opens route through one AppKit-owned window: two opener

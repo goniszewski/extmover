@@ -10,13 +10,21 @@ struct ExtmoverApp: App {
             SettingsView()
                 .environmentObject(delegate.app)
         }
+        .commands {
+            CommandGroup(after: .newItem) {
+                Button("Open Manager") {
+                    AppDelegate.openManagerWindow()
+                }
+                .keyboardShortcut("o")
+            }
+        }
     }
 }
 
 /// Owns the AppState lifetime and the launch sequence: single-instance
 /// guard, version handshake, and the mount watcher. The Manager window is
-/// AppKit-owned (ManagerWindowController) and is never opened at launch:
-/// the status item is the only surface launch shows.
+/// AppKit-owned (ManagerWindowController); the status item remains available
+/// beside the regular Dock and app-menu entry points.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let app: AppState
@@ -60,8 +68,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mountWatcher = MountWatcher { [weak self] in
             self?.app.requestRefresh()
         }
-        // Launch opens no window; the Manager is reached through the status
-        // item, and a Finder reopen brings it back.
+        // A regular app must present a focused window when launched from Finder.
+        // The status item remains available after the Manager is closed.
+        DispatchQueue.main.async { [weak self] in
+            self?.openManager()
+        }
         #if DEBUG
         if DebugCapture.requested() {
             DebugCapture.runAndTerminate(app: app)
@@ -75,9 +86,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
-    /// Finder sends a reopen event to a running agent instead of relaunching
-    /// it. Opening Extmover again is the recovery path when macOS hides the
-    /// status item: it always brings the Manager back.
+    /// Finder sends a reopen event to a running app instead of relaunching
+    /// it. Opening Extmover again always brings the Manager back.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         openManager()
         return false
