@@ -2,6 +2,7 @@ package registry
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/oklog/ulid/v2"
+	"golang.org/x/sys/unix"
 )
 
 const currentVersion = 1
@@ -17,6 +19,28 @@ const currentVersion = 1
 // atomic replacement. Stale files matching it are never read back and are
 // safe to ignore after a crash.
 const tempPrefix = "registry.json.tmp-"
+
+// ErrPathSubstituted is wrapped by every refusal raised when the registry
+// path or its parent directory is (or has become) a symlink, or otherwise
+// changed identity between validation and replacement. Test refusals with
+// errors.Is(err, ErrPathSubstituted).
+var ErrPathSubstituted = errors.New("registry path substituted")
+
+// PathSubstitutionError marks a refused registry transaction: the
+// destination or its parent no longer matches the identity validated when
+// the transaction started, so persisting would follow a substituted path.
+// Nothing is written; the previous registry file and any planted symlink
+// are left exactly as found.
+type PathSubstitutionError struct {
+	Path   string
+	Detail string
+}
+
+func (e *PathSubstitutionError) Error() string {
+	return fmt.Sprintf("%s: %s: %s", ErrPathSubstituted, e.Path, e.Detail)
+}
+
+func (e *PathSubstitutionError) Is(target error) bool { return target == ErrPathSubstituted }
 
 type Entry struct {
 	ID           string    `json:"id"`
@@ -95,6 +119,15 @@ func MutatePath(regPath string, fn func(*Registry) error) (*Registry, error) {
 // exercise transactions on temporary files.
 func mutatePath(regPath string, fn func(*Registry) error) (*Registry, error) {
 	dir := filepath.Dir(regPath)
+	// Refuse substitutions before anything is created or read: a symlinked
+	// parent or entry would otherwise redirect the lock, the reload, and the
+	// staging file before the rename-time check could see them.
+	if err := checkNotSymlink(dir, "registry parent"); err != nil {
+		return nil, err
+	}
+	if err := checkNotSymlink(regPath, "registry"); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create registry dir: %w", err)
 	}
@@ -111,6 +144,12 @@ func mutatePath(regPath string, fn func(*Registry) error) (*Registry, error) {
 		}
 		reg = &Registry{Version: currentVersion, Entries: []*Entry{}}
 	}
+	// The destination's identity at validation time is the baseline the
+	// pre-rename check compares against.
+	validated, err := destinationID(regPath)
+	if err != nil {
+		return nil, err
+	}
 	if err := fn(reg); err != nil {
 		return nil, err
 	}
@@ -119,7 +158,7 @@ func mutatePath(regPath string, fn func(*Registry) error) (*Registry, error) {
 	if err := reg.LowSpace.validate(); err != nil {
 		return nil, err
 	}
-	if err := saveAtomic(regPath, reg); err != nil {
+	if err := saveAtomic(regPath, reg, validated); err != nil {
 		return nil, err
 	}
 	return reg, nil
@@ -127,14 +166,24 @@ func mutatePath(regPath string, fn func(*Registry) error) (*Registry, error) {
 
 // saveAtomic durably replaces the registry file: serialize, write a unique
 // temp file in the same directory, fsync it, rename over the target, then
-// fsync the directory so the rename itself survives a crash. On any failure
-// the temp file is removed and the previous file is untouched.
-func saveAtomic(regPath string, r *Registry) error {
+// fsync the directory so the rename itself survives a crash. The parent is
+// opened without following a final symlink, and the destination identity
+// validated at the start of the transaction is re-checked immediately before
+// the rename, so a path substituted in between is refused and nothing is
+// written. On any failure the temp file is removed and the previous file is
+// untouched.
+func saveAtomic(regPath string, r *Registry, validated destID) error {
 	data, err := marshalRegistry(r)
 	if err != nil {
 		return fmt.Errorf("marshal registry: %w", err)
 	}
 	dir := filepath.Dir(regPath)
+	pinned, err := pinRegistryDir(dir)
+	if err != nil {
+		return err
+	}
+	defer pinned.f.Close()
+
 	f, err := os.CreateTemp(dir, tempPrefix+"*")
 	if err != nil {
 		return fmt.Errorf("create temp: %w", err)
@@ -159,11 +208,130 @@ func saveAtomic(regPath string, r *Registry) error {
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close temp: %w", err)
 	}
+	if err := verifyDestination(pinned, regPath, validated); err != nil {
+		// The parent may itself have been renamed away, in which case the
+		// deferred path-based remove cannot reach the staging file; unlink
+		// it through the pinned directory instead.
+		_ = unix.Unlinkat(int(pinned.f.Fd()), filepath.Base(tmpPath), 0)
+		return err
+	}
 	if err := seamRename(tmpPath, regPath); err != nil {
 		return fmt.Errorf("replace registry: %w", err)
 	}
 	committed = true
 	return seamSyncDir(dir)
+}
+
+// fileID is the kernel identity of a directory entry: device and inode
+// numbers. Comparing them across the transaction is how a substituted path
+// is detected regardless of what it was substituted with.
+type fileID struct {
+	dev uint64
+	ino uint64
+}
+
+func statFileID(info os.FileInfo) fileID {
+	st := info.Sys().(*syscall.Stat_t)
+	return fileID{dev: uint64(st.Dev), ino: st.Ino}
+}
+
+// destID records whether the registry path existed at validation time and,
+// if so, the identity of the file that was read.
+type destID struct {
+	exists bool
+	id     fileID
+}
+
+// checkNotSymlink refuses when the final component of path is a symlink.
+// Intermediate symlinks (a symlinked home directory, /tmp → /private/tmp)
+// are ordinary and untouched; only the entry the registry would be read
+// from or replaced at must be a real directory entry.
+func checkNotSymlink(path, what string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("resolve %s: %w", what, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return &PathSubstitutionError{Path: path, Detail: what + " is a symlink"}
+	}
+	return nil
+}
+
+// destinationID inspects the registry path without following a final
+// symlink. A symlink is refused outright; a missing file is the valid
+// pre-create state.
+func destinationID(path string) (destID, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return destID{}, nil
+	}
+	if err != nil {
+		return destID{}, fmt.Errorf("stat registry: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return destID{}, &PathSubstitutionError{Path: path, Detail: "registry path is a symlink"}
+	}
+	if !info.Mode().IsRegular() {
+		return destID{}, &PathSubstitutionError{Path: path, Detail: fmt.Sprintf("registry path is %s, not a regular file", info.Mode())}
+	}
+	return destID{exists: true, id: statFileID(info)}, nil
+}
+
+// pinnedDir is the registry's parent directory held open without following
+// a final symlink. The fd pins the directory's identity across the staging
+// window: the pre-rename check stats the path again and refuses when it no
+// longer matches, so a parent swapped for a symlink (or for any other
+// directory) cannot redirect the replacement.
+type pinnedDir struct {
+	path string
+	f    *os.File
+	id   fileID
+}
+
+func pinRegistryDir(dir string) (*pinnedDir, error) {
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, &PathSubstitutionError{Path: dir, Detail: "parent directory is a symlink"}
+		}
+		return nil, fmt.Errorf("open registry dir: %w", err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("stat registry dir: %w", err)
+	}
+	return &pinnedDir{path: dir, f: f, id: statFileID(info)}, nil
+}
+
+// verifyDestination re-checks, immediately before the rename, that the
+// parent directory still is the one the staging file was created in and
+// that the registry path still has the identity validated at the start of
+// the transaction. Any drift — a symlinked parent, a symlinked registry
+// path, or a replacement by another regular file — is a path substitution
+// between validation and replacement and is refused.
+func verifyDestination(pinned *pinnedDir, regPath string, validated destID) error {
+	info, err := os.Stat(pinned.path)
+	if err != nil {
+		return &PathSubstitutionError{Path: pinned.path, Detail: fmt.Sprintf("parent directory no longer resolvable: %v", err)}
+	}
+	if statFileID(info) != pinned.id {
+		return &PathSubstitutionError{Path: pinned.path, Detail: "parent directory was replaced during the transaction"}
+	}
+	if li, err := os.Lstat(pinned.path); err == nil && li.Mode()&os.ModeSymlink != 0 {
+		return &PathSubstitutionError{Path: pinned.path, Detail: "parent directory became a symlink"}
+	}
+	now, err := destinationID(regPath)
+	if err != nil {
+		return err
+	}
+	if now.exists != validated.exists || (now.exists && now.id != validated.id) {
+		return &PathSubstitutionError{Path: regPath, Detail: "registry file changed between validation and replacement"}
+	}
+	return nil
 }
 
 // lockRegistryFlock takes an exclusive advisory lock on lockPath and returns
