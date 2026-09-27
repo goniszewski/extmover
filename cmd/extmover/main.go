@@ -1346,23 +1346,77 @@ func parseHistoryArgs(args []string) (historyFlags, error) {
 	return hf, nil
 }
 
+// restoreFlags carries the parsed `restore` command line.
+type restoreFlags struct {
+	keep   bool
+	source string
+}
+
+// parseRestoreArgs accepts --keep before or after the source, the way
+// parseMoveArgs has since e69dd57: the standard flag package stops at the
+// first positional, but the documented form is `extmover restore <src>
+// [--keep]`. Unknown options and extra positionals are refused.
+func parseRestoreArgs(args []string) (restoreFlags, error) {
+	var rf restoreFlags
+	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.BoolVar(&rf.keep, "keep", false, "keep external copy after restore")
+
+	var flagArgs, positionals []string
+	seen := false
+	seenKeep := func(arg string) error {
+		if seen {
+			return fmt.Errorf("option --keep specified more than once (%s)", arg)
+		}
+		seen = true
+		return nil
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			positionals = append(positionals, args[i+1:]...)
+			i = len(args)
+		case arg == "--keep" || arg == "-keep":
+			if err := seenKeep(arg); err != nil {
+				return rf, err
+			}
+			flagArgs = append(flagArgs, "--keep")
+		case strings.HasPrefix(arg, "--keep=") || strings.HasPrefix(arg, "-keep="):
+			if err := seenKeep(arg); err != nil {
+				return rf, err
+			}
+			flagArgs = append(flagArgs, "--"+strings.TrimLeft(arg, "-"))
+		case strings.HasPrefix(arg, "-"):
+			return rf, fmt.Errorf("unknown option %q", arg)
+		default:
+			positionals = append(positionals, arg)
+		}
+	}
+	if err := fs.Parse(flagArgs); err != nil {
+		return rf, err
+	}
+	if len(positionals) == 0 {
+		return rf, fmt.Errorf("missing source")
+	}
+	if len(positionals) > 1 {
+		return rf, fmt.Errorf("expected one source, got %d", len(positionals))
+	}
+	rf.source = positionals[0]
+	return rf, nil
+}
+
 // runRestore copies the external copy back and untracks the entry, then
 // records the restore in the journal — which is why the path's history
 // outlives its registry entry.
 func runRestore(w io.Writer, args []string) int {
-	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	keep := fs.Bool("keep", false, "keep external copy after restore")
-	if err := fs.Parse(args); err != nil {
+	rf, err := parseRestoreArgs(args)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		fmt.Fprintln(os.Stderr, "usage: extmover restore <source> [--keep]")
 		return 1
 	}
-	if fs.NArg() < 1 {
-		fmt.Fprintln(os.Stderr, "usage: extmover restore <source> [--keep]")
-		return 1
-	}
-	src := expandHome(fs.Arg(0))
+	src := expandHome(rf.source)
 	abs, _ := filepath.Abs(src)
 
 	reg, err := registry.Load()
@@ -1377,7 +1431,7 @@ func runRestore(w io.Writer, args []string) int {
 	}
 	if err := mover.Restore(mover.RestoreOptions{
 		Entry:      e,
-		KeepCopy:   *keep,
+		KeepCopy:   rf.keep,
 		ProgressFn: func(line string) { fmt.Fprintln(w, line) },
 	}); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)

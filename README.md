@@ -274,11 +274,17 @@ matching `move`/`restore`) performs it. Undo refuses — leaving everything
 exactly as it was — when a newer move has been registered, when the original
 location is no longer the symlink the move left behind, when the external
 copy is missing or unreadable, or when a move/restore/undo staging file
-shows another operation is in progress. Content edited through the symlink
-after the move travels home: the external copy is the live data, and the
-copy-back is still verified byte-for-byte.
+shows another operation is in progress. It also refuses when the external
+copy has drifted from the manifest persisted at move time (changed content,
+sizes, modes, or symlink targets, missing files, or unexpected files):
+proceeding would delete the external copy and promote the drifted bytes to
+the sole copy. Content edited through the symlink after the move is exactly
+that drift; it travels home after you accept the current external state
+with `extmover verify <src> --baseline` and run the undo again. Entries
+moved before manifests were kept restore and undo exactly as before, behind
+a single warning.
 
-`restore` copies the external copy back via `rsync -aH --extended-attributes` (directories) or `ditto` (files), verifies it against a manifest of the external original before removing the symlink, swaps the symlink for the restored copy, and (unless `--keep`) removes the external copy. A failed verification leaves the symlink and the external copy untouched.
+`restore` copies the external copy back via `rsync -aH --extended-attributes` (directories) or `ditto` (files), verifies it against a manifest of the external original before removing the symlink, swaps the symlink for the restored copy, and (unless `--keep`) removes the external copy. Before anything is written it also compares the external copy against the manifest persisted at move time and refuses on drift — inspect it with `extmover verify <src>`, or, if the current external state is correct, accept it as the new baseline with `extmover verify <src> --baseline` and restore again. A failed verification leaves the symlink and the external copy untouched.
 
 Verification limits: extended attributes are compared on macOS only; xattrs on symlinks, ACLs, BSD file flags, and modification times are not verified; the system-managed attributes `com.apple.provenance` and `com.apple.decmpfs` are excluded from comparison; device/FIFO/socket entries are refused at verification if the copy cannot reproduce them.
 

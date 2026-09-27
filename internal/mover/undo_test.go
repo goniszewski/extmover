@@ -192,7 +192,10 @@ func TestUndoRoundTripPreservesFidelity(t *testing.T) {
 
 // TestUndoCarriesPostMoveEditsHome pins the documented semantics: content
 // edited through the symlink after the move is the live data, so undo
-// brings the edited content back instead of refusing.
+// brings the edited content back instead of refusing. An edit through the
+// symlink is manifest drift, so the accept path — re-baselining the
+// current external state, what `extmover verify <src> --baseline` does —
+// precedes the undo.
 func TestUndoCarriesPostMoveEditsHome(t *testing.T) {
 	home := t.TempDir()
 	regPath := filepath.Join(home, "registry.json")
@@ -211,8 +214,15 @@ func TestUndoCarriesPostMoveEditsHome(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := Undo(UndoOptions{Entry: entry}); err == nil {
+		t.Fatal("undo must refuse a post-move edit before it is re-baselined")
+	}
+	if _, err := WriteBaselineManifest(entry); err != nil {
+		t.Fatalf("WriteBaselineManifest (the verify --baseline path): %v", err)
+	}
+
 	if err := Undo(UndoOptions{Entry: entry}); err != nil {
-		t.Fatalf("Undo: %v", err)
+		t.Fatalf("Undo after re-baseline: %v", err)
 	}
 	assertFileContent(t, filepath.Join(fx.root, "doc.txt"), edited)
 	requireNotExist(t, dst, "external copy")

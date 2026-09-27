@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"extmover/internal/registry"
@@ -221,6 +222,104 @@ func VerifyEntry(e *registry.Entry) (VerifyResult, error) {
 	res.Changed, res.Missing, res.Unexpected, res.FilesMatched = compareManifestDetailed(stored.Entries, got)
 	res.OK = len(res.Changed) == 0 && len(res.Missing) == 0 && len(res.Unexpected) == 0
 	return res, nil
+}
+
+// maxReportedDriftPaths bounds how many example paths a DriftError lists
+// inline; the rest are summarized as counts.
+const maxReportedDriftPaths = 5
+
+// DriftError reports that the external copy no longer matches the manifest
+// persisted at move time (or last re-baselined). Restore and Undo refuse
+// with it before anything is written: proceeding would promote the drifted
+// external bytes to the sole copy of the data. Operation names the refused
+// command ("restore" or "undo"); callers set it on the error they return.
+type DriftError struct {
+	Operation  string
+	Source     string
+	Changed    []VerifyDiff
+	Missing    []string
+	Unexpected []string
+}
+
+func (e *DriftError) Error() string {
+	op := e.Operation
+	if op == "" {
+		op = "operation"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s refused: the external copy drifted from the stored manifest (%d changed, %d missing, %d unexpected)",
+		op, len(e.Changed), len(e.Missing), len(e.Unexpected))
+	if examples, more := e.examplePaths(); len(examples) > 0 {
+		b.WriteString(":")
+		for _, p := range examples {
+			b.WriteString("\n  " + p)
+		}
+		if more > 0 {
+			fmt.Fprintf(&b, "\n  and %d more", more)
+		}
+	}
+	fmt.Fprintf(&b, "\n%s would make the drifted external copy the only copy of this data. Inspect the drift:\n  extmover verify %s\nIf the current external state is correct, accept it as the new baseline, then run %s again:\n  extmover verify %s --baseline",
+		op, e.Source, op, e.Source)
+	return b.String()
+}
+
+// examplePaths renders up to maxReportedDriftPaths example paths, changed
+// first, then missing, then unexpected, and returns the overflow count.
+func (e *DriftError) examplePaths() (paths []string, more int) {
+	for _, d := range e.Changed {
+		paths = append(paths, "changed: "+d.Path)
+	}
+	for _, p := range e.Missing {
+		paths = append(paths, "missing: "+p)
+	}
+	for _, p := range e.Unexpected {
+		paths = append(paths, "unexpected: "+p)
+	}
+	if len(paths) > maxReportedDriftPaths {
+		return paths[:maxReportedDriftPaths], len(paths) - maxReportedDriftPaths
+	}
+	return paths, 0
+}
+
+// checkStoredManifest compares the external copy's current manifest (got)
+// against the manifest persisted at move time for e. A clean copy returns
+// nil; drift returns a *DriftError. An entry with no stored manifest
+// (moved before manifests were kept, or imported) returns an error wrapping
+// ErrNoStoredManifest — callers warn and keep the pre-manifest behaviour.
+// Any other error, such as a corrupt manifest file, is returned as-is and
+// must refuse the operation: corruption is never a pass.
+func checkStoredManifest(e *registry.Entry, got map[string]manifestEntry) error {
+	stored, err := loadStoredManifest(e.ID)
+	if err != nil {
+		return err
+	}
+	changed, missing, unexpected, _ := compareManifestDetailed(stored.Entries, got)
+	if len(changed) == 0 && len(missing) == 0 && len(unexpected) == 0 {
+		return nil
+	}
+	return &DriftError{Source: e.Source, Changed: changed, Missing: missing, Unexpected: unexpected}
+}
+
+// storedManifestGate applies the drift gate shared by Restore and Undo,
+// right after each builds the external copy's manifest and before any
+// write. Drift refuses with the *DriftError (named for op); a missing
+// stored manifest is exactly one stderr warning line and today's
+// behaviour; any other manifest error refuses.
+func storedManifestGate(op string, e *registry.Entry, got map[string]manifestEntry) error {
+	err := checkStoredManifest(e, got)
+	if err == nil {
+		return nil
+	}
+	var drift *DriftError
+	if errors.As(err, &drift) {
+		drift.Operation = op
+		return drift
+	}
+	if errors.Is(err, ErrNoStoredManifest) {
+		fmt.Fprintf(os.Stderr, "warning: skipping stored-manifest drift check for %s: %v\n", ManifestPath(e.ID), err)
+		return nil
+	}
+	return err
 }
 
 // compareManifestDetailed classifies the differences between the recorded

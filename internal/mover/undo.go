@@ -79,7 +79,10 @@ func operationMarkers(e *registry.Entry) []string {
 // Content edited through the symlink after the move is not "changed" for
 // this plan: the external copy is the single live copy of the data, so undo
 // carries the current content home (verified byte-for-byte during apply)
-// instead of refusing, which would trap the data behind the symlink.
+// instead of refusing, which would trap the data behind the symlink. The
+// stored-manifest drift gate in Undo is the check that asks first: edits
+// through the symlink are drift, and undo proceeds only once they are
+// re-baselined with `verify --baseline`.
 func PlanUndo(reg *registry.Registry, e *registry.Entry) UndoPlan {
 	plan := UndoPlan{Source: filepath.Clean(e.Source), Destination: filepath.Clean(e.ExternalPath)}
 
@@ -228,6 +231,12 @@ func (e *UndoPlanError) Unwrap() []error {
 //   - Reverse preflight (PlanUndo) refuses before any write: missing or
 //     replaced original location, missing external copy, newer move
 //     registered, or an operation-in-progress marker.
+//   - The external copy is compared against the manifest persisted at move
+//     time (or the last accepted `verify --baseline`) before anything is
+//     staged: drift refuses the undo, because proceeding would delete the
+//     external copy and promote drifted bytes to the sole copy. Entries
+//     without a stored manifest keep the pre-manifest behaviour behind one
+//     warning.
 //   - The staging copy is verified against a manifest of the external
 //     original (SHA-256 per file, sizes, modes, kinds, symlink targets,
 //     xattrs) before the swap; any mismatch discards the staging copy and
@@ -263,6 +272,14 @@ func Undo(opts UndoOptions) error {
 	extManifest, err := buildManifest(e.ExternalPath)
 	if err != nil {
 		return fmt.Errorf("manifest external: %w", err)
+	}
+
+	// Refuse drift from the manifest persisted at move time before staging
+	// anything: undo would delete the external copy and promote these bytes
+	// to the sole copy. Entries without a stored manifest keep today's
+	// behaviour behind one warning.
+	if err := storedManifestGate("undo", e, extManifest); err != nil {
+		return err
 	}
 
 	tmp := e.Source + undoTempSuffix

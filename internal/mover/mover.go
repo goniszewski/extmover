@@ -180,6 +180,14 @@ func Restore(opts RestoreOptions) error {
 		return fmt.Errorf("manifest external: %w", err)
 	}
 
+	// Refuse drift from the manifest persisted at move time before anything
+	// is written: restoring would delete the external copy and promote
+	// these bytes to the sole copy. Entries without a stored manifest keep
+	// today's behaviour behind one warning.
+	if err := storedManifestGate("restore", e, extManifest); err != nil {
+		return err
+	}
+
 	tmp := src + ".restore-tmp"
 	if err := copyPath(e.ExternalPath, tmp, extFi.IsDir(), opts.ProgressFn); err != nil {
 		os.RemoveAll(tmp)
