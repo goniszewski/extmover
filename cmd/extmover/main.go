@@ -162,6 +162,26 @@ func cmdList(args []string) {
 	runList(os.Stdout, args)
 }
 
+// cliStatusLabel maps the shared classifier's five states to the labels the
+// CLI prints. list and doctor both print through it, so the two commands
+// cannot disagree about what an entry is called.
+func cliStatusLabel(s status.Status) string {
+	switch s {
+	case status.StatusOK:
+		return "OK"
+	case status.StatusOffline:
+		return "OFFLINE"
+	case status.StatusBrokenSymlink:
+		return "BROKEN-SYMLINK"
+	case status.StatusBrokenExterna:
+		return "BROKEN-EXT"
+	case status.StatusBrokenBoth:
+		return "BROKEN"
+	default:
+		return "BROKEN"
+	}
+}
+
 func runList(w io.Writer, args []string) {
 	fs := flag.NewFlagSet("list", flag.ExitOnError)
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -176,20 +196,11 @@ func runList(w io.Writer, args []string) {
 	}
 
 	vols, _ := listExternal()
+	entries, _ := status.EvaluateAll(reg, vols)
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "SOURCE\tDISK\tSIZE\tSTATUS")
-	for _, e := range reg.Entries {
-		status := "OK"
-		if _, err := os.Stat(e.ExternalPath); err != nil {
-			status = "OFFLINE"
-			for _, v := range vols {
-				if v.UUID == e.DiskUUID {
-					status = "BROKEN"
-					break
-				}
-			}
-		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.Source, e.DiskName, humanBytes(e.SizeBytes), status)
+	for _, e := range entries {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.Source, e.DiskName, humanBytes(e.RecordedSizeBytes), cliStatusLabel(e.Status))
 	}
 	tw.Flush()
 }
@@ -1852,48 +1863,35 @@ func runVersion(w io.Writer, args []string) {
 }
 
 func cmdDoctor(args []string) {
-	reg, err := registry.Load()
-	die(err)
-	vols, _ := disks.ListExternal()
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "STATUS\tSOURCE\tEXTERNAL")
-	problems := 0
-	for _, e := range reg.Entries {
-		fi, err := os.Lstat(e.Source)
-		symOK := err == nil && fi.Mode()&os.ModeSymlink != 0
-		_, extErr := os.Stat(e.ExternalPath)
-		extOK := extErr == nil
+	os.Exit(runDoctor(os.Stdout, args))
+}
 
-		status := "OK"
-		switch {
-		case !symOK && !extOK:
-			status = "BROKEN"
-		case !symOK:
-			status = "BROKEN-SYMLINK"
-		case !extOK:
-			diskMounted := false
-			for _, v := range vols {
-				if v.UUID == e.DiskUUID {
-					diskMounted = true
-					break
-				}
-			}
-			if diskMounted {
-				status = "BROKEN-EXT"
-			} else {
-				status = "OFFLINE"
-			}
-		}
-		if status != "OK" {
+// runDoctor classifies every entry with the shared status read model and
+// exits 1 when any entry is not ok (offline counts as needing attention:
+// the external copy cannot be verified until its disk mounts).
+func runDoctor(w io.Writer, args []string) int {
+	reg, err := registry.Load()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	vols, _ := listExternal()
+	entries, _ := status.EvaluateAll(reg, vols)
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "STATUS\tSOURCE\tEXTERNAL")
+	problems := 0
+	for _, e := range entries {
+		if e.Status != status.StatusOK {
 			problems++
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\n", status, e.Source, e.ExternalPath)
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", cliStatusLabel(e.Status), e.Source, e.ExternalPath)
 	}
-	w.Flush()
+	tw.Flush()
 	if problems > 0 {
 		fmt.Fprintf(os.Stderr, "doctor: %d entries need attention\n", problems)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 func cmdService(args []string) {

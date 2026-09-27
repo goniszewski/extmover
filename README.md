@@ -140,7 +140,7 @@ extmover move ~/large-directory --to FD417272-B91F-4A56-9AA8-39F5BB8CC871
 
 ### `status --json`
 
-`status` prints the shared read model produced by `internal/status` — the same classifier the TUI and future GUI consume. Each entry carries its recorded registry fields (`id`, `source`, `external_path`, `disk_uuid`, `disk_name`, `recorded_size_bytes`, `moved_at`, `imported`) plus the live verification result (`status`, `source_kind`, `read_target`, `disk_mounted`, `disk_mount_point`, `checked_at`), the safe-action flags `repair_safe` and `restore_safe`, and any `warnings`. A `summary` counts entries per status. The command is a read model, not a gate: it always exits 0 (use `doctor` for the exit-code gate).
+`status` prints the shared read model produced by `internal/status` — the same classifier `list`, `doctor`, and the TUI Status column consume. Each entry carries its recorded registry fields (`id`, `source`, `external_path`, `disk_uuid`, `disk_name`, `recorded_size_bytes`, `moved_at`, `imported`) plus the live verification result (`status`, `source_kind`, `read_target`, `disk_mounted`, `disk_mount_point`, `checked_at`), the safe-action flags `repair_safe` and `restore_safe`, and any `warnings`. A `summary` counts entries per status. The command is a read model, not a gate: it always exits 0 (use `doctor` for the exit-code gate).
 
 Statuses map deterministically to fixture states:
 
@@ -149,6 +149,18 @@ Statuses map deterministically to fixture states:
 - `broken_symlink` — the source is missing, replaced by a real file/directory, or the symlink points somewhere other than the recorded external path. This is locally certain, so it is reported even while the disk is offline (with a warning that the external copy is unverified).
 - `broken_external` — disk mounted and link correct, but the external copy is not reachable at the recorded path (includes a volume that remounted under a new name until repair).
 - `broken_both` — disk mounted, but neither the link nor the external copy is usable.
+
+`list`, `doctor`, and the TUI's Status column all classify through this same read model — none of them re-derives the state itself, so the three surfaces cannot disagree. Each renames the five statuses for its audience:
+
+| status | `list` / `doctor` label | TUI Status column |
+| --- | --- | --- |
+| `ok` | `OK` | `OK` (an imported entry shows `IMPORT`) |
+| `offline` | `OFFLINE` | `OFFLINE` |
+| `broken_symlink` | `BROKEN-SYMLINK` | `BAD LINK` |
+| `broken_external` | `BROKEN-EXT` | `NO COPY` |
+| `broken_both` | `BROKEN` | `BROKEN` |
+
+`doctor` is the exit-code gate: it exits 1 when any entry is not `ok` — offline entries count, since their external copy cannot be verified until the disk mounts.
 
 ### `repair --plan` and `repair <src>` (repair center)
 

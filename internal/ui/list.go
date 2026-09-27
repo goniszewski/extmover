@@ -16,6 +16,7 @@ import (
 	"extmover/internal/disks"
 	"extmover/internal/mover"
 	"extmover/internal/registry"
+	"extmover/internal/status"
 )
 
 type entryRow struct {
@@ -89,25 +90,35 @@ func (m *listModel) setEntries(reg *registry.Registry, vols []disks.Volume) {
 	m.applyFilter()
 }
 
+// entryStatus maps the shared classifier's verdict to the TUI's Status
+// column. Every label fits the column's 8 cells and has a styleStatus
+// entry (see tuiStatusLabel), so a state can never render unstyled.
 func entryStatus(e *registry.Entry, vols []disks.Volume) string {
-	fi, err := os.Lstat(e.Source)
-	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
-		return "BROKEN"
-	}
-	if _, err := os.Stat(e.ExternalPath); err != nil {
-		// disk mounted but the external copy is gone — same state
-		// `extmover doctor` reports as BROKEN-EXT
-		for _, v := range vols {
-			if v.UUID == e.DiskUUID {
-				return "BROKEN-EXT"
-			}
-		}
-		return "OFFLINE"
-	}
-	if e.Imported {
+	m := status.Evaluate(e, vols)
+	if m.Status == status.StatusOK && e.Imported {
 		return "IMPORT"
 	}
-	return "OK"
+	return tuiStatusLabel(m.Status)
+}
+
+// tuiStatusLabel is the TUI's one mapping from the shared classifier's
+// states to column labels: OK (fits, 2 cells), OFFLINE (7), BAD LINK (8),
+// NO COPY (7), BROKEN (6).
+func tuiStatusLabel(s status.Status) string {
+	switch s {
+	case status.StatusOK:
+		return "OK"
+	case status.StatusOffline:
+		return "OFFLINE"
+	case status.StatusBrokenSymlink:
+		return "BAD LINK"
+	case status.StatusBrokenExterna:
+		return "NO COPY"
+	case status.StatusBrokenBoth:
+		return "BROKEN"
+	default:
+		return "BROKEN"
+	}
 }
 
 func (m *listModel) applyFilter() {
