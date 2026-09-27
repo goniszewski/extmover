@@ -92,6 +92,17 @@ func NewApp() *App {
 	}
 }
 
+// busyNotice is the footer shown while an operation runs; every key that
+// could abandon the operation is refused while it is on screen.
+const busyNotice = "operation in progress — wait for it to finish"
+
+// busy reports whether a move or restore is in its progress step, i.e. its
+// operation is running and its completion message has not arrived yet.
+func (a *App) busy() bool {
+	return (a.screen == screenMove && a.moveW.step == moveStepProgress) ||
+		(a.screen == screenRestore && a.restore.step == restoreStepProgress)
+}
+
 func (a *App) Init() tea.Cmd {
 	return tea.Batch(
 		func() tea.Msg {
@@ -151,7 +162,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case moveCompleteMsg:
-		a.screen = screenList
+		// Return to the list only if the move's own screen is still
+		// showing; this completion also ends the busy state.
+		if a.screen == screenMove {
+			a.screen = screenList
+		}
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
 		} else if msg.entry == nil {
@@ -180,7 +195,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case restoreCompleteMsg:
-		a.screen = screenList
+		// Return to the list only if the restore's own screen is still
+		// showing; this completion also ends the busy state.
+		if a.screen == screenRestore {
+			a.screen = screenList
+		}
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
 		} else {
@@ -310,6 +329,14 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, extraCmd
 
 	case tea.KeyMsg:
+		// A running move or restore owns the TUI until its completion
+		// message arrives: the registry write and journal record happen
+		// then, so leaving earlier would strand an untracked link or a
+		// half-restored source. Every key is refused; the footer carries
+		// the busy notice.
+		if a.busy() {
+			return a, nil
+		}
 		if key.Matches(msg, keys.Quit) && a.screen == screenList {
 			return a, tea.Quit
 		}
@@ -360,9 +387,12 @@ func (a *App) View() string {
 	}
 
 	footer := shortHelp()
-	if a.errMsg != "" {
+	switch {
+	case a.busy():
+		footer = styleWarn.Render("⏳ " + busyNotice)
+	case a.errMsg != "":
 		footer = styleError.Render("✗ " + a.errMsg)
-	} else if a.status != "" {
+	case a.status != "":
 		footer = styleOK.Render("✓ " + a.status)
 	}
 

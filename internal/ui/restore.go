@@ -18,13 +18,20 @@ const (
 	restoreStepProgress
 )
 
+// restoreOp performs the TUI's restore; a seam so tests can run a fake
+// operation with nothing on disk.
+var restoreOp = mover.Restore
+
 type restoreModel struct {
 	entry    *registry.Entry
 	keepCopy bool
 	step     restoreStep
 	spinner  spinner.Model
 	logs     []string
-	err      string
+	// listen re-arms the running restore's progress stream, as in
+	// moveModel.
+	listen tea.Cmd
+	err    string
 }
 
 func newRestoreModel(entry *registry.Entry) restoreModel {
@@ -44,7 +51,8 @@ func (m restoreModel) update(msg tea.Msg) (restoreModel, tea.Cmd) {
 				m.keepCopy = !m.keepCopy
 			case key.Matches(msg, keys.Confirm):
 				m.step = restoreStepProgress
-				return m, tea.Batch(m.spinner.Tick, m.doRestore())
+				start := m.startRestore()
+				return m, tea.Batch(m.spinner.Tick, start)
 			}
 		}
 
@@ -58,25 +66,31 @@ func (m restoreModel) update(msg tea.Msg) (restoreModel, tea.Cmd) {
 			if len(m.logs) > 5 {
 				m.logs = m.logs[len(m.logs)-5:]
 			}
+			return m, m.listen
 		}
 	}
 	return m, nil
 }
 
-func (m restoreModel) doRestore() tea.Cmd {
-	entryID := m.entry.ID
-	source := m.entry.Source
-	externalPath := m.entry.ExternalPath
-	return func() tea.Msg {
-		err := mover.Restore(mover.RestoreOptions{
-			Entry:    m.entry,
-			KeepCopy: m.keepCopy,
-			ProgressFn: func(line string) {
-				// fire-and-forget; main loop picks up via progressMsg if needed
-			},
+// startRestore launches the restore on a goroutine and returns the command
+// that streams its progress lines to the UI, one per message, ending with
+// the restoreCompleteMsg.
+func (m *restoreModel) startRestore() tea.Cmd {
+	entry, keep := m.entry, m.keepCopy
+	m.listen = streamProgress(func(send func(string)) tea.Msg {
+		err := restoreOp(mover.RestoreOptions{
+			Entry:      entry,
+			KeepCopy:   keep,
+			ProgressFn: send,
 		})
-		return restoreCompleteMsg{entryID: entryID, source: source, externalPath: externalPath, err: err}
-	}
+		return restoreCompleteMsg{
+			entryID:      entry.ID,
+			source:       entry.Source,
+			externalPath: entry.ExternalPath,
+			err:          err,
+		}
+	})
+	return m.listen
 }
 
 func (m restoreModel) view() string {
