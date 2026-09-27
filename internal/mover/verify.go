@@ -1,9 +1,11 @@
 package mover
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -21,6 +23,27 @@ var ErrNoStoredManifest = errors.New("no stored manifest for this entry")
 
 // manifestVersion is the stored manifest file format version.
 const manifestVersion = 1
+
+// maxStoredManifestBytesDefault caps how large a stored manifest file may
+// be. Only extmover writes these files, and manifests of real trees stay
+// far below the cap (~240 bytes of JSON per node, so the ceiling still
+// admits roughly a million nodes); anything larger is not a manifest this
+// tool wrote, and reading it into memory first would let a swapped-in file
+// dictate the process's allocation.
+const maxStoredManifestBytesDefault = 256 << 20
+
+// maxStoredManifestBytes is the ceiling in force. A variable seeded from
+// the constant only so tests can shrink it; production code must treat it
+// as the constant's value.
+var maxStoredManifestBytes = int64(maxStoredManifestBytesDefault)
+
+// ErrManifestTooLarge reports that a stored manifest file is over the byte
+// ceiling, so it was rejected before its contents were read.
+var ErrManifestTooLarge = errors.New("stored manifest exceeds size limit")
+
+// ErrManifestTrailingData reports that a stored manifest file carries bytes
+// after its single JSON document.
+var ErrManifestTrailingData = errors.New("trailing data after stored manifest")
 
 // ManifestsDir is where per-entry manifests live: beside the registry, not
 // on the external disk, so the external copy stays byte-identical to what
@@ -125,19 +148,47 @@ func persistStoredManifest(stored StoredManifest) error {
 
 // loadStoredManifest reads a stored manifest. A missing file is reported as
 // ErrNoStoredManifest so callers can distinguish the unbaseline-d state
-// from corruption.
+// from corruption. Files over maxStoredManifestBytes are rejected before
+// their contents are read, and the payload must be exactly one JSON object
+// with nothing but whitespace after it.
 func loadStoredManifest(entryID string) (StoredManifest, error) {
 	path := ManifestPath(entryID)
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if os.IsNotExist(err) {
 		return StoredManifest{}, fmt.Errorf("%w: moved before manifests were kept; write one with: extmover verify <source> --baseline", ErrNoStoredManifest)
 	}
 	if err != nil {
 		return StoredManifest{}, fmt.Errorf("read manifest %s: %w", path, err)
 	}
+	defer f.Close()
+
+	// The Stat check refuses an oversized file before any allocation; the
+	// limited read keeps a file grown between Stat and read from turning
+	// the same refusal back into an unbounded one.
+	fi, err := f.Stat()
+	if err != nil {
+		return StoredManifest{}, fmt.Errorf("read manifest %s: %w", path, err)
+	}
+	if fi.Size() > maxStoredManifestBytes {
+		return StoredManifest{}, fmt.Errorf("%w: %s is %d bytes, limit is %d", ErrManifestTooLarge, path, fi.Size(), maxStoredManifestBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxStoredManifestBytes+1))
+	if err != nil {
+		return StoredManifest{}, fmt.Errorf("read manifest %s: %w", path, err)
+	}
+	if int64(len(data)) > maxStoredManifestBytes {
+		return StoredManifest{}, fmt.Errorf("%w: %s is over %d bytes", ErrManifestTooLarge, path, maxStoredManifestBytes)
+	}
+
+	// Exactly one JSON object: a second Decode must hit end of input, so
+	// trailing whitespace passes and any other trailing byte is corruption.
+	dec := json.NewDecoder(bytes.NewReader(data))
 	var stored StoredManifest
-	if err := json.Unmarshal(data, &stored); err != nil {
+	if err := dec.Decode(&stored); err != nil {
 		return StoredManifest{}, fmt.Errorf("parse manifest %s: %w", path, err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return StoredManifest{}, fmt.Errorf("%w: %s", ErrManifestTrailingData, path)
 	}
 	if stored.Version != manifestVersion {
 		return StoredManifest{}, fmt.Errorf("manifest %s has unsupported version %d", path, stored.Version)
