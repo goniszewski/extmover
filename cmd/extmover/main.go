@@ -1737,8 +1737,16 @@ func repairPreflightRefusal(state status.RepairState, m status.Entry) string {
 
 // runImport registers untracked external symlinks and journals one record
 // per entry actually added; sources already in the registry are skipped by
-// AddIfNew and record nothing.
+// AddIfNew and record nothing. Arguments that begin with `-` are refused
+// with the usage line — `import --help` must not walk a root named --help.
 func runImport(w io.Writer, args []string) int {
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "-") {
+			fmt.Fprintf(os.Stderr, "error: import takes roots, not options: %s\n", arg)
+			fmt.Fprintln(os.Stderr, "usage: extmover import [<root>...]")
+			return 1
+		}
+	}
 	roots := args
 	if len(roots) == 0 {
 		roots = scanner.DefaultRoots()

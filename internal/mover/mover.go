@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/oklog/ulid/v2"
 
@@ -151,8 +152,50 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 	return entry, nil
 }
 
+// isMountPointPath is a package-level seam so tests can inject the
+// mount-point classification.
+var isMountPointPath = isMountPoint
+
+// isMountPoint reports whether path is the root of a mounted volume: either
+// its device differs from its parent directory's device, or the cleaned
+// path is syntactically a /Volumes/<name> root — the syntactic branch also
+// catches a vanished or unmounted mount point that Stat can no longer
+// classify.
+func isMountPoint(path string) bool {
+	cleaned := filepath.Clean(path)
+	if fi, err := os.Stat(cleaned); err == nil {
+		if parent, err := os.Stat(filepath.Dir(cleaned)); err == nil {
+			dev, devOK := devOf(fi)
+			parentDev, parentDevOK := devOf(parent)
+			if devOK && parentDevOK && dev != parentDev {
+				return true
+			}
+		}
+	}
+	rest, ok := strings.CutPrefix(cleaned, "/Volumes/")
+	return ok && rest != "" && !strings.Contains(rest, "/")
+}
+
+// devOf extracts a FileInfo's device id; ok is false when the platform's
+// syscall stat type is unavailable, so only the syntactic check applies.
+func devOf(fi os.FileInfo) (uint64, bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return uint64(st.Dev), true
+}
+
 func Restore(opts RestoreOptions) error {
 	e := opts.Entry
+
+	// Defence in depth for entries that are already registered: restoring a
+	// mount point would copy the whole volume home and then RemoveAll the
+	// volume itself. Nothing is written on refusal.
+	if isMountPointPath(e.ExternalPath) {
+		return fmt.Errorf("refusing to restore: external path %s is a volume root, not a tracked external copy", e.ExternalPath)
+	}
+
 	src := e.Source
 
 	fi, err := os.Lstat(src)
