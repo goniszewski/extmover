@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -17,6 +19,7 @@ import (
 	"extmover/internal/disks"
 	"extmover/internal/journal"
 	"extmover/internal/mover"
+	"extmover/internal/planner"
 	"extmover/internal/registry"
 	"extmover/internal/scanner"
 	"extmover/internal/status"
@@ -57,6 +60,8 @@ func main() {
 		os.Exit(runStatus(os.Stdout, os.Args[2:]))
 	case "move":
 		os.Exit(runMove(os.Stdout, os.Args[2:]))
+	case "plan":
+		os.Exit(runPlan(os.Stdout, os.Args[2:]))
 	case "undo":
 		os.Exit(runUndo(os.Stdout, os.Args[2:]))
 	case "verify":
@@ -718,6 +723,248 @@ func parseUndoArgs(args []string) (undoFlags, error) {
 		return uf, fmt.Errorf("--dry-run and --apply are mutually exclusive")
 	}
 	return uf, nil
+}
+
+// planFlags carries the parsed `plan` command line.
+type planFlags struct {
+	toDisk string
+	asJSON bool
+	roots  []string
+}
+
+// planPayload is the "plan" command's part of the v1 JSON contract: the
+// reclaimable-space planner's read model for the requested roots. complete
+// is false when any path was unreadable or the scan was interrupted — the
+// totals then undercount what is on disk. The command never moves, writes,
+// or offers to start a move.
+type planPayload struct {
+	Complete    bool                  `json:"complete"`
+	Roots       []string              `json:"roots"`
+	Refused     []planner.RefusedRoot `json:"refused,omitempty"`
+	Excluded    []planner.Exclusion   `json:"excluded,omitempty"`
+	Unreadable  []planner.Unreadable  `json:"unreadable,omitempty"`
+	Candidates  []planner.Candidate   `json:"candidates"`
+	Destination *disks.Volume         `json:"destination,omitempty"`
+	Totals      planner.Totals        `json:"totals"`
+	Error       string                `json:"error,omitempty"`
+}
+
+// runPlan performs the plan command and returns the process exit code.
+// The scan is strictly read-only; SIGINT stops it promptly and reports the
+// partial results marked incomplete with exit code 130.
+func runPlan(w io.Writer, args []string) int {
+	pf, err := parsePlanArgs(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "usage: extmover plan <root>... [--to <disk>] [--json]")
+		return 1
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	// The first SIGINT cancels the scan; stop() afterwards restores default
+	// handling, so a second SIGINT kills the process outright.
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+	return runPlanContext(w, os.Stderr, pf, ctx)
+}
+
+// runPlanContext is the plan command's core: resolve the destination the
+// same way move does, scan the roots through the planner, and report the
+// read model — 130 when the scan was interrupted, 0 otherwise (per-root
+// refusals and unreadable paths are itemized in the payload, not fatal).
+func runPlanContext(w, errw io.Writer, pf planFlags, ctx context.Context) int {
+	roots := make([]string, 0, len(pf.roots))
+	for _, r := range pf.roots {
+		roots = append(roots, expandHome(r))
+	}
+
+	vols, err := listExternal()
+	if err != nil {
+		return planError(w, errw, pf, err)
+	}
+	if len(vols) == 0 {
+		return planError(w, errw, pf, fmt.Errorf("no external disks mounted"))
+	}
+	vol, err := selectMoveVolume(vols, pf.toDisk)
+	if err != nil {
+		return planError(w, errw, pf, err)
+	}
+	reg, err := registry.Load()
+	if err != nil {
+		return planError(w, errw, pf, err)
+	}
+
+	res, scanErr := planner.Scan(ctx, roots, planner.Options{
+		Registry:    reg,
+		Volumes:     vols,
+		Destination: vol,
+	})
+
+	v := vol
+	payload := planPayload{
+		Complete:    res.Complete,
+		Roots:       res.Roots,
+		Refused:     res.Refused,
+		Excluded:    res.Excluded,
+		Unreadable:  res.Unreadable,
+		Candidates:  res.Candidates,
+		Destination: &v,
+		Totals:      res.Totals,
+	}
+	if pf.asJSON {
+		if err := contract.Write(w, "plan", payload); err != nil {
+			fmt.Fprintln(errw, "error:", err)
+			return 1
+		}
+	} else {
+		writePlanText(w, payload)
+	}
+	if scanErr != nil {
+		fmt.Fprintln(errw, "plan: interrupted — the scan stopped early and the results are partial")
+		return 130
+	}
+	return 0
+}
+
+// planError reports a plan failure and returns exit code 1: as an
+// error-member envelope in JSON mode, or the historic "error:" line on
+// stderr otherwise.
+func planError(w, errw io.Writer, pf planFlags, err error) int {
+	if pf.asJSON {
+		payload := planPayload{Complete: false, Error: err.Error()}
+		if writeErr := contract.Write(w, "plan", payload); writeErr != nil {
+			fmt.Fprintln(errw, "error:", writeErr)
+		}
+		return 1
+	}
+	fmt.Fprintln(errw, "error:", err)
+	return 1
+}
+
+// writePlanText renders the plan for a human: one row per candidate with
+// its sizes and move verdict, then exclusions, refusals, unreadable paths,
+// and the totals over the selected set.
+func writePlanText(w io.Writer, p planPayload) {
+	fmt.Fprintln(w, "Reclaimable-space plan (read-only, nothing moved):")
+	if p.Destination != nil {
+		fmt.Fprintf(w, "  destination:  %s (%s), %s free\n",
+			p.Destination.Name, p.Destination.MountPoint, humanBytes(p.Destination.FreeBytes))
+	}
+	if len(p.Candidates) == 0 {
+		fmt.Fprintln(w, "  no candidates found.")
+	} else {
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "  PATH\tLOGICAL\tRECLAIM\tFILES\tDIRS\tLINKS\tMOVE PLAN")
+		for _, c := range p.Candidates {
+			verdict := ""
+			if c.Plan != nil {
+				verdict = "admissible"
+				if !c.Plan.Admissible {
+					var failed []string
+					for _, chk := range c.Plan.Checks {
+						if !chk.OK {
+							failed = append(failed, chk.Name)
+						}
+					}
+					verdict = "refused: " + strings.Join(failed, ", ")
+				}
+			}
+			note := ""
+			if c.Incomplete {
+				note = " (incomplete)"
+			}
+			fmt.Fprintf(tw, "  %s%s\t%s\t%s\t%d\t%d\t%d\t%s\n",
+				c.Path, note, humanBytes(c.LogicalBytes), humanBytes(c.ReclaimedBytes),
+				c.FileCount, c.DirCount, c.SymlinkCount, verdict)
+		}
+		tw.Flush()
+	}
+	for _, x := range p.Excluded {
+		if x.Detail != "" {
+			fmt.Fprintf(w, "  excluded (%s: %s): %s\n", x.Reason, x.Detail, x.Path)
+		} else {
+			fmt.Fprintf(w, "  excluded (%s): %s\n", x.Reason, x.Path)
+		}
+	}
+	for _, r := range p.Refused {
+		line := fmt.Sprintf("  refused (%s): %s", r.Reason, r.Path)
+		if r.Detail != "" {
+			line += ": " + r.Detail
+		}
+		fmt.Fprintln(w, line)
+	}
+	for _, u := range p.Unreadable {
+		fmt.Fprintf(w, "  unreadable: %s (%s)\n", u.Path, u.Error)
+	}
+	if !p.Complete {
+		fmt.Fprintf(w, "  ! totals are incomplete: %d unreadable path(s) are missing from them\n", len(p.Unreadable))
+	}
+	fmt.Fprintf(w, "  selected: %d candidate(s), %s logical, ~%s reclaimable\n",
+		p.Totals.SelectedCount, humanBytes(p.Totals.LogicalBytes), humanBytes(p.Totals.ReclaimedBytes))
+}
+
+// parsePlanArgs accepts --to/--json before or after the root paths,
+// mirroring the move command's flag handling.
+func parsePlanArgs(args []string) (planFlags, error) {
+	var pf planFlags
+	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&pf.toDisk, "to", "", "disk name or UUID")
+	fs.BoolVar(&pf.asJSON, "json", false, "output JSON")
+
+	var flagArgs, positionals []string
+	seen := map[string]bool{}
+	seenFlag := func(name string) error {
+		if seen[name] {
+			return fmt.Errorf("option --%s specified more than once", name)
+		}
+		seen[name] = true
+		return nil
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			positionals = append(positionals, args[i+1:]...)
+			i = len(args)
+		case arg == "--to" || arg == "-to":
+			if err := seenFlag("to"); err != nil {
+				return pf, err
+			}
+			if i+1 >= len(args) {
+				return pf, fmt.Errorf("missing value for %s", arg)
+			}
+			flagArgs = append(flagArgs, arg, args[i+1])
+			i++
+		case strings.HasPrefix(arg, "--to=") || strings.HasPrefix(arg, "-to="):
+			if err := seenFlag("to"); err != nil {
+				return pf, err
+			}
+			flagArgs = append(flagArgs, arg)
+		case arg == "--json" || arg == "-json" ||
+			strings.HasPrefix(arg, "--json=") || strings.HasPrefix(arg, "-json="):
+			name := strings.TrimLeft(arg, "-")
+			if err := seenFlag(name); err != nil {
+				return pf, err
+			}
+			flagArgs = append(flagArgs, "--"+name)
+		case strings.HasPrefix(arg, "-"):
+			return pf, fmt.Errorf("unknown option %q", arg)
+		default:
+			positionals = append(positionals, arg)
+		}
+	}
+
+	if err := fs.Parse(flagArgs); err != nil {
+		return pf, err
+	}
+	if len(positionals) == 0 {
+		return pf, fmt.Errorf("missing root: give at least one folder to scan")
+	}
+	pf.roots = positionals
+	return pf, nil
 }
 
 // verifyFlags carries the parsed `verify` command line.
@@ -1715,6 +1962,11 @@ Usage:
   extmover status [--json]    live state of every entry (ok/offline/broken_*)
   extmover move <src> [--to <disk>] [--dry-run] [--json]
                               plan (--dry-run) or perform a move
+  extmover plan <root>... [--to <disk>] [--json]
+                              show what could be moved out of the chosen
+                              folders and what it would reclaim (strictly
+                              read-only; SIGINT reports the partial scan,
+                              exit 130)
   extmover undo [--dry-run|--apply] [--json]
                               reverse the most recent move (no path: it
                               always targets the single latest move)

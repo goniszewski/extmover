@@ -78,6 +78,10 @@ extmover list [--json]                  # list tracked entries
 extmover status [--json]                # live state of every entry (always exits 0)
 extmover move <src> [--to <disk>] [--dry-run] [--json]
                                         # plan (--dry-run) or perform a move
+extmover plan <root>... [--to <disk>] [--json]
+                                        # reclaimable-space planner: what could
+                                        # be moved out of the chosen folders
+                                        # (strictly read-only)
 extmover undo [--dry-run|--apply] [--json]
                                         # reverse the most recent move
 extmover verify <src> [--baseline] [--json]
@@ -171,6 +175,31 @@ Only offered actions are listed. `recreate-link` is the existing `repair`; `rest
 `move --dry-run` resolves the destination exactly as the actual move would (same `--to` selection, same `<mount>/extmover/<base>` layout) and runs the shared preflight (`mover.PlanMove`) without creating any directory, file, registry entry, or copy process. The envelope carries `dry_run`, `admissible`, the resolved `source`/`destination`/`disk`, and a `plan` with logical byte totals (`logical_bytes`, file/dir/symlink counts), named `checks` (`source_exists`, `source_not_symlink`, `source_readable`, `destination_free`, `volume_identity`, `volume_external`, `volume_capacity`), and non-blocking `warnings` (symlinked ancestors, destination parent creation, unverified capacity). The exit code is 1 when the plan is inadmissible.
 
 The actual move runs the same preflight before its first write, so the CLI, the TUI, and the Finder Quick Action cannot disagree about admissibility — a refusal surfaces as `error` with the failed `plan` in the JSON envelope. Capacity uses the logical source size plus a 5% margin against the destination volume's free space; unreadable sources and destination collisions are refused before any data is copied.
+
+### `plan <root>... [--to <disk>] [--json]` (reclaimable-space planner)
+
+`extmover plan` answers a different question than `move --dry-run`: *what could be moved out of the folders I choose, and what would that reclaim?* It is strictly read-only — it never moves, deletes, or writes anything, never follows a symlink, never leaves the selected roots, and offers no way to start a move from its output. Candidates are the **immediate children** of each root, each with recursive totals:
+
+- `logical_bytes` — the sum of regular-file sizes.
+- `physical_bytes` — the allocated blocks of regular files, with each hard-linked inode counted once; a sparse file honestly reports physical < logical.
+- `reclaimed_bytes` — the expected reclaimed internal bytes (the physical size; moving a candidate to the external disk frees that much here).
+- `file_count`, `dir_count`, `symlink_count` — same accounting as `move --dry-run` (the candidate folder itself counts as a directory); symlinks are never followed and add no content bytes.
+- `plan` — the candidate's `move --dry-run` verdict, produced by the same shared preflight (`mover.PlanMove`) against the resolved destination's `<mount>/extmover/<name>` path. `plan` never re-derives those checks.
+
+The destination is selected exactly as `move` selects one (`--to` name or UUID, else the registry default, else the first mounted external; the envelope reports it under `destination` with its `free_bytes`). With no external disk mounted the command fails like `move` does.
+
+Paths are **excluded** (itemized with a machine-readable `reason`, never offered as candidates):
+
+- `denylist` — the structural denylist: the system namespaces `/System`, `/usr`, `/bin`, `/sbin`, `/private`, `/Library`, `/opt`, `/Volumes` (matched by exact path or prefix), plus `~/Library` itself (exact match) and `~/Library/Containers`, `~/Library/Group Containers`, `~/Library/Mobile Documents` (exact or prefix). The rest of `~/Library`'s children remain candidate material. The list lives in one place, `internal/planner`.
+- `registry-managed` — a path already tracked as a registry source.
+- `external-link` — a symlink whose target resolves under a known external volume (the shape `import` tracks). A registry-managed path reports `registry-managed`, not both.
+- `other-volume` — a path on another device than the scanned root (a nested mount); it is itemized and never descended into.
+
+Roots are processed independently: a root that is itself a symlink or does not exist is **refused per root** (`refused` with reason `symlink` or `missing`) while the other roots still report; a non-directory root is refused as `not-a-directory`. An **unreadable** path is itemized with its path and error, the scan continues, and the result is marked `complete: false` — the totals then undercount what is on disk.
+
+The scan is cancellable: SIGINT stops it promptly, prints the partial results marked incomplete (`"complete": false` in JSON, a one-line notice on stderr in text mode), and exits **130**. Nothing is ever moved by `plan`, interrupted or not.
+
+The `--json` form is a `plan` envelope: `complete`, the scanned `roots`, `refused`, `excluded`, `unreadable`, the `candidates` array (each with `path`, `kind`, the byte and count fields above, `incomplete` when its own walk was partial or hit unreadable paths, and `plan`), the `destination`, and `totals` over the selected set (`selected_count`, `logical_bytes`, `reclaimed_bytes`, file/dir/symlink counts).
 
 ### Low-space warning
 
