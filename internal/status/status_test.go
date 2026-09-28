@@ -105,6 +105,53 @@ func TestEvaluateFixtureStates(t *testing.T) {
 			want:    StatusOK,
 		},
 		{
+			name: "relative link resolving to the recorded copy is offline while the disk sleeps",
+			setup: func(t *testing.T, root string) *registry.Entry {
+				ext := filepath.Join(root, "TestDisk", "extmover", "item") // never created
+				if err := os.MkdirAll(filepath.Join(root, "work"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				src := filepath.Join(root, "work", "item")
+				mustSymlink(t, "../TestDisk/extmover/item", src)
+				return &registry.Entry{Source: src, ExternalPath: ext, DiskUUID: diskUUID}
+			},
+			mounted: false,
+			want:    StatusOffline,
+			wantChk: func(t *testing.T, root string, m Entry) {
+				if m.DiskMounted {
+					t.Fatal("disk_mounted must be false")
+				}
+				if m.RepairSafe || m.RestoreSafe {
+					t.Fatalf("no action can be safe while offline: repair=%v restore=%v", m.RepairSafe, m.RestoreSafe)
+				}
+				if len(m.Warnings) == 0 || !strings.Contains(m.Warnings[0], "offline") {
+					t.Fatalf("offline entry must warn about unverified copy: %v", m.Warnings)
+				}
+			},
+		},
+		{
+			name: "relative link aimed elsewhere is still broken_symlink while the disk sleeps",
+			setup: func(t *testing.T, root string) *registry.Entry {
+				ext := filepath.Join(root, "TestDisk", "extmover", "item") // never created
+				if err := os.MkdirAll(filepath.Join(root, "work"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				src := filepath.Join(root, "work", "item")
+				mustSymlink(t, "../Other/extmover/item", src)
+				return &registry.Entry{Source: src, ExternalPath: ext, DiskUUID: diskUUID}
+			},
+			mounted: false,
+			want:    StatusBrokenSymlink,
+			wantChk: func(t *testing.T, root string, m Entry) {
+				if len(m.Warnings) == 0 || !strings.Contains(m.Warnings[0], "not verified") {
+					t.Fatalf("unverified external must be warned about: %v", m.Warnings)
+				}
+				if m.RepairSafe {
+					t.Fatal("repair must not be safe while the disk is offline")
+				}
+			},
+		},
+		{
 			name: "disk offline with intact link is offline, never broken",
 			setup: func(t *testing.T, root string) *registry.Entry {
 				ext := filepath.Join(root, "TestDisk", "extmover", "item") // never created
@@ -288,6 +335,48 @@ func TestEvaluateFixtureStates(t *testing.T) {
 				tt.wantChk(t, root, m)
 			}
 		})
+	}
+}
+
+// TestRelativeLinkSleepWakeCycle drives one imported relative link through
+// an unmount → remount cycle — the order case behind "a disk unmount or
+// remount must not classify sleeping links as broken". The same entry is
+// re-evaluated at each leg, exactly as the app's debounced refresh does.
+func TestRelativeLinkSleepWakeCycle(t *testing.T) {
+	pinClock(t)
+	root := t.TempDir()
+
+	ext := filepath.Join(root, "TestDisk", "extmover", "item")
+	if err := os.MkdirAll(filepath.Dir(ext), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "work"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(root, "work", "item")
+	// Relative target text, recorded external path absolute — the shape
+	// `import` persists for a relative symlink (see internal/scanner).
+	if err := os.Symlink("../TestDisk/extmover/item", src); err != nil {
+		t.Fatal(err)
+	}
+	e := &registry.Entry{Source: src, ExternalPath: ext, DiskUUID: diskUUID}
+
+	if m := Evaluate(e, nil); m.Status != StatusOffline {
+		t.Fatalf("sleeping: status = %q, want offline (warnings: %v)", m.Status, m.Warnings)
+	}
+
+	if err := os.WriteFile(ext, []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if m := Evaluate(e, mountedVolume(root)); m.Status != StatusOK {
+		t.Fatalf("remounted: status = %q, want ok (warnings: %v)", m.Status, m.Warnings)
+	}
+
+	if err := os.Remove(ext); err != nil {
+		t.Fatal(err)
+	}
+	if m := Evaluate(e, nil); m.Status != StatusOffline {
+		t.Fatalf("sleeping again: status = %q, want offline (warnings: %v)", m.Status, m.Warnings)
 	}
 }
 

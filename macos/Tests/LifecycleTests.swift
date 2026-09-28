@@ -147,4 +147,66 @@ final class LifecycleTests: XCTestCase {
         try await Task.sleep(nanoseconds: 1_500_000_000)
         XCTAssertEqual(app.refreshCount, before + 1, "three mount events coalesce into exactly one refresh")
     }
+
+    /// Negative control for the unmount/remount boundary: while the Manager
+    /// window is open, a mount-event storm must coalesce into one debounced
+    /// refresh — even when the refreshed status reports broken links — and
+    /// must never open, re-open, or foreground a window. The Manager opener
+    /// is the app's single window-opening entry point, so zero opener calls
+    /// plus a stable window set proves no repeated foreground window.
+    func testMountStormWhileManagerOpenTriggersNoForegroundWindow() async throws {
+        let runner = FakeCLIRunner(responses: [
+            "version": .success(Fixtures.data("version_v1")),
+            "status": .success(Fixtures.data("status_five_states")),
+            "disks": .success(Fixtures.data("disks_v1")),
+        ])
+        let app = AppState.started(runner: runner, debounce: 0.4)
+        XCTAssertTrue(app.needsAttention, "the fixture status must report broken links for this control")
+
+        let delegate = AppDelegate()
+        addTeardownBlock {
+            NSApp.windows
+                .filter { $0.title == ManagerWindowController.windowTitle }
+                .forEach { $0.close() }
+        }
+        delegate.openManager()
+        let managerWindows = {
+            NSApp.windows.filter { $0.title == ManagerWindowController.windowTitle }
+        }
+        XCTAssertEqual(managerWindows().count, 1)
+        XCTAssertTrue(managerWindows().first?.isVisible ?? false)
+
+        // After the real open, any further opener call is a repeated
+        // foreground window; count them through the single entry point.
+        var openerCalls = 0
+        delegate.openManager = { openerCalls += 1 }
+
+        final class KeyCounter { var count = 0 }
+        let keyActivations = KeyCounter()
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: managerWindows().first, queue: .main
+        ) { _ in keyActivations.count += 1 }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let watcher = MountWatcher { app.requestRefresh() }
+        defer { withExtendedLifetime(watcher) {} }
+
+        let center = NSWorkspace.shared.notificationCenter
+        let url = URL(fileURLWithPath: "/tmp/extmover-simulated-mount")
+        center.post(name: NSWorkspace.didUnmountNotification, object: nil,
+                    userInfo: [NSWorkspace.volumeURLUserInfoKey: url])
+        center.post(name: NSWorkspace.didMountNotification, object: nil,
+                    userInfo: [NSWorkspace.volumeURLUserInfoKey: url])
+        center.post(name: NSWorkspace.didRenameVolumeNotification, object: nil,
+                    userInfo: [NSWorkspace.volumeURLUserInfoKey: url,
+                               NSWorkspace.localizedVolumeNameUserInfoKey: "Simulated"])
+
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        XCTAssertEqual(app.refreshCount, 2, "launch refresh plus exactly one debounced refresh for the storm")
+        XCTAssertEqual(openerCalls, 0, "the mount storm must not route into the Manager opener")
+        XCTAssertEqual(keyActivations.count, 0, "no window became key again during the storm")
+        XCTAssertEqual(managerWindows().count, 1, "the storm must not open another Manager window")
+        XCTAssertTrue(managerWindows().first?.isVisible ?? false)
+    }
 }

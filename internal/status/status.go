@@ -205,9 +205,17 @@ func (m *Entry) warn(s string) {
 // linkResolvesTo reports whether a symlink at source with recorded target
 // text points at expected. Exact cleaned match is the common case; a
 // relative or otherwise equivalent link is accepted when both sides resolve
-// to the same real path (which requires the external copy to exist).
+// to the same real path (which requires the external copy to exist). A
+// relative link is additionally accepted when its text, resolved against the
+// source directory alone, equals expected: that resolution needs no target
+// on disk, so an intact relative link stays offline — never broken_symlink —
+// while the recorded disk is unmounted.
 func linkResolvesTo(source, readTarget, expected string) bool {
 	if filepath.Clean(readTarget) == filepath.Clean(expected) {
+		return true
+	}
+	if readTarget != "" && !filepath.IsAbs(readTarget) &&
+		filepath.Clean(filepath.Join(filepath.Dir(source), readTarget)) == filepath.Clean(expected) {
 		return true
 	}
 	rs, err1 := filepath.EvalSymlinks(source)
