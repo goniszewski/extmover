@@ -43,6 +43,24 @@ extmover service install
 killall Finder
 ```
 
+### Native macOS app (optional)
+
+The repository also contains a native AppKit + SwiftUI app under
+[`macos/`](macos/README.md): a menu-bar status item with a popover plus a
+Manager window that render the bundled CLI's read models (`version`,
+`status`, `disks`). This first slice is deliberately read-only — the
+registry is written only by the CLI, and Move/Restore/Repair controls are
+planned, not implemented. It requires Xcode with a macOS SDK (ad-hoc
+signing, local build only):
+
+```bash
+make -C macos all   # builds the embedded CLI, runs its tests, builds the app
+open macos/build/DerivedData/Build/Products/Debug/Extmover.app
+```
+
+See [macos/README.md](macos/README.md) for behavior details, TCC permissions,
+and debug fixtures.
+
 ---
 
 ## Usage
@@ -313,6 +331,16 @@ The registry stores the source path, external path, disk UUID, disk name, size, 
 All mutations go through a single registry transaction: an advisory lock (`registry.json.lock`) is held across reload → mutation → serialize → write of a unique temp file → `fsync` → atomic `os.Rename` → directory `fsync`. Concurrent writers (CLI, TUI, Finder Quick Action) therefore cannot overwrite each other's entries, and a crash leaves either the previous or the new registry intact — stale `registry.json.tmp-*` files are never read and are safe to delete.
 
 Two siblings live beside the registry: `manifests/<entry-id>.json` (the per-entry verify baselines) and `journal.jsonl` (the append-only lifecycle journal, written under its own advisory lock).
+
+---
+
+## Development
+
+Run the test suite from the repository root:
+
+```bash
+make test    # go test ./... — the full Go test suite
+```
 
 ---
 
