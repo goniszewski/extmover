@@ -76,6 +76,11 @@ type App struct {
 	status  string
 	errMsg  string
 	loading bool
+	// regDone/volsDone record that each startup load finished, whatever it
+	// produced: ListExternal returns a nil slice when no external disk is
+	// mounted, so nil-ness of the results cannot stand in for completion.
+	regDone  bool
+	volsDone bool
 
 	list    listModel
 	moveW   moveModel
@@ -136,23 +141,27 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case regLoadedMsg:
+		a.regDone = true
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
 		} else {
 			a.reg = msg.reg
 			a.list.setEntries(a.reg, a.vols)
 		}
-		a.loading = a.vols == nil
+		a.loading = !a.regDone || !a.volsDone
 		return a, nil
 
 	case volsLoadedMsg:
-		if msg.err == nil {
+		a.volsDone = true
+		if msg.err != nil {
+			a.errMsg = msg.err.Error()
+		} else {
 			a.vols = msg.vols
 			if a.reg != nil {
 				a.list.setEntries(a.reg, a.vols)
 			}
 		}
-		a.loading = a.reg == nil
+		a.loading = !a.regDone || !a.volsDone
 		return a, nil
 
 	case refreshVolsMsg:
@@ -338,7 +347,12 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		if key.Matches(msg, keys.Quit) && a.screen == screenList {
-			return a, tea.Quit
+			// The list filter owns the keyboard while it is open: every
+			// printable key (including "q") must reach the filter input,
+			// so only ctrl+c still quits here.
+			if !a.list.filtering || msg.String() == "ctrl+c" {
+				return a, tea.Quit
+			}
 		}
 		if key.Matches(msg, keys.Back) && a.screen != screenList {
 			a.screen = screenList
