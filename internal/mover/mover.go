@@ -75,6 +75,20 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 		opts.OnPlan(plan)
 	}
 
+	// The preflight is a preview, and another process can lapse its
+	// predicates before the move's first write: deleting the source,
+	// swapping it for a symlink, or creating the destination. Copying would
+	// then overwrite or merge into the foreign state — and a later fidelity
+	// refusal would RemoveAll that destination, destroying third-party
+	// data. Re-test exactly the lapse-able predicates here; anything lapsed
+	// refuses with the plan-shaped error before any filesystem effect.
+	if lapsed := lapseRecheck(src, opts.Destination); len(lapsed) > 0 {
+		refused := plan
+		refused.Checks = lapsed
+		refused.Admissible = false
+		return nil, &PlanError{Plan: refused}
+	}
+
 	fi, err := os.Lstat(src)
 	if err != nil {
 		return nil, fmt.Errorf("stat source: %w", err)
@@ -150,6 +164,30 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 	}
 
 	return entry, nil
+}
+
+// lapseRecheck re-tests, immediately before the first write, the plan
+// predicates another process can lapse between the shared preflight and
+// the move: the source still exists, is still not a symlink, and nothing
+// has appeared at the destination. Each lapse is reported as the failed
+// check of the same name the preflight uses, so the refusal renders — and
+// unwraps to ErrAlreadySymlink — exactly like a preflight refusal.
+func lapseRecheck(src, dst string) []PlanCheck {
+	var checks []PlanCheck
+	fi, err := os.Lstat(src)
+	switch {
+	case err != nil:
+		checks = append(checks, PlanCheck{Name: "source_exists", OK: false,
+			Detail: "source disappeared after preflight: " + src + " (" + err.Error() + ")"})
+	case fi.Mode()&os.ModeSymlink != 0:
+		checks = append(checks, PlanCheck{Name: "source_not_symlink", OK: false,
+			Detail: "source became a symlink after preflight: " + src})
+	}
+	if _, err := os.Lstat(dst); err == nil {
+		checks = append(checks, PlanCheck{Name: "destination_free", OK: false,
+			Detail: "destination appeared after preflight: " + dst})
+	}
+	return checks
 }
 
 // isMountPointPath is a package-level seam so tests can inject the
