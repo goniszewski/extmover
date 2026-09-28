@@ -49,11 +49,11 @@ import (
 type RepairState string
 
 const (
-	RepairHealthy      RepairState = "healthy"
-	RepairOffline      RepairState = "offline"
-	RepairLinkBroken   RepairState = "link-broken"
-	RepairDestMissing  RepairState = "destination-missing"
-	RepairAmbiguous    RepairState = "ambiguous"
+	RepairHealthy     RepairState = "healthy"
+	RepairOffline     RepairState = "offline"
+	RepairLinkBroken  RepairState = "link-broken"
+	RepairDestMissing RepairState = "destination-missing"
+	RepairAmbiguous   RepairState = "ambiguous"
 )
 
 // Action names as they appear in the plan (JSON values are stable).
@@ -66,8 +66,8 @@ const (
 
 // Residue kinds reported for evidence of an interrupted operation.
 const (
-	ResidueRepairTmp        = "repair-tmp"         // leftover <source>.repair-tmp
-	ResidueRestoreTmp       = "restore-tmp"        // leftover <source>.restore-tmp
+	ResidueRepairTmp         = "repair-tmp"          // leftover <source>.repair-tmp
+	ResidueRestoreTmp        = "restore-tmp"         // leftover <source>.restore-tmp
 	ResidueStaleRegistryLink = "registry-stale-link" // interrupted-repair crash window
 )
 
@@ -106,15 +106,15 @@ type LastEvent struct {
 // recorded; state, actions, residue and the link target reflect the live
 // check performed at plan time.
 type RepairPlanEntry struct {
-	ID           string          `json:"id"`
-	State        RepairState     `json:"state"`
-	Status       Status          `json:"status"`
-	Source       string          `json:"source"`
-	ExternalPath string          `json:"external_path"`
-	LinkTarget   string          `json:"link_target,omitempty"` // what the source symlink points at; "" when it is not a symlink
-	DiskUUID     string          `json:"disk_uuid"`
-	DiskName     string          `json:"disk_name"`
-	DiskMounted  bool            `json:"disk_mounted"`
+	ID           string      `json:"id"`
+	State        RepairState `json:"state"`
+	Status       Status      `json:"status"`
+	Source       string      `json:"source"`
+	ExternalPath string      `json:"external_path"`
+	LinkTarget   string      `json:"link_target,omitempty"` // what the source symlink points at; "" when it is not a symlink
+	DiskUUID     string      `json:"disk_uuid"`
+	DiskName     string      `json:"disk_name"`
+	DiskMounted  bool        `json:"disk_mounted"`
 
 	Actions   []RepairAction  `json:"actions"`
 	Residue   []RepairResidue `json:"residue,omitempty"`

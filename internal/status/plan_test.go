@@ -102,7 +102,7 @@ func TestRepairStateOfFixtureStates(t *testing.T) {
 			name: "missing source and missing copy is ambiguous (broken_both)",
 			setup: func(t *testing.T, root string) (*registry.Entry, []disks.Volume) {
 				return &registry.Entry{
-					Source:       filepath.Join(root, "item"), // never created
+					Source:       filepath.Join(root, "item"),                         // never created
 					ExternalPath: filepath.Join(root, "TestDisk", "extmover", "item"), // never created
 					DiskUUID:     diskUUID,
 				}, mounted(t, root, "TestDisk")

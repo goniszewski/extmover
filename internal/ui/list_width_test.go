@@ -51,8 +51,8 @@ func resizeCaseName(width int) string {
 }
 
 func TestListResizeWidthAccounting(t *testing.T) {
-	const fixedWidths = 14 + 8 + 10 + 8  // Disk, Size, Age, Status
-	const cellPadding = 2 * 5            // each column is padded one space per side
+	const fixedWidths = 14 + 8 + 10 + 8 // Disk, Size, Age, Status
+	const cellPadding = 2 * 5           // each column is padded one space per side
 	const minTableWidth = 20 + fixedWidths + cellPadding
 
 	widths := []int{120, 71, 70, 69, 40, 200}
