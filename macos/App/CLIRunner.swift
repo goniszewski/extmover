@@ -1,8 +1,12 @@
+import Darwin
 import Foundation
 
 /// Abstraction over spawning the bundled extmover CLI. The app only ever
 /// runs read-only commands (`version`, `status`, `disks`) in this slice.
 /// Tests substitute a fake runner feeding golden JSON fixtures.
+/// Below: an optional, equally read-only diagnostic seam for exactly
+/// `verify <source> --json` and `history <source> --json`, not yet wired
+/// into any UI.
 protocol CLIRunning {
     /// Runs the CLI with the given arguments and returns stdout.
     /// Throws `ContractError` on a missing binary or nonzero exit.
@@ -87,3 +91,364 @@ struct FixtureCLIRunner: CLIRunning {
     }
 }
 #endif
+
+// MARK: - Optional bounded diagnostic runner
+
+/// Exactly the two read-only diagnostic commands this seam can run:
+/// `verify <source> --json` and `history <source> --json`. The case set
+/// is the allowlist — no other verb and no caller-supplied flag can be
+/// expressed, so move, restore, repair, forget and `--baseline` writes
+/// are unreachable by construction.
+enum DiagnosticCommand: Equatable {
+    case verify(source: String)
+    case history(source: String)
+
+    /// The complete argv, assembled here and nowhere else: verb, the
+    /// source as ONE argument, then `--json`. No shell ever sees the
+    /// source; a flag-shaped source is refused by the runner before any
+    /// spawn, because the CLI extracts flags from any argument position
+    /// and a source spelled `--baseline` would otherwise turn this
+    /// read-only seam into a manifest write.
+    var arguments: [String] {
+        switch self {
+        case let .verify(source): return ["verify", source, "--json"]
+        case let .history(source): return ["history", source, "--json"]
+        }
+    }
+
+    /// A source is only ever a registry path: anything that could parse
+    /// as an option (leading `-`) is refused before spawn.
+    var refusedSource: String? {
+        switch self {
+        case let .verify(source), let .history(source):
+            return source.hasPrefix("-") ? source : nil
+        }
+    }
+}
+
+/// What a finished diagnostic invocation captured. `exitStatus` is
+/// carried verbatim: `verify` exits 1 for drift and unverifiable sources
+/// while printing perfectly valid JSON, which is a diagnostic answer,
+/// not a runner failure.
+struct DiagnosticCapture: Equatable {
+    let stdout: Data
+    let stderr: Data
+    let exitStatus: Int32
+}
+
+/// Why a diagnostic produced no decidable answer. Overflow and timeout
+/// are explicit unavailable results — never a truncated success and
+/// never folded into a captured payload.
+enum DiagnosticUnavailable: Error, Equatable {
+    /// The child could not be spawned at all (missing binary, exec error).
+    case launchFailed(path: String, reason: String)
+    /// The source could not travel as a positional argument (flag-shaped
+    /// source; refused before any child was created).
+    case refusedSource(source: String)
+    /// The documented finite deadline passed; the owned child was
+    /// terminated (TERM, then KILL after the grace window) and reaped.
+    case timedOut
+    /// Output passed the per-stream byte cap; the run ends unavailable
+    /// rather than returning truncated JSON.
+    case outputOverflow(limitBytes: Int)
+    /// The calling task was cancelled; the owned child was terminated.
+    case cancelled
+}
+
+enum DiagnosticResult: Equatable {
+    case captured(DiagnosticCapture)
+    case unavailable(DiagnosticUnavailable)
+}
+
+/// Runs one bounded diagnostic child. Spawning is argument-array only
+/// (never a shell), both pipes are drained concurrently under a hard
+/// per-stream byte cap, the wait runs off the main thread, and only the
+/// exact child this call created is ever signalled: TERM, at most one
+/// second of grace, then KILL of the same owned process, which is then
+/// reaped. Nothing here is wired into the app yet — the seam is optional
+/// until a later slice consumes it.
+struct DiagnosticRunner {
+    let executableURL: URL
+    /// Extra environment for the child. `HOME` must be pinned to an owned
+    /// directory in tests; production leaves it inherited so the CLI finds
+    /// the user's real registry.
+    var environment: [String: String]?
+    /// Hard per-stream output cap; past it the run is an explicit
+    /// overflow, not truncated output.
+    var outputLimitBytes = 8 * 1024 * 1024
+    /// Documented finite deadline for the whole invocation.
+    var timeout: TimeInterval = 30
+    /// Grace after SIGTERM before escalating to SIGKILL of the same
+    /// owned process.
+    var termGrace: TimeInterval = 1
+
+    func run(_ command: DiagnosticCommand) async -> DiagnosticResult {
+        if let refused = command.refusedSource {
+            return .unavailable(.refusedSource(source: refused))
+        }
+        if Task.isCancelled { return .unavailable(.cancelled) }
+        // The spawn/wait/terminate machinery runs detached: it must never
+        // inherit the caller's actor, so a busy main actor can never
+        // delay deadline or cancellation handling. Cancellation crosses
+        // over through an explicit flag, because the detached worker is
+        // itself never cancelled.
+        let state = AtomicFlag()
+        let worker = Task.detached(priority: .utility) {
+            await self.perform(command, state: state)
+        }
+        return await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            state.set()
+        }
+    }
+
+    private func perform(_ command: DiagnosticCommand,
+                         state: AtomicFlag) async -> DiagnosticResult {
+        if state.isSet { return .unavailable(.cancelled) }
+        let process = Process()
+        process.executableURL = executableURL
+        process.arguments = command.arguments
+        if let environment { process.environment = environment }
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+        do {
+            try process.run()
+        } catch {
+            return .unavailable(.launchFailed(path: executableURL.path,
+                                              reason: String(describing: error)))
+        }
+        let exited = AtomicFlag()
+        let status = OwnedExitStatus()
+        if state.isSet {
+            // Cancelled while spawning: the child already exists, so it
+            // is terminated and reaped like any other owned child.
+            await terminateOwnedChild(process, exited: exited, status: status)
+            closeReaders(stdoutPipe, stderrPipe)
+            return .unavailable(.cancelled)
+        }
+
+        // Concurrent event-driven readers: both streams drain as they
+        // fill, so a chatty child can never wedge on a full pipe buffer
+        // the way a sequential readDataToEndOfFile pair would. The
+        // handler clears itself at EOF — a handler left installed past
+        // EOF spins Foundation's fd-monitoring queue forever on empty
+        // reads, which starves the very machinery that would clean it up.
+        let outCapture = BoundedCapture(limit: outputLimitBytes)
+        let errCapture = BoundedCapture(limit: outputLimitBytes)
+        stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                outCapture.append(chunk)
+            }
+        }
+        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                errCapture.append(chunk)
+            }
+        }
+
+        let waiter = Task.detached(priority: .utility) {
+            _ = Self.reapOnce(pid: process.processIdentifier, process: process,
+                              status: status, exited: exited, nonblocking: false)
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        var failure: DiagnosticUnavailable?
+        while failure == nil {
+            if exited.isSet { break }
+            if state.isSet {
+                failure = .cancelled
+            } else if Date() >= deadline {
+                failure = .timedOut
+            } else if outCapture.isOverflowed || errCapture.isOverflowed {
+                failure = .outputOverflow(limitBytes: outputLimitBytes)
+            }
+            if failure != nil {
+                await terminateOwnedChild(process, exited: exited, status: status)
+            } else {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+        }
+
+        // The waiter holds the kernel reap; it has returned or returns
+        // immediately once the child is dead (TERMed or KILLed above).
+        // Then cancel the readers: no handler runs after this and both
+        // read ends are closed. No reader thread is ever blocked, so
+        // teardown cannot wait on anything.
+        _ = await waiter.value
+        closeReaders(stdoutPipe, stderrPipe)
+
+        if let failure { return .unavailable(failure) }
+        return .captured(DiagnosticCapture(stdout: outCapture.snapshot,
+                                           stderr: errCapture.snapshot,
+                                           exitStatus: status.current ?? 0))
+    }
+
+    private func closeReaders(_ stdoutPipe: Pipe, _ stderrPipe: Pipe) {
+        stdoutPipe.fileHandleForReading.readabilityHandler = nil
+        stderrPipe.fileHandleForReading.readabilityHandler = nil
+        stdoutPipe.fileHandleForReading.closeFile()
+        stderrPipe.fileHandleForReading.closeFile()
+    }
+
+    /// TERM the exact child this operation created; during the grace
+    /// window the reap is polled, and if the child is still owned past
+    /// the grace, KILL the same process and reap it with a hard bound.
+    /// Only this pid is ever signalled — no rediscovery by name, no
+    /// process groups, nothing unrelated. The pid cannot be recycled
+    /// while we signal: it stays a child of this process until one of
+    /// our own reapers collects it. A dedicated thread keeps the 10 ms
+    /// polls alive even when the calling task was cancelled (cancellation
+    /// is one of the callers).
+    private func terminateOwnedChild(_ process: Process,
+                                     exited: AtomicFlag,
+                                     status: OwnedExitStatus) async {
+        let pid = process.processIdentifier
+        guard pid > 0 else { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            Thread.detachNewThread {
+                kill(pid, SIGTERM)
+                let graceEnd = Date().addingTimeInterval(self.termGrace)
+                while Date() < graceEnd {
+                    if Self.reapOnce(pid: pid, process: process, status: status,
+                                     exited: exited, nonblocking: true) {
+                        cont.resume(); return
+                    }
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
+                kill(pid, SIGKILL)
+                var spins = 0
+                while spins < 100 { // 1 s hard bound; KILL is kernel-guaranteed
+                    if Self.reapOnce(pid: pid, process: process, status: status,
+                                     exited: exited, nonblocking: true) {
+                        cont.resume(); return
+                    }
+                    Thread.sleep(forTimeInterval: 0.01)
+                    spins += 1
+                }
+                cont.resume()
+            }
+        }
+    }
+
+    /// Reaps the owned child without Foundation's exit-notification
+    /// machinery: `waitUntilExit` does not reliably deliver in every
+    /// host, so the kernel's waitpid is the source of truth. Returns
+    /// true once the pid is reaped and the captured status recorded;
+    /// false while the child is still running.
+    private static func reapOnce(pid: pid_t,
+                                 process: Process,
+                                 status: OwnedExitStatus,
+                                 exited: AtomicFlag,
+                                 nonblocking: Bool) -> Bool {
+        var raw: Int32 = 0
+        let r = waitpid(pid, &raw, nonblocking ? WNOHANG : 0)
+        if r == pid {
+            status.recordIfUnset(exitStatus(from: raw))
+            exited.set()
+            return true
+        }
+        if r == -1 && errno == ECHILD {
+            // Another of our reapers won the race, or Foundation's
+            // monitor collected the status first (then isRunning is
+            // false and its status is the truth).
+            if !process.isRunning {
+                status.recordIfUnset(Int32(process.terminationStatus))
+            }
+            exited.set()
+            return true
+        }
+        return false
+    }
+
+    /// Mirrors Foundation's `terminationStatus` convention: the exit code,
+    /// or the terminating signal number for a signalled child. The WIF*/
+    /// WEXITSTATUS*/WTERMSIG* C macros are not visible to Swift, so the
+    /// standard wait-status bit arithmetic is inlined.
+    private static func exitStatus(from raw: Int32) -> Int32 {
+        let low = raw & 0x7f
+        if low == 0 { return (raw >> 8) & 0xff } // WIFEXITED → WEXITSTATUS
+        if low != 0x7f { return low }            // WIFSIGNALED → WTERMSIG
+        return 0                                  // stopped: not waited for
+    }
+}
+
+/// First-writer-wins box for the captured exit status: several threads
+/// (the reaper task, the grace watcher) race to observe the child's
+/// death; the first observation is the truth and the rest are no-ops.
+private final class OwnedExitStatus: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Int32?
+
+    func recordIfUnset(_ newValue: Int32) {
+        lock.lock(); defer { lock.unlock() }
+        if stored == nil { stored = newValue }
+    }
+
+    var current: Int32? {
+        lock.lock(); defer { lock.unlock() }
+        return stored
+    }
+}
+
+/// Thread-safe boolean flag: carries cancellation from the caller's task
+/// into the detached worker, and the worker's observation of child exit
+/// back to the poll loop.
+private final class AtomicFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+
+    func set() {
+        lock.lock(); defer { lock.unlock() }
+        value = true
+    }
+}
+
+/// Thread-safe, hard-capped byte sink for one pipe. Readability handlers
+/// append from Foundation's background queue while the wait loop polls
+/// the overflow flag; past the cap nothing more is retained and the sink
+/// is poisoned — captured bytes are never handed back as a success
+/// afterwards.
+private final class BoundedCapture {
+    let limit: Int
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var overflowed = false
+
+    init(limit: Int) { self.limit = limit }
+
+    var isOverflowed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return overflowed
+    }
+
+    func append(_ chunk: Data) {
+        guard !chunk.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        guard !overflowed else { return }
+        let room = limit - buffer.count
+        if chunk.count <= room {
+            buffer.append(chunk)
+        } else {
+            buffer.append(chunk.prefix(room))
+            overflowed = true
+        }
+    }
+
+    var snapshot: Data {
+        lock.lock(); defer { lock.unlock() }
+        return buffer
+    }
+}
