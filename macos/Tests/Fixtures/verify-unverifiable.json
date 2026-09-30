@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "cmd": "verify",
+  "generated_at": "2026-09-30T19:08:08Z",
+  "ok": false,
+  "verifiable": false,
+  "source": "/tmp/extmover-q30f.Mn317b/home/src/Archive",
+  "external_path": "/Volumes/extmover-fixture/extmover/Archive",
+  "files_matched": 0,
+  "error": "no stored manifest for this entry: moved before manifests were kept; write one with: extmover verify <source> --baseline"
+}

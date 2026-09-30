@@ -84,6 +84,247 @@ final class ContractDecodeTests: XCTestCase {
         XCTAssertEqual(disks.disks[0].mountPoint, "/Volumes/extmover-fixture")
         XCTAssertEqual(disks.disks[0].totalBytes, 8347648)
     }
+
+    // MARK: - Verify (diagnostic contracts)
+
+    /// Golden match envelope captured from the real CLI. The fixture also
+    /// carries one hand-crafted unknown payload member (`future_payload_field`)
+    /// so the golden itself pins additive tolerance.
+    func testGoldenVerifyMatchEnvelopeDecodes() throws {
+        let verify = try Contract.decodeVerify(Fixtures.data("verify-match"))
+        XCTAssertEqual(verify.outcome, .match)
+        XCTAssertTrue(verify.ok)
+        XCTAssertTrue(verify.verifiable)
+        XCTAssertEqual(verify.filesMatched, 3)
+        XCTAssertEqual(verify.source, "/tmp/extmover-q30f.Mn317b/home/src/Photos")
+        XCTAssertEqual(verify.externalPath, "/Volumes/extmover-fixture/extmover/Photos")
+        XCTAssertNotNil(verify.manifestPath, "a match names the baseline it matched")
+        XCTAssertNotNil(verify.manifestWrittenAt)
+        XCTAssertTrue(verify.changed.isEmpty)
+        XCTAssertTrue(verify.missing.isEmpty)
+        XCTAssertTrue(verify.unexpected.isEmpty)
+        XCTAssertNil(verify.error)
+        XCTAssertFalse(verify.baselineWritten)
+        XCTAssertEqual(verify.filesHashed, 0)
+    }
+
+    /// Golden drift envelope: changed (with per-node reasons), missing and
+    /// unexpected are all named, and the outcome is a difference, never a
+    /// pass and never an error member.
+    func testGoldenVerifyDifferencesEnvelopeDecodes() throws {
+        let verify = try Contract.decodeVerify(Fixtures.data("verify-differences"))
+        XCTAssertEqual(verify.outcome, .differences)
+        XCTAssertFalse(verify.ok)
+        XCTAssertTrue(verify.verifiable)
+        XCTAssertNil(verify.error, "drift travels in the lists, not as an error member")
+        XCTAssertEqual(verify.changed.count, 1)
+        XCTAssertEqual(verify.changed[0].path, "lake.txt")
+        XCTAssertEqual(verify.changed[0].details, [
+            "lake.txt: size changed 18 -> 36 bytes",
+            "lake.txt: content changed",
+        ])
+        XCTAssertEqual(verify.missing, ["beach.txt"])
+        XCTAssertEqual(verify.unexpected, ["stray.dat"])
+        XCTAssertEqual(verify.filesMatched, 1)
+        XCTAssertNotNil(verify.manifestWrittenAt, "drift still names the baseline it was compared against")
+    }
+
+    /// Golden unverifiable envelope: an imported entry has no stored
+    /// manifest, so verify refuses — a failure, never a pass, and no
+    /// manifest facts are invented.
+    func testGoldenVerifyUnverifiableEnvelopeDecodes() throws {
+        let verify = try Contract.decodeVerify(Fixtures.data("verify-unverifiable"))
+        XCTAssertEqual(verify.outcome, .unverifiable)
+        XCTAssertFalse(verify.ok, "unverifiable is a failure, never a pass")
+        XCTAssertFalse(verify.verifiable)
+        XCTAssertEqual(verify.filesMatched, 0)
+        XCTAssertNil(verify.manifestPath, "no manifest exists, so none is named")
+        XCTAssertNil(verify.manifestWrittenAt)
+        XCTAssertTrue(verify.changed.isEmpty)
+        XCTAssertTrue(verify.missing.isEmpty)
+        XCTAssertTrue(verify.unexpected.isEmpty)
+        let error = try XCTUnwrap(verify.error)
+        XCTAssertTrue(error.contains("--baseline"), "the CLI's --baseline hint travels in error")
+    }
+
+    /// Real captured envelope for a verify whose external disk was detached:
+    /// the CLI supplies an explicit error and no paths at all. The decoder
+    /// carries that absence instead of inventing values, and the outcome is
+    /// an explicit failure — never a pass, never "differences".
+    func testVerifyExternalMissingDecodesAsExplicitFailure() throws {
+        let verify = try Contract.decodeVerify(Data(Self.offlineVerifyEnvelope.utf8))
+        XCTAssertEqual(verify.outcome, .failed)
+        XCTAssertFalse(verify.ok)
+        XCTAssertTrue(verify.verifiable, "the copy is missing, not unbaseline-d: a comparison was intended")
+        XCTAssertNil(verify.source)
+        XCTAssertNil(verify.externalPath, "the CLI supplies no paths here; none are invented")
+        XCTAssertEqual(verify.filesMatched, 0)
+        let error = try XCTUnwrap(verify.error)
+        XCTAssertTrue(error.contains("external copy not found"))
+    }
+
+    /// The `--baseline` envelope (shape per the CLI's runVerifyBaseline)
+    /// records a baseline and reports what was hashed; it is ok and
+    /// verifiable, but baseline_written is what tells it apart from an
+    /// integrity verdict.
+    func testVerifyBaselineEnvelopeDecodes() throws {
+        let data = Data("""
+        {"v":1,"cmd":"verify","generated_at":"2026-09-30T19:09:00Z","ok":true,"verifiable":true,
+         "source":"/tmp/extmover-q30f.Mn317b/home/src/Photos",
+         "external_path":"/Volumes/extmover-fixture/extmover/Photos",
+         "manifest_path":"/tmp/extmover-q30f.Mn317b/home/Library/Application Support/extmover/manifests/E1.json",
+         "manifest_written_at":"2026-09-30T19:09:00.5Z","files_matched":0,
+         "baseline_written":true,"files_hashed":3}
+        """.utf8)
+        let verify = try Contract.decodeVerify(data)
+        XCTAssertEqual(verify.outcome, .match)
+        XCTAssertTrue(verify.baselineWritten)
+        XCTAssertEqual(verify.filesHashed, 3)
+        XCTAssertEqual(verify.filesMatched, 0)
+        XCTAssertNil(verify.error)
+    }
+
+    /// Truthfulness: an envelope that carries an error member is never
+    /// classified as a match, even when ok is true — uncertainty is never
+    /// converted into success.
+    func testVerifyWithErrorMemberIsNeverAMatch() throws {
+        let data = Data("""
+        {"v":1,"cmd":"verify","generated_at":"2026-09-30T19:09:01Z","ok":true,"verifiable":true,
+         "files_matched":0,"error":"registry read failed"}
+        """.utf8)
+        XCTAssertEqual(try Contract.decodeVerify(data).outcome, .failed)
+    }
+
+    /// Fail closed: wrong cmd and wrong version are refused for both new
+    /// commands, exactly as for the existing ones — including envelopes
+    /// crossed between the two new decoders.
+    func testVerifyAndHistoryRejectWrongCmdAndVersion() {
+        let wrongCmd = Data("{\"v\":1,\"cmd\":\"status\",\"ok\":true,\"verifiable\":true,\"files_matched\":0}".utf8)
+        XCTAssertThrowsError(try Contract.decodeVerify(wrongCmd)) { error in
+            guard case .malformed(let message) = error as? ContractError else {
+                return XCTFail("expected malformed, got \(error)")
+            }
+            XCTAssertTrue(message.contains("verify"))
+        }
+        let wrongVersion = Data("{\"v\":2,\"cmd\":\"history\",\"events\":[]}".utf8)
+        XCTAssertThrowsError(try Contract.decodeHistory(wrongVersion)) { error in
+            guard case let .versionMismatch(expected, received) = error as! ContractError else {
+                return XCTFail("expected versionMismatch, got \(error)")
+            }
+            XCTAssertEqual(expected, 1)
+            XCTAssertEqual(received, 2)
+        }
+        XCTAssertThrowsError(try Contract.decodeVerify(Fixtures.data("history"))) { error in
+            guard case .malformed = error as? ContractError else {
+                return XCTFail("expected malformed, got \(error)")
+            }
+        }
+        XCTAssertThrowsError(try Contract.decodeHistory(Fixtures.data("verify-match"))) { error in
+            guard case .malformed = error as? ContractError else {
+                return XCTFail("expected malformed, got \(error)")
+            }
+        }
+    }
+
+    /// Malformed required fields are refused: ok, verifiable and
+    /// files_matched must be present with the right types in every verify
+    /// payload; a document that omits or mistypes them never decodes.
+    func testVerifyMalformedRequiredFieldsAreRefused() throws {
+        func variant(_ mutate: (inout [String: Any]) -> Void) throws -> Data {
+            var obj = try JSONSerialization.jsonObject(with: Fixtures.data("verify-match")) as! [String: Any]
+            mutate(&obj)
+            return try JSONSerialization.data(withJSONObject: obj)
+        }
+        let removals: [(String, (inout [String: Any]) -> Void)] = [
+            ("ok removed", { $0.removeValue(forKey: "ok") }),
+            ("ok wrong type", { $0["ok"] = "yes" }),
+            ("verifiable removed", { $0.removeValue(forKey: "verifiable") }),
+            ("verifiable wrong type", { $0["verifiable"] = 1 }),
+            ("files_matched removed", { $0.removeValue(forKey: "files_matched") }),
+            ("files_matched wrong type", { $0["files_matched"] = "3" }),
+        ]
+        for (name, mutate) in removals {
+            XCTAssertThrowsError(try Contract.decodeVerify(try variant(mutate)), name) { error in
+                XCTAssertTrue(error is DecodingError, "\(name): expected DecodingError, got \(error)")
+            }
+        }
+        XCTAssertThrowsError(try Contract.decodeVerify(try variant { $0.removeValue(forKey: "ok") })) { error in
+            guard case DecodingError.keyNotFound(let key, _) = error else {
+                return XCTFail("expected keyNotFound, got \(error)")
+            }
+            XCTAssertEqual(key.stringValue, "ok")
+        }
+        XCTAssertThrowsError(try Contract.decodeVerify(Data("not json".utf8))) { error in
+            guard case .malformed = error as? ContractError else {
+                return XCTFail("expected malformed, got \(error)")
+            }
+        }
+    }
+
+    // MARK: - History (diagnostic contracts)
+
+    /// Golden history: the journal's own append order (oldest first) is the
+    /// decoded order — four real event kinds from one live session, never
+    /// re-sorted, re-grouped or filled in.
+    func testGoldenHistoryEnvelopeDecodesInJournalOrder() throws {
+        let history = try Contract.decodeHistory(Fixtures.data("history"))
+        XCTAssertEqual(history.events.map(\.event), ["move", "import", "repair", "undo"])
+        let times = history.events.map(\.at)
+        XCTAssertEqual(times, times.sorted(), "journal order is time order for these records")
+        let move = history.events[0]
+        XCTAssertEqual(move.source, "/tmp/extmover-q30f.Mn317b/home/src/Photos")
+        XCTAssertEqual(move.externalPath, "/Volumes/extmover-fixture/extmover/Photos")
+        XCTAssertEqual(move.entryID, "01M3SVESM83YQXAW030V98N1Z2")
+        XCTAssertEqual(history.events[1].entryID, history.events[2].entryID, "import, repair and undo name the imported entry")
+        XCTAssertEqual(history.events[2].entryID, history.events[3].entryID)
+        XCTAssertNotEqual(move.entryID, history.events[1].entryID, "the move record names a different entry than the import")
+    }
+
+    /// Zero history is an empty events array — it decodes without inventing
+    /// records.
+    func testGoldenHistoryEmptyDecodes() throws {
+        let data = Data("{\"v\":1,\"cmd\":\"history\",\"generated_at\":\"2026-09-30T19:09:02Z\",\"events\":[]}".utf8)
+        let history = try Contract.decodeHistory(data)
+        XCTAssertTrue(history.events.isEmpty)
+    }
+
+    /// Additive tolerance for the new payloads: unknown members at envelope
+    /// and record level decode away.
+    func testHistoryAdditiveFieldsAreIgnored() throws {
+        let data = Data("""
+        {"v":1,"cmd":"history","generated_at":"2026-09-30T19:09:05Z","future_envelope_field":42,
+         "events":[{"at":"2026-09-30T19:00:00Z","event":"move","entry_id":"E1","source":"/s",
+                    "external_path":"/e","future_record_field":true}]}
+        """.utf8)
+        let history = try Contract.decodeHistory(data)
+        XCTAssertEqual(history.events.count, 1)
+        XCTAssertEqual(history.events[0].event, "move")
+        XCTAssertEqual(history.events[0].entryID, "E1")
+    }
+
+    /// Malformed records fail explicitly: a record missing a required member
+    /// or carrying an undecodable timestamp never becomes invented history.
+    func testHistoryMalformedRecordsFailExplicitly() {
+        let missingEntryID = Data("""
+        {"v":1,"cmd":"history","generated_at":"2026-09-30T19:09:03Z",
+         "events":[{"at":"2026-09-30T19:00:00Z","event":"move","source":"/s","external_path":"/e"}]}
+        """.utf8)
+        XCTAssertThrowsError(try Contract.decodeHistory(missingEntryID)) { error in
+            guard case DecodingError.keyNotFound(let key, _) = error else {
+                return XCTFail("expected keyNotFound, got \(error)")
+            }
+            XCTAssertEqual(key.stringValue, "entry_id")
+        }
+        let badDate = Data("""
+        {"v":1,"cmd":"history","generated_at":"2026-09-30T19:09:04Z",
+         "events":[{"at":"yesterday","event":"move","entry_id":"E","source":"/s","external_path":"/e"}]}
+        """.utf8)
+        XCTAssertThrowsError(try Contract.decodeHistory(badDate)) { error in
+            guard case DecodingError.dataCorrupted = error else {
+                return XCTFail("expected dataCorrupted, got \(error)")
+            }
+        }
+    }
 }
 
 private extension Contract {
@@ -93,4 +334,21 @@ private extension Contract {
         if cmd == "surprise" { obj["entries"] = [] }
         return try JSONSerialization.data(withJSONObject: obj)
     }
+}
+
+private extension ContractDecodeTests {
+    /// Real captured envelope: `verify --json` after the external disk was
+    /// detached. Kept inline because the named fixture slots are the three
+    /// verify goldens and history; these bytes are unmodified CLI output.
+    static let offlineVerifyEnvelope = """
+    {
+      "v": 1,
+      "cmd": "verify",
+      "generated_at": "2026-09-30T19:08:58Z",
+      "ok": false,
+      "verifiable": true,
+      "files_matched": 0,
+      "error": "external copy not found: /Volumes/extmover-fixture/extmover/Photos"
+    }
+    """
 }

@@ -1,0 +1,27 @@
+{
+  "v": 1,
+  "cmd": "verify",
+  "generated_at": "2026-09-30T19:08:51Z",
+  "ok": false,
+  "verifiable": true,
+  "source": "/tmp/extmover-q30f.Mn317b/home/src/Photos",
+  "external_path": "/Volumes/extmover-fixture/extmover/Photos",
+  "manifest_path": "/tmp/extmover-q30f.Mn317b/home/Library/Application Support/extmover/manifests/01M3SVESM83YQXAW030V98N1Z2.json",
+  "manifest_written_at": "2026-09-30T19:07:57.960526Z",
+  "files_matched": 1,
+  "changed": [
+    {
+      "path": "lake.txt",
+      "details": [
+        "lake.txt: size changed 18 -> 36 bytes",
+        "lake.txt: content changed"
+      ]
+    }
+  ],
+  "missing": [
+    "beach.txt"
+  ],
+  "unexpected": [
+    "stray.dat"
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "cmd": "verify",
+  "generated_at": "2026-09-30T19:07:57Z",
+  "future_payload_field": {"note": "additive tolerance"},
+  "ok": true,
+  "verifiable": true,
+  "source": "/tmp/extmover-q30f.Mn317b/home/src/Photos",
+  "external_path": "/Volumes/extmover-fixture/extmover/Photos",
+  "manifest_path": "/tmp/extmover-q30f.Mn317b/home/Library/Application Support/extmover/manifests/01M3SVESM83YQXAW030V98N1Z2.json",
+  "manifest_written_at": "2026-09-30T19:07:57.960526Z",
+  "files_matched": 3
+}
