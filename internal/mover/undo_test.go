@@ -629,3 +629,72 @@ func TestPlanUndoChecks(t *testing.T) {
 		}
 	})
 }
+
+// TestUndoRefusesForeignManifest is the undo twin of the restore identity
+// case: a valid manifest belonging to another entry refuses the undo with
+// a typed identity mismatch, leaving the symlink, the external tree, the
+// staging path, the registry file, and the manifest file byte-identical.
+func TestUndoRefusesForeignManifest(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	regPath := filepath.Join(home, "registry.json")
+	swapCommit(t, regPath)
+
+	fx := makeFidelityFixture(t, filepath.Join(home, "src", "item"))
+	dst := filepath.Join(home, "Volumes", "TestDisk", "item")
+	entry, err := Move(MoveOptions{Source: fx.root, Destination: dst})
+	if err != nil {
+		t.Fatalf("Move: %v", err)
+	}
+	seedRegistry(t, regPath, entry)
+	other := foreignEntryWithManifest(t, home, "undo-foreign-other")
+	copyForeignManifest(t, other, entry)
+
+	externalBefore, err := buildManifest(dst)
+	if err != nil {
+		t.Fatalf("manifest external before undo: %v", err)
+	}
+	manifestBefore, err := os.ReadFile(ManifestPath(entry.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	regBefore, err := os.ReadFile(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = Undo(UndoOptions{Entry: entry})
+	if !errors.Is(err, ErrManifestIdentity) {
+		t.Fatalf("err = %v, want ErrManifestIdentity", err)
+	}
+	var mm *ManifestIdentityMismatch
+	if !errors.As(err, &mm) {
+		t.Fatalf("error is %T (%v), want *ManifestIdentityMismatch", err, err)
+	}
+
+	if got := linkTarget(t, fx.root); got != dst {
+		t.Fatalf("source symlink rewritten by refused undo: %q", got)
+	}
+	externalNow, err := buildManifest(dst)
+	if err != nil {
+		t.Fatalf("manifest external after refusal: %v", err)
+	}
+	if diffs := compareManifests(externalBefore, externalNow); len(diffs) > 0 {
+		t.Fatalf("external copy modified by refused undo: %v", diffs)
+	}
+	requireNotExist(t, fx.root+undoTempSuffix, "undo staging copy")
+	regAfter, err := os.ReadFile(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(regBefore) != string(regAfter) {
+		t.Error("registry changed despite identity refusal")
+	}
+	manifestNow, err := os.ReadFile(ManifestPath(entry.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(manifestBefore) != string(manifestNow) {
+		t.Error("manifest file rewritten by refused undo")
+	}
+}

@@ -1,6 +1,7 @@
 package mover
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -342,4 +343,192 @@ func countManifestFiles(m map[string]manifestEntry) int {
 		}
 	}
 	return n
+}
+
+// foreignEntryWithManifest registers a second entry with its own external
+// tree and a persisted manifest, so identity tests can copy that manifest
+// over another entry's path: a valid, well-formed manifest that simply
+// belongs to someone else.
+func foreignEntryWithManifest(t *testing.T, root, id string) *registry.Entry {
+	t.Helper()
+	ext := filepath.Join(root, "external", "foreign-item")
+	writeFile(t, filepath.Join(ext, "doc.txt"), "foreign data")
+	other := &registry.Entry{ID: id, Source: filepath.Join(root, "foreign-src", "item"), ExternalPath: ext}
+	verifyEntryWithManifest(t, other)
+	return other
+}
+
+// copyForeignManifest moves other's manifest file onto entry's manifest
+// path — the stray-file scenario: bytes intact, identity foreign.
+func copyForeignManifest(t *testing.T, from, to *registry.Entry) {
+	t.Helper()
+	if err := os.Rename(ManifestPath(from.ID), ManifestPath(to.ID)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestVerifyEntryRefusesForeignManifestBeforeTraversal is the acceptance
+// case: a valid manifest copied from another entry is refused with a typed
+// identity error, and the refusal happens before the external copy is
+// even stat'd — with the copy gone, identity still wins.
+func TestVerifyEntryRefusesForeignManifestBeforeTraversal(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	ext := filepath.Join(root, "external", "item")
+	verifyFixtureTree(t, ext)
+	e := &registry.Entry{ID: "verify-foreign-1", Source: filepath.Join(root, "item"), ExternalPath: ext}
+	verifyEntryWithManifest(t, e)
+	other := foreignEntryWithManifest(t, root, "verify-foreign-other")
+	copyForeignManifest(t, other, e)
+
+	res, err := VerifyEntry(e)
+	if !errors.Is(err, ErrManifestIdentity) {
+		t.Fatalf("err = %v, want ErrManifestIdentity", err)
+	}
+	var mm *ManifestIdentityMismatch
+	if !errors.As(err, &mm) {
+		t.Fatalf("error is %T (%v), want *ManifestIdentityMismatch", err, err)
+	}
+	if mm.StoredEntryID == mm.LiveEntryID {
+		t.Fatalf("mismatch does not name the identity conflict: %+v", mm)
+	}
+	if res.OK || res.Verifiable {
+		t.Fatalf("foreign manifest must never pass: %+v", res)
+	}
+	var drift *DriftError
+	if errors.As(err, &drift) {
+		t.Fatal("identity mismatch must be distinguishable from drift")
+	}
+	if errors.Is(err, ErrNoStoredManifest) {
+		t.Fatal("identity mismatch must be distinguishable from a missing manifest")
+	}
+
+	// The refusal precedes any external traversal: with the copy gone, the
+	// identity error still wins over ErrExternalMissing.
+	if err := os.RemoveAll(ext); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyEntry(e); !errors.Is(err, ErrManifestIdentity) {
+		t.Fatalf("err = %v after external removal, want ErrManifestIdentity (refusal must precede traversal)", err)
+	}
+}
+
+// TestVerifyEntryIdentityFieldMatrix covers each identity field singly: a
+// manifest that agrees on the copy but disagrees on entry id, source, or
+// external path is refused; the untouched manifest still verifies clean,
+// so the contract adds refusals without false ones.
+func TestVerifyEntryIdentityFieldMatrix(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	ext := filepath.Join(root, "external", "item")
+	verifyFixtureTree(t, ext)
+	e := &registry.Entry{ID: "verify-ident-1", Source: filepath.Join(root, "item"), ExternalPath: ext}
+	verifyEntryWithManifest(t, e)
+
+	pristine, err := os.ReadFile(ManifestPath(e.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// rewriteIdentity loads the entry's manifest, replaces one identity
+	// field, and writes the result back under the entry's own manifest
+	// path — persistStoredManifest cannot do this, since it names the
+	// file after stored.EntryID, and a file whose contents disagree with
+	// its name is exactly the tampered state under test.
+	rewriteIdentity := func(mutate func(*StoredManifest)) {
+		t.Helper()
+		stored, err := loadStoredManifest(e.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mutate(&stored)
+		data, err := json.MarshalIndent(stored, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ManifestPath(e.ID), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reset := func() {
+		t.Helper()
+		if err := os.WriteFile(ManifestPath(e.ID), pristine, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("entry id", func(t *testing.T) {
+		rewriteIdentity(func(s *StoredManifest) { s.EntryID = "verify-ident-other" })
+		defer reset()
+		_, err := VerifyEntry(e)
+		if !errors.Is(err, ErrManifestIdentity) {
+			t.Fatalf("err = %v, want ErrManifestIdentity", err)
+		}
+	})
+
+	t.Run("source", func(t *testing.T) {
+		rewriteIdentity(func(s *StoredManifest) { s.Source = filepath.Join(root, "somewhere", "else") })
+		defer reset()
+		_, err := VerifyEntry(e)
+		if !errors.Is(err, ErrManifestIdentity) {
+			t.Fatalf("err = %v, want ErrManifestIdentity", err)
+		}
+	})
+
+	t.Run("external path", func(t *testing.T) {
+		rewriteIdentity(func(s *StoredManifest) { s.ExternalPath = filepath.Join(root, "external", "other-copy") })
+		defer reset()
+		_, err := VerifyEntry(e)
+		if !errors.Is(err, ErrManifestIdentity) {
+			t.Fatalf("err = %v, want ErrManifestIdentity", err)
+		}
+	})
+
+	reset()
+	res, err := VerifyEntry(e)
+	if err != nil || !res.OK {
+		t.Fatalf("pristine manifest must still verify clean: %+v (%v)", res, err)
+	}
+}
+
+// TestVerifyEntryIdentityLexicalAliasesAndCase pins the normalization:
+// a differently spelled but lexically identical path is the same identity
+// and verifies clean, while a case difference stays a mismatch — the
+// contract never folds case or resolves symlinks to equate distinct files.
+func TestVerifyEntryIdentityLexicalAliasesAndCase(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	ext := filepath.Join(root, "external", "item")
+	verifyFixtureTree(t, ext)
+	e := &registry.Entry{ID: "verify-lexical-1", Source: filepath.Join(root, "item"), ExternalPath: ext}
+	verifyEntryWithManifest(t, e)
+
+	t.Run("lexical aliases pass", func(t *testing.T) {
+		stored, err := loadStoredManifest(e.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored.Source = e.Source + "/"
+		stored.ExternalPath = filepath.Dir(ext) + "//" + filepath.Base(ext)
+		if err := persistStoredManifest(stored); err != nil {
+			t.Fatal(err)
+		}
+		res, err := VerifyEntry(e)
+		if err != nil || !res.OK {
+			t.Fatalf("lexical aliases must not be a mismatch: %+v (%v)", res, err)
+		}
+	})
+
+	t.Run("case difference stays distinct", func(t *testing.T) {
+		stored, err := loadStoredManifest(e.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored.Source = filepath.Join(filepath.Dir(e.Source), "Item")
+		if err := persistStoredManifest(stored); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := VerifyEntry(e); !errors.Is(err, ErrManifestIdentity) {
+			t.Fatalf("err = %v, want ErrManifestIdentity (case must not fold)", err)
+		}
+	})
 }

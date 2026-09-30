@@ -45,6 +45,98 @@ var ErrManifestTooLarge = errors.New("stored manifest exceeds size limit")
 // after its single JSON document.
 var ErrManifestTrailingData = errors.New("trailing data after stored manifest")
 
+// ErrManifestIdentity reports that the manifest stored for an entry names a
+// different one: the manifest's EntryID, Source, or ExternalPath disagrees
+// with the live registry entry, so the file was copied from another entry
+// or the registry entry was edited after the manifest was written. Holding
+// the external copy to another entry's baseline could pass foreign bytes
+// off as this entry's data, so every manifest read refuses before the
+// external copy is walked or hashed.
+var ErrManifestIdentity = errors.New("stored manifest belongs to a different entry")
+
+// ManifestIdentityMismatch is the typed identity refusal; errors.Is matches
+// it to ErrManifestIdentity. The Live fields hold the registry entry's
+// values, the Stored fields the values recorded in the manifest that was
+// loaded for it.
+type ManifestIdentityMismatch struct {
+	ManifestPath       string
+	LiveEntryID        string
+	StoredEntryID      string
+	LiveSource         string
+	StoredSource       string
+	LiveExternalPath   string
+	StoredExternalPath string
+}
+
+func (e *ManifestIdentityMismatch) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s: %s", ErrManifestIdentity, e.ManifestPath)
+	if e.StoredEntryID != e.LiveEntryID {
+		fmt.Fprintf(&b, "\n  entry_id: manifest %q, registry %q", e.StoredEntryID, e.LiveEntryID)
+	}
+	if manifestIdentityPath(e.StoredSource) != manifestIdentityPath(e.LiveSource) {
+		fmt.Fprintf(&b, "\n  source: manifest %q, registry %q", e.StoredSource, e.LiveSource)
+	}
+	if manifestIdentityPath(e.StoredExternalPath) != manifestIdentityPath(e.LiveExternalPath) {
+		fmt.Fprintf(&b, "\n  external_path: manifest %q, registry %q", e.StoredExternalPath, e.LiveExternalPath)
+	}
+	b.WriteString("\nrefusing to hold this copy to another entry's baseline. If the current pairing is right, write a fresh baseline: extmover verify <source> --baseline")
+	return b.String()
+}
+
+// Unwrap keeps errors.Is(err, ErrManifestIdentity) working while the
+// concrete type stays distinguishable from drift, absence, and corruption.
+func (e *ManifestIdentityMismatch) Unwrap() error { return ErrManifestIdentity }
+
+// manifestIdentityPath normalizes a manifest identity path lexically:
+// absolute and cleaned, so trailing separators and redundant segments are
+// aliases of the same path. Symlinks are deliberately not resolved and case
+// is deliberately not folded: distinct spellings that reach distinct files
+// must stay distinct.
+func manifestIdentityPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	return abs
+}
+
+// checkStoredManifestIdentity enforces the identity a StoredManifest
+// records: a manifest loaded by entry id must name that entry, its source,
+// and its external copy. Anything else is a foreign manifest, refused with
+// a *ManifestIdentityMismatch.
+func checkStoredManifestIdentity(stored StoredManifest, e *registry.Entry) error {
+	if stored.EntryID == e.ID &&
+		manifestIdentityPath(stored.Source) == manifestIdentityPath(e.Source) &&
+		manifestIdentityPath(stored.ExternalPath) == manifestIdentityPath(e.ExternalPath) {
+		return nil
+	}
+	return &ManifestIdentityMismatch{
+		ManifestPath:       ManifestPath(e.ID),
+		LiveEntryID:        e.ID,
+		StoredEntryID:      stored.EntryID,
+		LiveSource:         e.Source,
+		StoredSource:       stored.Source,
+		LiveExternalPath:   e.ExternalPath,
+		StoredExternalPath: stored.ExternalPath,
+	}
+}
+
+// loadEntryStoredManifest loads the manifest persisted for e and refuses a
+// foreign one before the caller touches the external copy. VerifyEntry and
+// the restore/undo drift gate both load through here, so the identity
+// contract holds on every manifest read.
+func loadEntryStoredManifest(e *registry.Entry) (StoredManifest, error) {
+	stored, err := loadStoredManifest(e.ID)
+	if err != nil {
+		return StoredManifest{}, err
+	}
+	if err := checkStoredManifestIdentity(stored, e); err != nil {
+		return StoredManifest{}, err
+	}
+	return stored, nil
+}
+
 // ManifestsDir is where per-entry manifests live: beside the registry, not
 // on the external disk, so the external copy stays byte-identical to what
 // the move verified.
@@ -247,10 +339,12 @@ type VerifyResult struct {
 // node-for-node against the manifest persisted at move time: relative
 // paths, kinds, SHA-256 content, sizes, permission modes, symlink targets,
 // and extended attributes where supported. It never writes and never
-// repairs. A missing external copy fails with ErrExternalMissing; a
-// missing manifest fails with ErrNoStoredManifest.
+// repairs. A manifest naming a different entry fails with a
+// *ManifestIdentityMismatch before the external copy is touched; a missing
+// external copy fails with ErrExternalMissing; a missing manifest fails
+// with ErrNoStoredManifest.
 func VerifyEntry(e *registry.Entry) (VerifyResult, error) {
-	stored, err := loadStoredManifest(e.ID)
+	stored, err := loadEntryStoredManifest(e)
 	if err != nil {
 		return VerifyResult{OK: false, Verifiable: false}, err
 	}
@@ -334,13 +428,15 @@ func (e *DriftError) examplePaths() (paths []string, more int) {
 
 // checkStoredManifest compares the external copy's current manifest (got)
 // against the manifest persisted at move time for e. A clean copy returns
-// nil; drift returns a *DriftError. An entry with no stored manifest
-// (moved before manifests were kept, or imported) returns an error wrapping
-// ErrNoStoredManifest — callers warn and keep the pre-manifest behaviour.
+// nil; drift returns a *DriftError. A manifest naming a different entry
+// returns a *ManifestIdentityMismatch before any comparison. An entry with
+// no stored manifest (moved before manifests were kept, or imported)
+// returns an error wrapping ErrNoStoredManifest — callers warn and keep
+// the pre-manifest behaviour.
 // Any other error, such as a corrupt manifest file, is returned as-is and
 // must refuse the operation: corruption is never a pass.
 func checkStoredManifest(e *registry.Entry, got map[string]manifestEntry) error {
-	stored, err := loadStoredManifest(e.ID)
+	stored, err := loadEntryStoredManifest(e)
 	if err != nil {
 		return err
 	}

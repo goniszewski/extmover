@@ -310,3 +310,57 @@ func TestUndoNoStoredManifestWarnsAndProceeds(t *testing.T) {
 		t.Errorf("warning line %q does not name the missing manifest", lines[0])
 	}
 }
+
+// TestRestoreRefusesForeignManifest: a valid manifest belonging to another
+// entry, copied over this entry's manifest path, must refuse restore as a
+// typed identity mismatch — and the refusal leaves the symlink, the
+// external copy, the staging path, and the manifest file itself untouched
+// (no rewriting, no auto-baselining).
+func TestRestoreRefusesForeignManifest(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	fx := makeFidelityFixture(t, filepath.Join(home, "src", "item"))
+	dst := filepath.Join(home, "Volumes", "TestDisk", "item")
+	entry, err := Move(MoveOptions{Source: fx.root, Destination: dst})
+	if err != nil {
+		t.Fatalf("Move: %v", err)
+	}
+	other := foreignEntryWithManifest(t, home, "restore-foreign-other")
+	copyForeignManifest(t, other, entry)
+
+	externalBefore, err := buildManifest(dst)
+	if err != nil {
+		t.Fatalf("manifest external before restore: %v", err)
+	}
+	manifestBefore, err := os.ReadFile(ManifestPath(entry.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = Restore(RestoreOptions{Entry: entry})
+	if !errors.Is(err, ErrManifestIdentity) {
+		t.Fatalf("err = %v, want ErrManifestIdentity", err)
+	}
+	if _, ok := err.(*ManifestIdentityMismatch); !ok {
+		t.Fatalf("error is %T (%v), want *ManifestIdentityMismatch", err, err)
+	}
+
+	if got := linkTarget(t, fx.root); got != dst {
+		t.Fatalf("source symlink rewritten by refused restore: %q", got)
+	}
+	externalNow, err := buildManifest(dst)
+	if err != nil {
+		t.Fatalf("manifest external after refusal: %v", err)
+	}
+	if diffs := compareManifests(externalBefore, externalNow); len(diffs) > 0 {
+		t.Fatalf("external copy modified by refused restore: %v", diffs)
+	}
+	requireNotExist(t, fx.root+RestoreTmpSuffix, "restore staging copy")
+	manifestNow, err := os.ReadFile(ManifestPath(entry.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(manifestBefore) != string(manifestNow) {
+		t.Error("manifest file rewritten by refused restore")
+	}
+}
