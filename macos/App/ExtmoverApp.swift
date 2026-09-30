@@ -54,10 +54,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // the test runner (tests would be pumped from within waitUntilExit
         // on the main thread). Tests drive AppState directly.
         if Self.isRunningTests { return }
-        // A second launch activates the existing instance and exits; two
-        // instances would mean two mount watchers and duplicated refreshes.
+        // A second launch activates the existing instance, asks
+        // LaunchServices to reopen it — bringing its Manager back through
+        // the reopen handler — and exits. The early return keeps this
+        // duplicate from installing its own status item or mount watcher;
+        // the brief grace period lets LaunchServices take the hand-off
+        // before the process goes away.
         if SingleInstance.enforce(bundleID: Bundle.main.bundleIdentifier ?? "dev.goniszewski.extmover.app") {
-            exit(0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { exit(0) }
+            return
         }
         statusBarController = StatusBarController(app: app, openManager: { [weak self] in
             self?.openManager()

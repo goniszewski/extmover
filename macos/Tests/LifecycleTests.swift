@@ -2,16 +2,23 @@ import AppKit
 import XCTest
 @testable import Extmover
 
-/// Single-instance decision logic with fake running applications, plus a
-/// real-NSWorkspace mount-event simulation proving the watcher routes
-/// events into the debounced refresh.
+/// Single-instance decision logic — including the duplicate-launch reopen
+/// hand-off — with fake running applications, the DEBUG fixture
+/// open-argument parsing, plus a real-NSWorkspace mount-event simulation
+/// proving the watcher routes events into the debounced refresh.
 @MainActor
 final class LifecycleTests: XCTestCase {
-    private struct FakeApp: SingleInstance.RunningAppLike {
+    private final class FakeApp: SingleInstance.RunningAppLike {
         let bundleIdentifier: String?
         let processIdentifier: pid_t
-        var activated = false
-        func activateApp() {}
+        let bundleURL: URL?
+        private(set) var activated = false
+        init(bundleIdentifier: String?, processIdentifier: pid_t, bundleURL: URL? = nil) {
+            self.bundleIdentifier = bundleIdentifier
+            self.processIdentifier = processIdentifier
+            self.bundleURL = bundleURL
+        }
+        func activateApp() { activated = true }
     }
 
     func testExistingInstanceFoundAndCurrentProcessExcluded() {
@@ -31,6 +38,91 @@ final class LifecycleTests: XCTestCase {
             FakeApp(bundleIdentifier: "com.other.app", processIdentifier: 100),
         ]))
     }
+
+    // MARK: Duplicate-launch hand-off
+
+    /// A duplicate launch activates the existing matching instance and
+    /// requests exactly one reopen of that instance's bundle — the same
+    /// reopen path a Finder re-open takes — never targeting the duplicate
+    /// itself or another app.
+    func testDuplicateLaunchRequestsOneReopenOfExistingInstance() {
+        let bundleID = "dev.goniszewski.extmover.app"
+        let existing = FakeApp(bundleIdentifier: bundleID, processIdentifier: 200,
+                               bundleURL: URL(fileURLWithPath: "/tmp/Fake Existing.app"))
+        let unrelated = FakeApp(bundleIdentifier: "com.other.app", processIdentifier: 100,
+                                bundleURL: URL(fileURLWithPath: "/tmp/Unrelated.app"))
+        let duplicate = FakeApp(bundleIdentifier: bundleID, processIdentifier: 300,
+                                bundleURL: URL(fileURLWithPath: "/tmp/Fake Duplicate.app"))
+
+        var reopens: [URL] = []
+        let shouldExit = SingleInstance.enforce(bundleID: bundleID, currentPID: 300,
+                                                runningApps: [unrelated, existing, duplicate],
+                                                requestReopen: { reopens.append($0) })
+
+        XCTAssertTrue(shouldExit, "the duplicate must exit after the hand-off")
+        XCTAssertEqual(reopens.count, 1, "the existing instance's Manager is requested exactly once")
+        XCTAssertEqual(reopens.first, existing.bundleURL, "the reopen targets the existing instance's bundle")
+        XCTAssertTrue(existing.activated, "the existing instance is still activated")
+        XCTAssertFalse(duplicate.activated, "the duplicate never activates itself")
+        XCTAssertFalse(unrelated.activated, "no other app is touched")
+    }
+
+    /// A launch with no matching running instance is the first instance:
+    /// no hand-off, no reopen request, and the normal launch proceeds.
+    func testFirstLaunchProceedsWithoutHandOff() {
+        let bundleID = "dev.goniszewski.extmover.app"
+        let solo = FakeApp(bundleIdentifier: bundleID, processIdentifier: 300,
+                           bundleURL: URL(fileURLWithPath: "/tmp/Fake Solo.app"))
+        var reopens: [URL] = []
+        let shouldExit = SingleInstance.enforce(bundleID: bundleID, currentPID: 300,
+                                                runningApps: [solo],
+                                                requestReopen: { reopens.append($0) })
+        XCTAssertFalse(shouldExit)
+        XCTAssertTrue(reopens.isEmpty)
+        XCTAssertFalse(solo.activated)
+    }
+
+    /// A running instance without a resolvable bundle URL still gets the
+    /// activation floor, but no reopen request is fabricated against a
+    /// guessed target.
+    func testHandOffWithoutBundleURLStaysActivationOnly() {
+        let bundleID = "dev.goniszewski.extmover.app"
+        let existing = FakeApp(bundleIdentifier: bundleID, processIdentifier: 200, bundleURL: nil)
+        var reopens: [URL] = []
+        let shouldExit = SingleInstance.enforce(bundleID: bundleID, currentPID: 300,
+                                                runningApps: [existing],
+                                                requestReopen: { reopens.append($0) })
+        XCTAssertTrue(shouldExit)
+        XCTAssertTrue(existing.activated)
+        XCTAssertTrue(reopens.isEmpty, "no bundle URL, no reopen request")
+    }
+
+    // MARK: DEBUG open arguments
+
+    /// The --fixture-* open arguments parse into per-command fixture files
+    /// served in place of the bundled CLI; an unconfigured command fails
+    /// closed. (FixtureCLIRunner is a DEBUG-only type; the test action
+    /// builds Debug.)
+    #if DEBUG
+    func testFixtureOpenArgumentsParseIntoPerCommandFixtures() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("extmover-lifecycle-fixture-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let versionURL = tmp.appendingPathComponent("version.json")
+        let payload = Data("{\"version\":\"v1\"}".utf8)
+        try payload.write(to: versionURL)
+        addTeardownBlock { [versionURL, tmp] in
+            try? FileManager.default.removeItem(at: versionURL)
+            try? FileManager.default.removeItem(at: tmp)
+        }
+
+        let runner = FixtureCLIRunner(arguments: ["Extmover", "--fixture-version", versionURL.path])
+
+        XCTAssertEqual(runner.fixtures, ["version": versionURL])
+        XCTAssertEqual(try runner.run(["version"]), payload)
+        XCTAssertThrowsError(try runner.run(["status"]), "an unconfigured command must fail closed")
+    }
+    #endif
 
     func testClosingLastWindowDoesNotTerminateApp() {
         let delegate = AppDelegate()
