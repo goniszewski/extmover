@@ -1,9 +1,15 @@
 import SwiftUI
 
-/// Settings: app lifecycle, CLI identity, and the removable-volumes
-/// permission explanation (TCC prompts on first real volume access).
+/// Settings: app lifecycle, CLI identity (version, path health, and the
+/// recovery affordance for a broken CLI path override), and the
+/// removable-volumes permission explanation (TCC prompts on first real
+/// volume access).
 struct SettingsView: View {
     @EnvironmentObject private var app: AppState
+    /// The stored CLI path override — the same UserDefaults key
+    /// `ProcessCLIRunner.bundled()` reads; an empty string means the
+    /// bundled CLI (the runner treats empty and absent identically).
+    @AppStorage(CLIPathHealth.overrideDefaultsKey) private var cliPathOverride = ""
 
     var body: some View {
         Form {
@@ -13,9 +19,12 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
             Section("Bundled CLI") {
-                LabeledContent("Version", value: app.cliVersion.map { "\($0.cliVersion) (contract v1)" } ?? "checking…")
+                LabeledContent("Version", value: versionRow)
                 LabeledContent("Build", value: app.cliVersion?.buildCommit ?? "—")
                 LabeledContent("Runtime", value: app.cliVersion.map { "\($0.goVersion), \($0.arch)" } ?? "—")
+                CLIPathSection(health: CLIPathHealth.evaluate(override: cliPathOverride),
+                               phase: app.phase,
+                               useBundledCLI: { cliPathOverride = "" })
                 Text("The app runs only read-only commands (version, status, disks). The bundled CLI writes the registry — never this app.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -30,6 +39,114 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 460, height: 380)
+        .frame(width: 460)
+        .frame(minHeight: 380)
+    }
+
+    /// Truthful placeholder: "checking…" only while the handshake is still
+    /// running; once it has answered, the version is either known or the
+    /// CLI is unavailable.
+    private var versionRow: String {
+        if let version = app.cliVersion { return "\(version.cliVersion) (contract v1)" }
+        return app.phase == .handshaking ? "checking…" : "unavailable"
+    }
+}
+
+/// Why the app would fail to spawn its CLI, derived read-only from the
+/// stored override and the bundled location: existence and executability
+/// only — nothing is ever spawned from here, and no shell ever sees a path.
+enum CLIPathHealth: Equatable {
+    /// The UserDefaults key `ProcessCLIRunner.bundled()` reads. Pinned here
+    /// because this file owns the only UI that writes it; an empty string
+    /// means "use the bundled CLI".
+    static let overrideDefaultsKey = "cliPathOverride"
+
+    case bundled(path: String)
+    case bundledMissing(path: String)
+    case overrideValid(path: String)
+    case overrideMissing(path: String)
+    case overrideNotExecutable(path: String)
+
+    /// Emptiness uses the same rule as `ProcessCLIRunner.bundled()` (plain
+    /// `isEmpty`, no trimming) so the pane can never disagree with the
+    /// runner about which binary will run.
+    static func evaluate(override: String,
+                         resourcesURL: URL? = Bundle.main.resourceURL,
+                         fileManager: FileManager = .default) -> CLIPathHealth {
+        let bundledPath = resourcesURL.map { $0.appendingPathComponent("cli/extmover").path }
+            ?? "(bundled CLI path unknown)"
+        guard !override.isEmpty else {
+            return spawnableFile(at: bundledPath, fileManager: fileManager)
+                ? .bundled(path: bundledPath)
+                : .bundledMissing(path: bundledPath)
+        }
+        let path = (override as NSString).expandingTildeInPath
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: path, isDirectory: &isDirectory) else {
+            return .overrideMissing(path: path)
+        }
+        guard !isDirectory.boolValue, fileManager.isExecutableFile(atPath: path) else {
+            return .overrideNotExecutable(path: path)
+        }
+        return .overrideValid(path: path)
+    }
+
+    private static func spawnableFile(at path: String, fileManager: FileManager) -> Bool {
+        var isDirectory: ObjCBool = false
+        return fileManager.fileExists(atPath: path, isDirectory: &isDirectory)
+            && !isDirectory.boolValue
+            && fileManager.isExecutableFile(atPath: path)
+    }
+}
+
+/// The path half of the "Bundled CLI" section: where the binary the app
+/// will spawn lives, and the one-action recovery when the stored override
+/// is broken. Rendered from plain inputs so every branch is testable
+/// without touching real defaults.
+struct CLIPathSection: View {
+    let health: CLIPathHealth
+    let phase: AppState.Phase
+    let useBundledCLI: () -> Void
+
+    var body: some View {
+        switch health {
+        case let .bundled(path):
+            LabeledContent("Path", value: path)
+                .textSelection(.enabled)
+            if phase != .ready {
+                Text("If the CLI path was changed, quit and reopen Extmover to apply it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case let .bundledMissing(path):
+            Label("Bundled CLI is missing", systemImage: "xmark.shield.fill")
+                .font(.headline)
+                .foregroundStyle(.red)
+            Text("Reinstall Extmover to restore the CLI at \(path).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case let .overrideValid(path):
+            LabeledContent("Path", value: path)
+                .textSelection(.enabled)
+            Text("Using the CLI path override; the bundled CLI is ignored.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case let .overrideMissing(path):
+            brokenOverrideCard(path: path, problem: "does not exist")
+        case let .overrideNotExecutable(path):
+            brokenOverrideCard(path: path, problem: "is not an executable file")
+        }
+    }
+
+    @ViewBuilder
+    private func brokenOverrideCard(path: String, problem: String) -> some View {
+        GateCard(
+            icon: "exclamationmark.triangle.fill",
+            tint: .orange,
+            title: "CLI path override is broken",
+            detail: "The override \(problem) at \(path), so every CLI check fails. Clear the override to use the bundled CLI — the change applies the next time Extmover starts.",
+            actionTitle: "Use Bundled CLI",
+            action: useBundledCLI
+        )
     }
 }
