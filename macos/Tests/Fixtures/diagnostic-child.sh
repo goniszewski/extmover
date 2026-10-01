@@ -61,6 +61,14 @@ case $mode in
     done
     exit 0
     ;;
+  fast-overflow)
+    printf 123456789
+    exit 0
+    ;;
+  fast-stderr-overflow)
+    printf 123456789 >&2
+    exit 0
+    ;;
   oversized)
     i=0
     while :; do

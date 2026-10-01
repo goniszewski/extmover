@@ -236,12 +236,15 @@ struct DiagnosticRunner {
         // handler clears itself at EOF — a handler left installed past
         // EOF spins Foundation's fd-monitoring queue forever on empty
         // reads, which starves the very machinery that would clean it up.
+        let stdoutEOF = AtomicFlag()
+        let stderrEOF = AtomicFlag()
         let outCapture = BoundedCapture(limit: outputLimitBytes)
         let errCapture = BoundedCapture(limit: outputLimitBytes)
         stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
             if chunk.isEmpty {
                 handle.readabilityHandler = nil
+                stdoutEOF.set()
             } else {
                 outCapture.append(chunk)
             }
@@ -250,6 +253,7 @@ struct DiagnosticRunner {
             let chunk = handle.availableData
             if chunk.isEmpty {
                 handle.readabilityHandler = nil
+                stderrEOF.set()
             } else {
                 errCapture.append(chunk)
             }
@@ -262,7 +266,6 @@ struct DiagnosticRunner {
         let deadline = Date().addingTimeInterval(timeout)
         var failure: DiagnosticUnavailable?
         while failure == nil {
-            if exited.isSet { break }
             if state.isSet {
                 failure = .cancelled
             } else if Date() >= deadline {
@@ -271,7 +274,13 @@ struct DiagnosticRunner {
                 failure = .outputOverflow(limitBytes: outputLimitBytes)
             }
             if failure != nil {
-                await terminateOwnedChild(process, exited: exited, status: status)
+                if !exited.isSet {
+                    await terminateOwnedChild(process, exited: exited, status: status)
+                }
+            } else if exited.isSet && stdoutEOF.isSet && stderrEOF.isSet {
+                // Exit alone does not prove all bytes reached the bounded sinks.
+                // Only return success after both streams drain completely.
+                break
             } else {
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
@@ -427,7 +436,7 @@ private final class BoundedCapture {
     private var buffer = Data()
     private var overflowed = false
 
-    init(limit: Int) { self.limit = limit }
+    init(limit: Int) { self.limit = max(0, limit) }
 
     var isOverflowed: Bool {
         lock.lock(); defer { lock.unlock() }

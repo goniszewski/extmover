@@ -193,6 +193,16 @@ final class DiagnosticRunnerTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(capture.stderr.count, 100 * 1024)
     }
 
+    func testFastExitNeverReturnsTruncatedSuccess() async {
+        for mode in ["fast-overflow", "fast-stderr-overflow"] {
+            for _ in 0..<30 {
+                let result = await runner(mode: mode, outputLimit: 1)
+                    .run(.verify(source: "/tmp/owned-fixture"))
+                XCTAssertEqual(result, .unavailable(.outputOverflow(limitBytes: 1)))
+            }
+        }
+    }
+
     // MARK: Bounded output
 
     /// Past the per-stream cap the run is an explicit unavailable result,
