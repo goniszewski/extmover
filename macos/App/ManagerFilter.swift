@@ -69,9 +69,13 @@ struct ManagerFilter: Equatable {
     }
 
     /// Entries in snapshot order — filtering never reorders, so row identity
-    /// (the entry id) stays stable while filter criteria change.
+    /// (the entry id) stays stable while filter criteria change. The query
+    /// normalizes once per pass: `query` is immutable for the whole pass,
+    /// so per-row re-trimming would recompute the same needle for every
+    /// entry on each keystroke.
     func apply(to entries: [StatusEntry]) -> [StatusEntry] {
-        entries.filter { includes($0) }
+        let needle = trimmedQuery
+        return entries.filter { includes($0, needle: needle) }
     }
 
     func apply(to report: StatusReport) -> [StatusEntry] {
@@ -79,9 +83,12 @@ struct ManagerFilter: Equatable {
     }
 
     func includes(_ entry: StatusEntry) -> Bool {
+        includes(entry, needle: trimmedQuery)
+    }
+
+    private func includes(_ entry: StatusEntry, needle: String) -> Bool {
         guard ManagerScope.includes(entry.status, in: scope) else { return false }
         if let diskUUID, entry.diskUUID != diskUUID { return false }
-        let needle = trimmedQuery
         if !needle.isEmpty,
            !entry.source.localizedStandardContains(needle),
            !entry.externalPath.localizedStandardContains(needle) {
