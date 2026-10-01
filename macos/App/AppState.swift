@@ -26,6 +26,14 @@ final class AppState: ObservableObject {
     /// Test/observability counter of completed status refreshes.
     @Published private(set) var refreshCount = 0
 
+    /// The entry whose diagnostics detail is shown, if any. Selection is
+    /// app state (not view state) so refresh reconciliation and the race
+    /// guards live in exactly one place.
+    @Published private(set) var selectedEntryID: String?
+    /// Read-only diagnostic results keyed by entry ID, bounded by the
+    /// latest snapshot (pruned on every refresh).
+    @Published private(set) var diagnostics: [String: EntryDiagnostics] = [:]
+
     let runner: CLIRunning
     /// Mount events inside this window coalesce into a single refresh.
     let debounceInterval: TimeInterval
@@ -35,12 +43,21 @@ final class AppState: ObservableObject {
     /// Injectable clock so tests can pin "checked" times.
     var now: () -> Date
 
+    /// The bounded read-only diagnostics child (verify/history). `nil`
+    /// disables every diagnostics control truthfully.
+    private let diagnosticRunner: DiagnosticRunning?
+    /// One in-flight task per entry and operation, for cancellation.
+    private var verifyTasks: [String: Task<Void, Never>] = [:]
+    private var historyTasks: [String: Task<Void, Never>] = [:]
+
     init(runner: CLIRunning,
          debounceInterval: TimeInterval = 0.5,
-         now: @escaping () -> Date = { Date() }) {
+         now: @escaping () -> Date = { Date() },
+         diagnosticRunner: DiagnosticRunning? = nil) {
         self.runner = runner
         self.debounceInterval = debounceInterval
         self.now = now
+        self.diagnosticRunner = diagnosticRunner
     }
 
     /// Builds the production store: bundled CLI runner (or the debug fixture
@@ -49,11 +66,18 @@ final class AppState: ObservableObject {
         #if DEBUG
         let fixtureRunner = FixtureCLIRunner()
         if !fixtureRunner.fixtures.isEmpty {
-            return AppState(runner: fixtureRunner)
+            // Fixture mode never spawns children: diagnostics come from
+            // `--fixture-verify` / `--fixture-history` files, or stay
+            // truthfully unavailable.
+            return AppState(runner: fixtureRunner, diagnosticRunner: FixtureDiagnosticRunner())
         }
         #endif
-        let runner = ProcessCLIRunner.bundled()
-        return AppState(runner: runner ?? NullCLIRunner())
+        guard let runner = ProcessCLIRunner.bundled() else {
+            return AppState(runner: NullCLIRunner())
+        }
+        // The same bundled binary, through the bounded diagnostic seam.
+        return AppState(runner: runner,
+                        diagnosticRunner: DiagnosticRunner(executableURL: runner.executableURL))
     }
 
     /// Launch handshake. Must pass before any data surface is populated.
@@ -90,6 +114,9 @@ final class AppState: ObservableObject {
             self.disks = disks
             lastChecked = now()
             refreshCount += 1
+            // A refresh never runs diagnostics; it only reconciles their
+            // store against the new snapshot.
+            reconcileDiagnostics(against: status)
         } catch let error as ContractError {
             if case let .versionMismatch(expected, received) = error {
                 phase = .contractMismatch(expected: expected, received: received)
@@ -151,7 +178,315 @@ final class AppState: ObservableObject {
         }
         return "Extmover, all \(summary.total) link\(summary.total == 1 ? "" : "s") healthy"
     }
+
+    // MARK: - Entry diagnostics (Manager detail)
+
+    /// True when the diagnostics controls can actually run their child.
+    var canRunDiagnostics: Bool {
+        phase == .ready && diagnosticRunner != nil
+    }
+
+    /// Selects the entry whose diagnostics detail is shown; `nil` collapses
+    /// it. Selecting cancels the previous entry's in-flight diagnostics
+    /// (their late results are dropped by the generation guards) and loads
+    /// the new entry's lifecycle history — a journal read, so it may load
+    /// with the selection. Verification is never started here: it has
+    /// exactly one entry point, `runVerify(for:)`.
+    func selectEntry(_ entry: StatusEntry?) {
+        guard let entry else {
+            if let previous = selectedEntryID { cancelDiagnostics(for: previous) }
+            selectedEntryID = nil
+            return
+        }
+        guard phase == .ready else { return }
+        if let previous = selectedEntryID, previous != entry.id {
+            cancelDiagnostics(for: previous)
+        }
+        selectedEntryID = entry.id
+        if let slot = diagnostics[entry.id], slot.source != entry.source {
+            // Same ID naming a different source: identity drift — no
+            // result earned for the old source may show under the new.
+            diagnostics[entry.id] = EntryDiagnostics(source: entry.source)
+        } else if diagnostics[entry.id] == nil {
+            diagnostics[entry.id] = EntryDiagnostics(source: entry.source)
+        }
+        if case .idle = diagnostics[entry.id]?.history {
+            loadHistory(for: entry)
+        }
+    }
+
+    /// The explicit Verify action: the only code path that can spawn a
+    /// verify child, so verification can never ride a refresh or a mount
+    /// event. Superseding a running check cancels it; the late result is
+    /// dropped by the generation guard in `finishVerify`.
+    func runVerify(for entry: StatusEntry) {
+        guard canRunDiagnostics, let runner = diagnosticRunner else { return }
+        verifyTasks[entry.id]?.cancel()
+        verifyTasks[entry.id] = nil
+        var slot = ensureSlot(for: entry)
+        slot.verifyGeneration += 1
+        let generation = slot.verifyGeneration
+        slot.verify = .checking
+        diagnostics[entry.id] = slot
+        let source = entry.source
+        let entryID = entry.id
+        verifyTasks[entryID] = Task { [weak self] in
+            let result = await runner.run(.verify(source: source))
+            await self?.finishVerify(entryID: entryID, source: source,
+                                     generation: generation, result: result)
+        }
+    }
+
+    /// Cancels a running verification and records the explicit cancelled
+    /// state — a truthful answer, distinct from "not checked yet".
+    func cancelVerify(for entryID: String) {
+        verifyTasks[entryID]?.cancel()
+        verifyTasks[entryID] = nil
+        guard var slot = diagnostics[entryID] else { return }
+        slot.verifyGeneration += 1
+        if case .checking = slot.verify {
+            slot.verify = .failed(.unavailable(.cancelled), checkedAt: now())
+        }
+        diagnostics[entryID] = slot
+    }
+
+    /// Re-reads the journal for this entry's source.
+    func reloadHistory(for entry: StatusEntry) {
+        loadHistory(for: entry)
+    }
+
+    /// Cancels a running journal read and records the cancelled state.
+    func cancelHistory(for entryID: String) {
+        historyTasks[entryID]?.cancel()
+        historyTasks[entryID] = nil
+        guard var slot = diagnostics[entryID] else { return }
+        slot.historyGeneration += 1
+        if case .loading = slot.history {
+            slot.history = .failed(.unavailable(.cancelled), checkedAt: now())
+        }
+        diagnostics[entryID] = slot
+    }
+
+    private func ensureSlot(for entry: StatusEntry) -> EntryDiagnostics {
+        if let slot = diagnostics[entry.id], slot.source == entry.source { return slot }
+        return EntryDiagnostics(source: entry.source)
+    }
+
+    private func loadHistory(for entry: StatusEntry) {
+        guard canRunDiagnostics, let runner = diagnosticRunner else { return }
+        historyTasks[entry.id]?.cancel()
+        historyTasks[entry.id] = nil
+        var slot = ensureSlot(for: entry)
+        slot.historyGeneration += 1
+        let generation = slot.historyGeneration
+        slot.history = .loading
+        diagnostics[entry.id] = slot
+        let source = entry.source
+        let entryID = entry.id
+        historyTasks[entryID] = Task { [weak self] in
+            let result = await runner.run(.history(source: source))
+            await self?.finishHistory(entryID: entryID, source: source,
+                                      generation: generation, result: result)
+        }
+    }
+
+    /// Applies a verify answer only while it is still current: same entry,
+    /// same source, same generation. Anything else — a superseded run, a
+    /// cancelled run, an entry that was removed or renamed — is dropped.
+    private func finishVerify(entryID: String, source: String, generation: Int,
+                              result: DiagnosticResult) {
+        guard var slot = diagnostics[entryID],
+              slot.source == source,
+              slot.verifyGeneration == generation else { return }
+        switch result {
+        case let .captured(capture):
+            if let report = try? Contract.decodeVerify(capture.stdout) {
+                slot.verify = .completed(VerifyDiagnosis(entryID: entryID, source: source,
+                                                         report: report, checkedAt: now()))
+            } else {
+                slot.verify = .failed(.noEnvelope(exitCode: capture.exitStatus,
+                                                  stderr: String(decoding: capture.stderr, as: UTF8.self)),
+                                      checkedAt: now())
+            }
+        case let .unavailable(failure):
+            slot.verify = .failed(.unavailable(failure), checkedAt: now())
+        }
+        diagnostics[entryID] = slot
+        verifyTasks[entryID] = nil
+    }
+
+    /// Applies a history answer under the same guards as `finishVerify`.
+    /// An unreadable journal is a nonzero exit with no envelope at all
+    /// (stderr only); zero records is a successful envelope with an empty
+    /// events list — the two never blur.
+    private func finishHistory(entryID: String, source: String, generation: Int,
+                               result: DiagnosticResult) {
+        guard var slot = diagnostics[entryID],
+              slot.source == source,
+              slot.historyGeneration == generation else { return }
+        switch result {
+        case let .captured(capture):
+            if capture.exitStatus == 0, let report = try? Contract.decodeHistory(capture.stdout) {
+                slot.history = .loaded(HistoryDiagnosis(entryID: entryID, source: source,
+                                                        records: report.events, checkedAt: now()))
+            } else {
+                slot.history = .failed(.noEnvelope(exitCode: capture.exitStatus,
+                                                   stderr: String(decoding: capture.stderr, as: UTF8.self)),
+                                       checkedAt: now())
+            }
+        case let .unavailable(failure):
+            slot.history = .failed(.unavailable(failure), checkedAt: now())
+        }
+        diagnostics[entryID] = slot
+        historyTasks[entryID] = nil
+    }
+
+    /// Cancels both in-flight operations of one entry and reverts any
+    /// loading phase to idle. Results already earned stay: they are tied
+    /// to the entry identity, so toggling back shows them again.
+    private func cancelDiagnostics(for entryID: String) {
+        verifyTasks[entryID]?.cancel()
+        verifyTasks[entryID] = nil
+        historyTasks[entryID]?.cancel()
+        historyTasks[entryID] = nil
+        guard var slot = diagnostics[entryID] else { return }
+        slot.verifyGeneration += 1
+        slot.historyGeneration += 1
+        if case .checking = slot.verify { slot.verify = .idle }
+        if case .loading = slot.history { slot.history = .idle }
+        diagnostics[entryID] = slot
+    }
+
+    /// Snapshot reconciliation after a refresh — never spawns anything. A
+    /// selected entry that disappeared clears the selection (cancelling
+    /// its in-flight work); slots the snapshot no longer knows are pruned
+    /// with their in-flight work cancelled, so the store stays bounded by
+    /// the snapshot and a removed entry can never surface a late answer.
+    private func reconcileDiagnostics(against report: StatusReport) {
+        if let selected = selectedEntryID {
+            if let entry = report.entries.first(where: { $0.id == selected }) {
+                if let slot = diagnostics[selected], slot.source != entry.source {
+                    diagnostics[selected] = EntryDiagnostics(source: entry.source)
+                }
+            } else {
+                selectEntry(nil)
+            }
+        }
+        let live = Set(report.entries.map(\.id))
+        for stale in diagnostics.keys where !live.contains(stale) {
+            cancelDiagnostics(for: stale)
+            diagnostics[stale] = nil
+        }
+    }
 }
+
+// MARK: - Entry diagnostics read models
+
+/// Read-only diagnostics seam for the Manager detail: exactly the two
+/// allowlisted commands of the bounded runner, nothing else. AppState is
+/// the only consumer in the app.
+protocol DiagnosticRunning {
+    func run(_ command: DiagnosticCommand) async -> DiagnosticResult
+}
+
+/// The production diagnostics child is the same bundled CLI the status
+/// runner uses, through the bounded `DiagnosticRunner` seam.
+extension DiagnosticRunner: DiagnosticRunning {}
+
+/// A finished verify, bound to the identity it was asked about. `checkedAt`
+/// is the app's clock when the answer arrived — the evidence stamp shown
+/// beside every verdict.
+struct VerifyDiagnosis: Equatable {
+    let entryID: String
+    let source: String
+    let report: VerifyReport
+    let checkedAt: Date
+}
+
+/// A finished journal read, bound the same way. `records` is the CLI's own
+/// order for this source (oldest first, journal append order), never
+/// re-sorted or filled in.
+struct HistoryDiagnosis: Equatable {
+    let entryID: String
+    let source: String
+    let records: [JournalRecord]
+    let checkedAt: Date
+}
+
+/// Why a diagnostic has no decodable answer. `noEnvelope` covers a child
+/// that ran but produced no v1 envelope (the unreadable-journal case:
+/// nonzero exit, stderr only — and a malformed claimed success);
+/// `unavailable` covers the bounded runner's explicit non-answers.
+enum DiagnosticFailure: Equatable {
+    case unavailable(DiagnosticUnavailable)
+    case noEnvelope(exitCode: Int32, stderr: String)
+}
+
+enum VerifyPhase: Equatable {
+    case idle
+    case checking
+    case completed(VerifyDiagnosis)
+    case failed(DiagnosticFailure, checkedAt: Date)
+}
+
+enum HistoryPhase: Equatable {
+    case idle
+    case loading
+    case loaded(HistoryDiagnosis)
+    case failed(DiagnosticFailure, checkedAt: Date)
+}
+
+/// One entry's diagnostic read state. The source rides along as part of
+/// the identity: a finishing result applies only while the entry still
+/// names the source it was asked about. The generation counters advance
+/// on every started operation; a late result whose generation moved on
+/// can never land.
+struct EntryDiagnostics: Equatable {
+    let source: String
+    var verify: VerifyPhase = .idle
+    var history: HistoryPhase = .idle
+    var verifyGeneration = 0
+    var historyGeneration = 0
+}
+
+#if DEBUG
+/// DEBUG-only diagnostics runner serving golden fixture files from launch
+/// arguments (`--fixture-verify <file> --fixture-history <file>`): the
+/// detail UI can be exercised and captured without spawning any child and
+/// without touching a real registry. The file's bytes come back as a
+/// captured exit-0 stdout — the identical decode path as production.
+struct FixtureDiagnosticRunner: DiagnosticRunning {
+    let fixtures: [String: URL]
+
+    init(arguments: [String] = ProcessInfo.processInfo.arguments) {
+        var map: [String: URL] = [:]
+        for command in ["verify", "history"] {
+            guard let i = arguments.firstIndex(of: "--fixture-\(command)"), i + 1 < arguments.count else { continue }
+            map[command] = URL(fileURLWithPath: arguments[i + 1])
+        }
+        fixtures = map
+    }
+
+    func run(_ command: DiagnosticCommand) async -> DiagnosticResult {
+        let key: String
+        switch command {
+        case .verify: key = "verify"
+        case .history: key = "history"
+        }
+        guard let url = fixtures[key] else {
+            return .unavailable(.launchFailed(
+                path: "(no --fixture-\(key) file configured)",
+                reason: "fixture mode never spawns the CLI"))
+        }
+        do {
+            return .captured(DiagnosticCapture(stdout: try Data(contentsOf: url),
+                                               stderr: Data(), exitStatus: 0))
+        } catch {
+            return .unavailable(.launchFailed(path: url.path, reason: String(describing: error)))
+        }
+    }
+}
+#endif
 
 /// Runner used only when the bundled CLI is missing entirely; every call
 /// fails closed with `binaryNotFound` so the UI can show the reason.

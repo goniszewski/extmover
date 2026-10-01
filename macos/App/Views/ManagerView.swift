@@ -3,7 +3,9 @@ import SwiftUI
 /// The regular manager window (⌘O): the same read-only truth as the panel,
 /// laid out as a table with disk capacity and warnings, plus a filter bar
 /// (All / Needs attention, disk, source-or-target path) that narrows the
-/// view of the current snapshot only.
+/// view of the current snapshot only. Selecting an entry toggles a compact
+/// diagnostics detail — an explicit Verify action and the entry's lifecycle
+/// history — whose state and race guards live in AppState.
 struct ManagerView: View {
     @EnvironmentObject private var app: AppState
     /// Off-screen renderers (ImageRenderer) draw ScrollView content blank;
@@ -53,7 +55,14 @@ struct ManagerView: View {
                     emptyState
                 } else {
                     ForEach(visible, id: \.id) { entry in
-                        entryCard(entry)
+                        VStack(alignment: .leading, spacing: 4) {
+                            entryRow(entry)
+                            // The compact diagnostics detail rides directly
+                            // under its entry; only one can exist.
+                            if app.selectedEntryID == entry.id {
+                                ManagerDiagnosticsView(entry: entry)
+                            }
+                        }
                     }
                 }
             }
@@ -86,11 +95,26 @@ struct ManagerView: View {
         }
     }
 
+    /// The whole card is one keyboard-reachable toggle for the diagnostics
+    /// detail. Selection lives in AppState (never view state), so refresh
+    /// reconciliation and the race guards see it.
+    private func entryRow(_ entry: StatusEntry) -> some View {
+        Button {
+            app.selectEntry(app.selectedEntryID == entry.id ? nil : entry)
+        } label: {
+            entryCard(entry)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Shows the entry's verification and lifecycle history.")
+        .accessibilityAddTraits(app.selectedEntryID == entry.id ? [.isSelected] : [])
+    }
+
     private func entryCard(_ entry: StatusEntry) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
                 StateChip(entry: entry)
-                Text(entry.source).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                Text(entry.source).font(.system(.body, design: .monospaced))
                 Spacer()
                 Text(DiskCard.bytes(entry.recordedSizeBytes)).foregroundStyle(.secondary)
             }
