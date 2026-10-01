@@ -96,18 +96,49 @@ struct PanelView: View {
         }
     }
 
+    /// The secondary volume line, below the attention verdict. It never
+    /// hides: when the CLI reports no external disks (none attached or all
+    /// asleep) the slot stays in place with one concise no-data line, so
+    /// the compact summary reads the same way in every ready state.
     @ViewBuilder
     private var diskSummary: some View {
-        if let volumes = app.disks?.disks, !volumes.isEmpty {
+        if let volumes = app.disks?.disks {
             HStack {
-                Label(volumes.count == 1 ? "1 disk" : "\(volumes.count) disks",
-                      systemImage: "externaldrive")
+                Label(volumeHeadline(volumes), systemImage: "externaldrive")
                 Spacer()
-                Text("\(volumes.reduce(0) { $0 + trackedLinks(on: $1) }) tracked links")
+                if let detail = volumeDetail(volumes) {
+                    Text(detail)
+                }
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(volumeAccessibilityText(volumes))
         }
+    }
+
+    private func volumeHeadline(_ volumes: [DiskVolume]) -> String {
+        volumes.isEmpty ? "No external disks mounted"
+            : (volumes.count == 1 ? "1 disk" : "\(volumes.count) disks")
+    }
+
+    private func volumeDetail(_ volumes: [DiskVolume]) -> String? {
+        if volumes.isEmpty {
+            // No mounted disks: count every tracked link (all recorded
+            // disks are unmounted in this state). An empty registry adds
+            // no detail.
+            let links = app.status?.entries.count ?? 0
+            guard links > 0 else { return nil }
+            return links == 1 ? "1 tracked link" : "\(links) tracked links"
+        }
+        return "\(volumes.reduce(0) { $0 + trackedLinks(on: $1) }) tracked links"
+    }
+
+    /// What VoiceOver reads for the volume line: the words the line shows.
+    private func volumeAccessibilityText(_ volumes: [DiskVolume]) -> String {
+        let headline = volumeHeadline(volumes)
+        guard let detail = volumeDetail(volumes) else { return headline }
+        return "\(headline), \(detail)"
     }
 
     private var footer: some View {
