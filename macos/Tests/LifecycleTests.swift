@@ -12,6 +12,7 @@ final class LifecycleTests: XCTestCase {
         let bundleIdentifier: String?
         let processIdentifier: pid_t
         let bundleURL: URL?
+        var isTerminated = false
         private(set) var activated = false
         init(bundleIdentifier: String?, processIdentifier: pid_t, bundleURL: URL? = nil) {
             self.bundleIdentifier = bundleIdentifier

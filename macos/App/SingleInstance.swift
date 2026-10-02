@@ -11,13 +11,23 @@ enum SingleInstance {
         var bundleIdentifier: String? { get }
         var processIdentifier: pid_t { get }
         var bundleURL: URL? { get }
+        /// AppKit's own liveness bookkeeping: a terminated entry can linger
+        /// in the workspace's running list and must never be an owner.
+        var isTerminated: Bool { get }
         func activateApp()
     }
 
-    /// Returns another running application with the same bundle identifier,
-    /// excluding the current process; nil when this is the only instance.
+    /// Returns another live running application with the same bundle
+    /// identifier, excluding the current process; nil when this process is
+    /// the only live instance. Terminated entries are never owners — a
+    /// hand-off to one would exit this duplicate while no live instance
+    /// exists.
     static func existingInstance(bundleID: String, currentPID: pid_t, runningApps: [RunningAppLike]) -> RunningAppLike? {
-        runningApps.first { $0.bundleIdentifier == bundleID && $0.processIdentifier != currentPID }
+        runningApps.first {
+            $0.bundleIdentifier == bundleID
+                && $0.processIdentifier != currentPID
+                && !$0.isTerminated
+        }
     }
 
     /// Hands the launch off to the already-running instance and returns
@@ -32,7 +42,9 @@ enum SingleInstance {
     /// Injectable form: activate the matching instance and request exactly
     /// one reopen of its bundle — the same reopen path a Finder re-open
     /// takes — so its Manager comes back even when it was closed. Without a
-    /// resolvable bundle URL only the activation floor remains.
+    /// resolvable bundle URL only the activation floor remains. An owner
+    /// that terminates during the activation cancels the hand-off; this
+    /// launch then proceeds as the owner.
     static func enforce(bundleID: String,
                         currentPID: pid_t,
                         runningApps: [RunningAppLike],
@@ -41,6 +53,12 @@ enum SingleInstance {
                                            currentPID: currentPID,
                                            runningApps: runningApps) else { return false }
         other.activateApp()
+        if other.isTerminated {
+            // The owner died during the hand-off: a reopen request aimed
+            // at its bundle would make LaunchServices start yet another
+            // process, so this launch proceeds as the owner instead.
+            return false
+        }
         if let url = other.bundleURL {
             requestReopen(url)
         }
