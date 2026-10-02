@@ -132,6 +132,7 @@ final class LifecycleTests: XCTestCase {
     func testNativeStatusItemOpensCompactPopover() async throws {
         let app = AppState(runner: FakeCLIRunner(responses: [:]))
         let controller = StatusBarController(app: app)
+        addTeardownBlock { controller.removeFromStatusBar() }
         XCTAssertTrue(controller.isVisible)
         XCTAssertNotNil(controller.statusButton?.image)
         for _ in 0..<20 where controller.statusButton?.window == nil {
@@ -189,6 +190,7 @@ final class LifecycleTests: XCTestCase {
         let app = AppState(runner: FakeCLIRunner(responses: [:]))
         var calls = 0
         let controller = StatusBarController(app: app, openManager: { calls += 1 })
+        addTeardownBlock { controller.removeFromStatusBar() }
         for _ in 0..<20 where controller.statusButton?.window == nil {
             try await Task.sleep(nanoseconds: 50_000_000)
         }

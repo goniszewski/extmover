@@ -59,6 +59,17 @@ final class StatusBarController: NSObject {
         }
     }
 
+    /// Releases the controller's status-bar ownership: dismisses the
+    /// popover and removes the status item. The production controller lives
+    /// for the whole process lifetime, so the app never calls this — but a
+    /// finished controller must have a release path: without one its item
+    /// lingers as an orphaned status-item scene until process exit, and the
+    /// system logs "Unhandled disconnected scene" churn while reaping it.
+    func removeFromStatusBar() {
+        popover.close()
+        NSStatusBar.system.removeStatusItem(item)
+    }
+
     @objc func togglePopover() {
         if popover.isShown || opening {
             opening = false
