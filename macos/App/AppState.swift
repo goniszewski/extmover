@@ -206,6 +206,7 @@ final class AppState: ObservableObject {
         if let slot = diagnostics[entry.id], slot.source != entry.source {
             // Same ID naming a different source: identity drift — no
             // result earned for the old source may show under the new.
+            cancelDiagnostics(for: entry.id)
             diagnostics[entry.id] = EntryDiagnostics(source: entry.source)
         } else if diagnostics[entry.id] == nil {
             diagnostics[entry.id] = EntryDiagnostics(source: entry.source)
@@ -218,22 +219,23 @@ final class AppState: ObservableObject {
     /// The explicit Verify action: the only code path that can spawn a
     /// verify child, so verification can never ride a refresh or a mount
     /// event. Superseding a running check cancels it; the late result is
-    /// dropped by the generation guard in `finishVerify`.
+    /// dropped by cancellation and the request identity guard in `finishVerify`.
     func runVerify(for entry: StatusEntry) {
         guard canRunDiagnostics, let runner = diagnosticRunner else { return }
         verifyTasks[entry.id]?.cancel()
         verifyTasks[entry.id] = nil
         var slot = ensureSlot(for: entry)
-        slot.verifyGeneration += 1
-        let generation = slot.verifyGeneration
+        slot.verifyRequestID = UUID()
+        let requestID = slot.verifyRequestID
         slot.verify = .checking
         diagnostics[entry.id] = slot
         let source = entry.source
         let entryID = entry.id
         verifyTasks[entryID] = Task { [weak self] in
             let result = await runner.run(.verify(source: source))
+            guard !Task.isCancelled else { return }
             await self?.finishVerify(entryID: entryID, source: source,
-                                     generation: generation, result: result)
+                                     requestID: requestID, result: result)
         }
     }
 
@@ -243,7 +245,7 @@ final class AppState: ObservableObject {
         verifyTasks[entryID]?.cancel()
         verifyTasks[entryID] = nil
         guard var slot = diagnostics[entryID] else { return }
-        slot.verifyGeneration += 1
+        slot.verifyRequestID = UUID()
         if case .checking = slot.verify {
             slot.verify = .failed(.unavailable(.cancelled), checkedAt: now())
         }
@@ -260,7 +262,7 @@ final class AppState: ObservableObject {
         historyTasks[entryID]?.cancel()
         historyTasks[entryID] = nil
         guard var slot = diagnostics[entryID] else { return }
-        slot.historyGeneration += 1
+        slot.historyRequestID = UUID()
         if case .loading = slot.history {
             slot.history = .failed(.unavailable(.cancelled), checkedAt: now())
         }
@@ -269,6 +271,7 @@ final class AppState: ObservableObject {
 
     private func ensureSlot(for entry: StatusEntry) -> EntryDiagnostics {
         if let slot = diagnostics[entry.id], slot.source == entry.source { return slot }
+        cancelDiagnostics(for: entry.id)
         return EntryDiagnostics(source: entry.source)
     }
 
@@ -277,27 +280,28 @@ final class AppState: ObservableObject {
         historyTasks[entry.id]?.cancel()
         historyTasks[entry.id] = nil
         var slot = ensureSlot(for: entry)
-        slot.historyGeneration += 1
-        let generation = slot.historyGeneration
+        slot.historyRequestID = UUID()
+        let requestID = slot.historyRequestID
         slot.history = .loading
         diagnostics[entry.id] = slot
         let source = entry.source
         let entryID = entry.id
         historyTasks[entryID] = Task { [weak self] in
             let result = await runner.run(.history(source: source))
+            guard !Task.isCancelled else { return }
             await self?.finishHistory(entryID: entryID, source: source,
-                                      generation: generation, result: result)
+                                      requestID: requestID, result: result)
         }
     }
 
     /// Applies a verify answer only while it is still current: same entry,
-    /// same source, same generation. Anything else — a superseded run, a
+    /// same source, same request identity. Anything else — a superseded run, a
     /// cancelled run, an entry that was removed or renamed — is dropped.
-    private func finishVerify(entryID: String, source: String, generation: Int,
+    private func finishVerify(entryID: String, source: String, requestID: UUID,
                               result: DiagnosticResult) {
         guard var slot = diagnostics[entryID],
               slot.source == source,
-              slot.verifyGeneration == generation else { return }
+              slot.verifyRequestID == requestID else { return }
         switch result {
         case let .captured(capture):
             if let report = try? Contract.decodeVerify(capture.stdout) {
@@ -319,11 +323,11 @@ final class AppState: ObservableObject {
     /// An unreadable journal is a nonzero exit with no envelope at all
     /// (stderr only); zero records is a successful envelope with an empty
     /// events list — the two never blur.
-    private func finishHistory(entryID: String, source: String, generation: Int,
+    private func finishHistory(entryID: String, source: String, requestID: UUID,
                                result: DiagnosticResult) {
         guard var slot = diagnostics[entryID],
               slot.source == source,
-              slot.historyGeneration == generation else { return }
+              slot.historyRequestID == requestID else { return }
         switch result {
         case let .captured(capture):
             if capture.exitStatus == 0, let report = try? Contract.decodeHistory(capture.stdout) {
@@ -350,8 +354,8 @@ final class AppState: ObservableObject {
         historyTasks[entryID]?.cancel()
         historyTasks[entryID] = nil
         guard var slot = diagnostics[entryID] else { return }
-        slot.verifyGeneration += 1
-        slot.historyGeneration += 1
+        slot.verifyRequestID = UUID()
+        slot.historyRequestID = UUID()
         if case .checking = slot.verify { slot.verify = .idle }
         if case .loading = slot.history { slot.history = .idle }
         diagnostics[entryID] = slot
@@ -366,6 +370,7 @@ final class AppState: ObservableObject {
         if let selected = selectedEntryID {
             if let entry = report.entries.first(where: { $0.id == selected }) {
                 if let slot = diagnostics[selected], slot.source != entry.source {
+                    cancelDiagnostics(for: selected)
                     diagnostics[selected] = EntryDiagnostics(source: entry.source)
                 }
             } else {
@@ -438,15 +443,15 @@ enum HistoryPhase: Equatable {
 
 /// One entry's diagnostic read state. The source rides along as part of
 /// the identity: a finishing result applies only while the entry still
-/// names the source it was asked about. The generation counters advance
-/// on every started operation; a late result whose generation moved on
-/// can never land.
+/// names the source it was asked about. Request identities are renewed on
+/// every operation and invalidation, and never reused when a slot is rebuilt.
+/// This prevents old replies matching a removed/readded or renamed-back entry.
 struct EntryDiagnostics: Equatable {
     let source: String
     var verify: VerifyPhase = .idle
     var history: HistoryPhase = .idle
-    var verifyGeneration = 0
-    var historyGeneration = 0
+    var verifyRequestID = UUID()
+    var historyRequestID = UUID()
 }
 
 #if DEBUG

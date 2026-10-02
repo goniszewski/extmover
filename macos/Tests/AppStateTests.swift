@@ -504,3 +504,103 @@ final class AppStateTests: XCTestCase {
                        ["verify", TestEnvelopes.archiveSource, "--json"])
     }
 }
+
+
+extension AppStateTests {
+    /// Cancelled fake runners deliberately still return replies: slot removal
+    /// and A -> B -> A resets must not make an old request current again.
+    @MainActor
+    private func exerciseDiagnosticIdentityReset(kind: String, removeEntry: Bool) async {
+        let diagnostics = FakeDiagnosticRunner()
+        diagnostics.hold(kind)
+        defer { diagnostics.releaseAll(with: .captured(.json(TestEnvelopes.emptyHistory))) }
+        let (app, cli) = diagnosticsApp(diagnostics: diagnostics)
+        let entry = photosEntry(in: app)
+        app.selectEntry(entry)
+        if kind == "verify" { app.runVerify(for: entry) }
+        let began = await DiagnosticTestPump.waitUntil {
+            diagnostics.recordedCalls.filter { $0.arguments.first == kind }.count == 1
+        }
+        XCTAssertTrue(began)
+
+        if removeEntry {
+            cli.responses["status"] = .success(Self.singleEntryStatus(
+                id: "01K5ZQ00000000000000000009", source: "/tmp/owned/Other", status: "ok"))
+            app.refresh()
+            XCTAssertNil(app.diagnostics[entry.id])
+        } else {
+            cli.responses["status"] = .success(Self.singleEntryStatus(
+                id: entry.id, source: "/tmp/owned/Renamed", status: "ok"))
+            app.refresh()
+            XCTAssertEqual(app.diagnostics[entry.id]?.source, "/tmp/owned/Renamed")
+        }
+        cli.responses["status"] = .success(Fixtures.data("status_five_states"))
+        app.refresh()
+        app.selectEntry(entry)
+        if kind == "verify" { app.runVerify(for: entry) }
+        let restarted = await DiagnosticTestPump.waitUntil {
+            diagnostics.recordedCalls.filter { $0.arguments.first == kind }.count == 2
+        }
+        XCTAssertTrue(restarted)
+
+        let oldAnswer = kind == "verify"
+            ? TestEnvelopes.verifyJSON(ok: true, verifiable: true, filesMatched: 111)
+            : TestEnvelopes.historyJSON(records: [("2026-09-30T21:07:57.978592+02:00", "move")])
+        XCTAssertTrue(diagnostics.releaseFirst(kind, with: .captured(.json(oldAnswer))))
+        await DiagnosticTestPump.settle()
+        if kind == "verify" {
+            guard case .checking = app.diagnostics[entry.id]?.verify else {
+                return XCTFail("Old verify crossed the slot lifetime boundary")
+            }
+        } else {
+            guard case .loading = app.diagnostics[entry.id]?.history else {
+                return XCTFail("Old history crossed the slot lifetime boundary")
+            }
+        }
+
+        if removeEntry {
+            let currentAnswer = kind == "verify"
+                ? TestEnvelopes.verifyJSON(ok: true, verifiable: true, filesMatched: 222)
+                : TestEnvelopes.historyJSON(records: [("2026-09-30T21:08:24.356785+02:00", "undo")])
+            XCTAssertTrue(diagnostics.releaseFirst(kind, with: .captured(.json(currentAnswer))))
+            let landed = await DiagnosticTestPump.waitUntil {
+                if kind == "verify", case .completed(let result) = app.diagnostics[entry.id]?.verify {
+                    return result.report.filesMatched == 222
+                }
+                if kind == "history", case .loaded(let result) = app.diagnostics[entry.id]?.history {
+                    return result.records.map(\.event) == ["undo"]
+                }
+                return false
+            }
+            XCTAssertTrue(landed, "Only the replacement request may finish")
+        } else {
+            // A discarded reply must not clear the replacement task handle.
+            if kind == "verify" { app.cancelVerify(for: entry.id) }
+            else { app.cancelHistory(for: entry.id) }
+            XCTAssertTrue(diagnostics.releaseFirst(kind, with: .captured(.json(oldAnswer))))
+            await DiagnosticTestPump.settle()
+            if kind == "verify" {
+                guard case .failed(.unavailable(.cancelled), _) = app.diagnostics[entry.id]?.verify else {
+                    return XCTFail("Replacement verify lost cancellation ownership")
+                }
+            } else {
+                guard case .failed(.unavailable(.cancelled), _) = app.diagnostics[entry.id]?.history else {
+                    return XCTFail("Replacement history lost cancellation ownership")
+                }
+            }
+        }
+    }
+
+    @MainActor func testVerifyReplyCannotCrossRemoveReadd() async {
+        await exerciseDiagnosticIdentityReset(kind: "verify", removeEntry: true)
+    }
+    @MainActor func testHistoryReplyCannotCrossRemoveReadd() async {
+        await exerciseDiagnosticIdentityReset(kind: "history", removeEntry: true)
+    }
+    @MainActor func testVerifyReplyCannotCrossSourceReset() async {
+        await exerciseDiagnosticIdentityReset(kind: "verify", removeEntry: false)
+    }
+    @MainActor func testHistoryReplyCannotCrossSourceReset() async {
+        await exerciseDiagnosticIdentityReset(kind: "history", removeEntry: false)
+    }
+}
