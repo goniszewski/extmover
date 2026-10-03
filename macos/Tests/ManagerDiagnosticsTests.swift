@@ -197,7 +197,12 @@ final class ManagerDiagnosticsTests: XCTestCase {
                                                                 report: match, checkedAt: pinnedNow))
         XCTAssertEqual(matchFacts.headline, "Matches stored manifest")
         XCTAssertEqual(matchFacts.tint, Color.green)
-        XCTAssertTrue(matchFacts.lines.contains("3 files matched."))
+        // Before the Q03 hierarchy split this asserted `lines.contains(…)`
+        // over the mixed detail+metadata array; the match count is now the
+        // exact primary detail, the manifest timestamp secondary metadata.
+        XCTAssertEqual(matchFacts.primaryLines, ["3 files matched."])
+        XCTAssertEqual(matchFacts.secondaryLines.count, 1)
+        XCTAssertTrue(matchFacts.secondaryLines[0].hasPrefix("Compared against the manifest written "))
         XCTAssertNil(matchFacts.guidance)
 
         let drift = try Contract.decodeVerify(Fixtures.data("verify-differences"))
@@ -207,9 +212,9 @@ final class ManagerDiagnosticsTests: XCTestCase {
                                                                 report: drift, checkedAt: pinnedNow))
         XCTAssertEqual(driftFacts.headline, "Drift detected (verify exit 1)",
                        "the CLI's nonzero drift exit stays visible in the label")
-        XCTAssertTrue(driftFacts.lines.contains { $0.contains("lake.txt") })
-        XCTAssertTrue(driftFacts.lines.contains { $0.contains("beach.txt") })
-        XCTAssertTrue(driftFacts.lines.contains { $0.contains("stray.dat") })
+        XCTAssertTrue(driftFacts.primaryLines.contains { $0.contains("lake.txt") })
+        XCTAssertTrue(driftFacts.primaryLines.contains { $0.contains("beach.txt") })
+        XCTAssertTrue(driftFacts.primaryLines.contains { $0.contains("stray.dat") })
         XCTAssertNil(driftFacts.guidance)
 
         let unverifiable = try Contract.decodeVerify(Fixtures.data("verify-unverifiable"))
@@ -290,8 +295,13 @@ final class ManagerDiagnosticsTests: XCTestCase {
         let offline = offlineEntry(in: app)
         XCTAssertFalse(offline.diskMounted)
         let facts = VerifyFacts(entry: offline)
-        XCTAssertEqual(facts.lines, ["Disk “Gone-Disk” is not mounted; the CLI will report what it can see."],
+        // Before the Q03 hierarchy split this was the single `lines` array;
+        // the snapshot context is now secondary metadata, and there is no
+        // primary detail at all in the idle state.
+        XCTAssertEqual(facts.secondaryLines,
+                       ["Disk “Gone-Disk” is not mounted; the CLI will report what it can see."],
                        "the hint names the snapshot's disk, nothing else is invented")
+        XCTAssertTrue(facts.primaryLines.isEmpty)
     }
 
     // MARK: The whole surface stays write-free

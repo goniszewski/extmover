@@ -41,8 +41,13 @@ struct ManagerDiagnosticsView: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(facts.accessibilitySummary)
 
-            ForEach(facts.lines, id: \.self) { line in
+            // The card's reading order: the verdict above, then the detail
+            // that justifies it, then the CLI's safe next command — and only
+            // after all three the secondary metadata.
+            ForEach(facts.primaryLines, id: \.self) { line in
                 Text(line).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(line)
             }
             if let guidance = facts.guidance {
                 // The CLI's own hint, verbatim: the write stays in the CLI.
@@ -52,7 +57,13 @@ struct ManagerDiagnosticsView: View {
                     Image(systemName: "terminal")
                 }
                 .foregroundStyle(.secondary)
+                .accessibilityElement(children: .ignore)
                 .accessibilityLabel("CLI guidance: \(guidance)")
+            }
+            ForEach(facts.secondaryLines, id: \.self) { line in
+                Text(line).font(.caption).foregroundStyle(.tertiary).textSelection(.enabled)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(line)
             }
 
             HStack(spacing: 8) {
@@ -197,7 +208,11 @@ enum DiagnosticFailureText {
     }
 }
 
-/// Bounded, truthful presentation facts for one verify phase. Built from
+/// Bounded, truthful presentation facts for one verify phase, laid out in
+/// the card's reading order: the verdict, then the primary detail that
+/// justifies it (differences, refusal and failure reasons, the match
+/// count), then the CLI's safe next command, and only after those the
+/// secondary metadata (snapshot context, comparison timestamps). Built from
 /// the decoded envelope and the snapshot entry only — nothing is inferred
 /// beyond them, and no state here offers a file-mutation control.
 struct VerifyFacts: Equatable {
@@ -206,9 +221,15 @@ struct VerifyFacts: Equatable {
     var headline: String
     var symbol: String
     var tint: Color
-    var lines: [String] = []
-    /// Guidance shown verbatim — always a CLI command, never an in-app action.
+    /// Verdict-adjacent detail: what was found, or why there is no answer.
+    /// A drift list is bounded by `lineLimit`.
+    var primaryLines: [String] = []
+    /// Guidance shown verbatim — always a CLI command, never an in-app
+    /// action. Rendered after the primary detail, before the metadata.
     var guidance: String?
+    /// Secondary metadata; never rendered above the verdict, the
+    /// differences, or a next command.
+    var secondaryLines: [String] = []
     var checkedAt: Date?
     var isRunning = false
 
@@ -216,14 +237,14 @@ struct VerifyFacts: Equatable {
         headline = "Not verified yet"
         symbol = "circle.dashed"
         tint = .secondary
-        lines = Self.contextLines(for: entry)
+        secondaryLines = Self.contextLines(for: entry)
     }
 
     init(entry: StatusEntry, running: Bool) {
         headline = "Checking against the stored manifest…"
         symbol = "clock"
         tint = .secondary
-        lines = Self.contextLines(for: entry)
+        secondaryLines = Self.contextLines(for: entry)
         isRunning = running
     }
 
@@ -235,21 +256,20 @@ struct VerifyFacts: Equatable {
             symbol = "checkmark.seal.fill"
             tint = .green
             let n = diagnosis.report.filesMatched
-            var built = ["\(n) file\(n == 1 ? "" : "s") matched."]
+            primaryLines = ["\(n) file\(n == 1 ? "" : "s") matched."]
             if let written = diagnosis.report.manifestWrittenAt {
-                built.append("Compared against the manifest written \(written.formatted(date: .abbreviated, time: .shortened)).")
+                secondaryLines.append("Compared against the manifest written \(written.formatted(date: .abbreviated, time: .shortened)).")
             }
-            lines = built
         case .differences:
             headline = "Drift detected (verify exit 1)"
             symbol = "exclamationmark.triangle.fill"
             tint = .orange
-            lines = Self.bounded(Self.differenceLines(diagnosis.report))
+            primaryLines = Self.bounded(Self.differenceLines(diagnosis.report))
         case .unverifiable:
             headline = "Unverifiable"
             symbol = "questionmark.circle"
             tint = .secondary
-            lines = ["Nothing was compared."]
+            primaryLines = ["Nothing was compared."]
             // The CLI's error carries the --baseline hint; it is shown
             // verbatim and never turned into a button.
             guidance = diagnosis.report.error
@@ -257,9 +277,9 @@ struct VerifyFacts: Equatable {
             headline = "Verification failed"
             symbol = "xmark.circle.fill"
             tint = .red
-            lines = [diagnosis.report.error ?? "The CLI reported a failure without a reason."]
+            primaryLines = [diagnosis.report.error ?? "The CLI reported a failure without a reason."]
         }
-        lines += Self.contextLines(for: entry)
+        secondaryLines += Self.contextLines(for: entry)
     }
 
     init(entry: StatusEntry, failure: DiagnosticFailure, checkedAt: Date) {
@@ -294,7 +314,8 @@ struct VerifyFacts: Equatable {
             symbol = "xmark.circle.fill"
             tint = .red
         }
-        lines = [DiagnosticFailureText.detail(failure)] + Self.contextLines(for: entry)
+        primaryLines = [DiagnosticFailureText.detail(failure)]
+        secondaryLines = Self.contextLines(for: entry)
     }
 
     var accessibilitySummary: String {
@@ -302,14 +323,16 @@ struct VerifyFacts: Equatable {
         if let checkedAt {
             summary += ", checked " + checkedAt.formatted(.relative(presentation: .named))
         }
-        if !lines.isEmpty {
-            summary += ", \(lines.count) detail line\(lines.count == 1 ? "" : "s")"
+        let detailCount = primaryLines.count + secondaryLines.count
+        if detailCount > 0 {
+            summary += ", \(detailCount) detail line\(detailCount == 1 ? "" : "s")"
         }
         return summary
     }
 
     /// Snapshot-sourced context only: an unmounted disk is named before
-    /// anything runs, so the later CLI answer never surprises.
+    /// anything runs, so the later CLI answer never surprises. Secondary:
+    /// rendered after the verdict, the differences and any next command.
     static func contextLines(for entry: StatusEntry) -> [String] {
         entry.diskMounted
             ? []
@@ -329,8 +352,9 @@ struct VerifyFacts: Equatable {
         return lines
     }
 
-    /// Keeps the detail card compact: past the cap the rest collapses into
-    /// one truthful count.
+    /// Keeps the primary detail compact: past the cap the rest collapses
+    /// into one truthful count. The count line stays primary — metadata
+    /// never takes a difference's slot.
     static func bounded(_ lines: [String], limit: Int = VerifyFacts.lineLimit) -> [String] {
         guard lines.count > limit else { return lines }
         let hidden = lines.count - limit
