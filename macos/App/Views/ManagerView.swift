@@ -114,14 +114,26 @@ struct ManagerView: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
                 StateChip(entry: entry)
-                Text(entry.source).font(.system(.body, design: .monospaced))
+                // One bounded line, compacted in the middle: the head and
+                // the distinguishing file name stay visible, and a deeply
+                // nested path can never wrap the row taller. The combined
+                // element below keeps the full path for VoiceOver, and the
+                // detail surface holds the selectable copy.
+                Text(entry.source)
+                    .font(.system(.body, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 Spacer()
                 Text(DiskCard.bytes(entry.recordedSizeBytes)).foregroundStyle(.secondary)
             }
+            // Middle truncation keeps the caption's tail — the disk name and
+            // moved date — visible instead of spending both lines on a long
+            // target path.
             Text("→ \(entry.externalPath) · disk \(entry.diskName)\(entry.diskMounted ? "" : " (not mounted)") · moved \(entry.movedAt.formatted(date: .abbreviated, time: .omitted))")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
+                .truncationMode(.middle)
             ForEach(entry.warningTexts, id: \.self) { warning in
                 Label(warning, systemImage: "info.circle")
                     .font(.caption2)
