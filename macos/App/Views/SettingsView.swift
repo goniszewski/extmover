@@ -100,9 +100,9 @@ enum CLIPathHealth: Equatable {
 }
 
 /// The path half of the "Bundled CLI" section: where the binary the app
-/// will spawn lives, and the one-action recovery when the stored override
-/// is broken. Rendered from plain inputs so every branch is testable
-/// without touching real defaults.
+/// will spawn lives, and the recovery card when that identity is broken.
+/// Rendered from plain inputs so every branch is testable without touching
+/// real defaults.
 struct CLIPathSection: View {
     let health: CLIPathHealth
     let phase: AppState.Phase
@@ -119,12 +119,11 @@ struct CLIPathSection: View {
                     .foregroundStyle(.secondary)
             }
         case let .bundledMissing(path):
-            Label("Bundled CLI is missing", systemImage: "xmark.shield.fill")
-                .font(.headline)
-                .foregroundStyle(.red)
-            Text("Reinstall Extmover to restore the CLI at \(path).")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            CLIRecoveryCard(icon: "xmark.shield.fill",
+                            tint: .red,
+                            title: "Bundled CLI is missing",
+                            status: "Reinstall Extmover to restore the CLI.",
+                            path: path)
         case let .overrideValid(path):
             LabeledContent("Path", value: path)
                 .textSelection(.enabled)
@@ -140,13 +139,62 @@ struct CLIPathSection: View {
 
     @ViewBuilder
     private func brokenOverrideCard(path: String, problem: String) -> some View {
-        GateCard(
-            icon: "exclamationmark.triangle.fill",
-            tint: .orange,
-            title: "CLI path override is broken",
-            detail: "The override \(problem) at \(path), so every CLI check fails. Clear the override to use the bundled CLI — the change applies the next time Extmover starts.",
-            actionTitle: "Use Bundled CLI",
-            action: useBundledCLI
-        )
+        CLIRecoveryCard(icon: "exclamationmark.triangle.fill",
+                        tint: .orange,
+                        title: "CLI path override is broken",
+                        status: "The override path \(problem), so every CLI check fails.",
+                        path: path,
+                        actionTitle: "Use Bundled CLI",
+                        action: useBundledCLI,
+                        explanation: "The change applies the next time Extmover starts.")
+    }
+}
+
+/// The recovery card for a CLI identity/path failure, laid out in scan
+/// order: the status headline, then one concise sentence naming the problem
+/// and its consequence, then the concrete path on its own selectable line
+/// (visually bounded, fully exposed to accessibility), then the single
+/// in-app action when the app can actually fix something, and only after
+/// that the optional explanation. The children stay individually reachable
+/// so the action remains keyboard-activatable. The panel's and manager's
+/// gates keep the shared `GateCard`; this pane needs the separated reading
+/// order because its recovery copy carries a path.
+struct CLIRecoveryCard: View {
+    let icon: String
+    let tint: Color
+    let title: String
+    let status: String
+    let path: String
+    var actionTitle: String? = nil
+    var action: (() -> Void)? = nil
+    var explanation: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(title, systemImage: icon)
+                .font(.headline)
+                .foregroundStyle(tint)
+            Text(status)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(path)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .accessibilityLabel(path)
+            if let actionTitle, let action {
+                Button(actionTitle, action: action)
+            }
+            if let explanation {
+                Text(explanation)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
     }
 }
