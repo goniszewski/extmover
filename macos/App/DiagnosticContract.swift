@@ -38,11 +38,14 @@ enum VerifyOutcome: Equatable {
     case match
     /// The comparison ran and found drift (`verifiable`, `!ok`, no error).
     case differences
-    /// No comparison happened: no stored manifest, or the source is not
-    /// tracked (`verifiable` false; `error` names the reason).
+    /// No comparison happened: no stored manifest, the source is not
+    /// tracked, or the registry itself could not be read — all three are
+    /// emitted with `verifiable` false, and `error` names the reason.
     case unverifiable
-    /// An explicit failure: the external copy is missing, the registry is
-    /// unreadable, or the CLI otherwise reported an error member.
+    /// An explicit failure: the external copy is missing or could not be
+    /// read for comparison, or the CLI otherwise reported an error member
+    /// on a `verifiable` envelope. An unreadable registry is never this
+    /// case: nothing was compared, so it is `unverifiable`.
     case failed
 }
 
