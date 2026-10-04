@@ -44,6 +44,27 @@ struct ManagerDisk: Identifiable, Equatable {
     var id: String { uuid }
 }
 
+/// Both disk surfaces the Manager renders, from one pass over a snapshot:
+/// `disks` feeds the picker's rows and `linkCount(forDiskUUID:)` feeds the
+/// disk cards. The counts are full-snapshot totals — deliberately not
+/// narrowed by any filter — while the picker keeps unmounted disks
+/// selectable.
+struct ManagerDiskProjection: Equatable {
+    /// Distinct disks in first-seen snapshot order (the picker's rows).
+    let disks: [ManagerDisk]
+    /// Tracked-link totals per disk UUID over the full snapshot.
+    let linkCountsByUUID: [String: Int]
+
+    /// Tracked links recorded on this disk UUID across the full snapshot;
+    /// 0 for a mounted disk that carries no tracked links.
+    func linkCount(forDiskUUID uuid: String) -> Int {
+        linkCountsByUUID[uuid] ?? 0
+    }
+
+    /// The projection for a missing snapshot: no picker rows, no counts.
+    static let empty = ManagerDiskProjection(disks: [], linkCountsByUUID: [:])
+}
+
 /// A pure lens over one already-decoded StatusReport snapshot. It holds no
 /// runner and performs no I/O: applying it never spawns the CLI or touches
 /// the filesystem, so keystrokes in the Manager's filter bar cost nothing
@@ -110,25 +131,36 @@ struct ManagerFilter: Equatable {
         return next
     }
 
+    /// One pass over the snapshot serving the picker and the disk cards
+    /// together (see `ManagerDiskProjection`); counting rides the same
+    /// distinct-by-UUID walk the picker rows already need.
+    static func diskProjection(in report: StatusReport) -> ManagerDiskProjection {
+        var order: [String] = []
+        var disksByUUID: [String: ManagerDisk] = [:]
+        var linkCounts: [String: Int] = [:]
+        for entry in report.entries {
+            linkCounts[entry.diskUUID, default: 0] += 1
+            if var disk = disksByUUID[entry.diskUUID] {
+                if entry.diskMounted, !disk.isMounted {
+                    disk = ManagerDisk(uuid: disk.uuid, name: disk.name, isMounted: true)
+                    disksByUUID[disk.uuid] = disk
+                }
+            } else {
+                order.append(entry.diskUUID)
+                disksByUUID[entry.diskUUID] = ManagerDisk(
+                    uuid: entry.diskUUID, name: entry.diskName, isMounted: entry.diskMounted)
+            }
+        }
+        return ManagerDiskProjection(
+            disks: order.compactMap { disksByUUID[$0] },
+            linkCountsByUUID: linkCounts)
+    }
+
     /// Distinct disks in first-seen snapshot order, so the picker's order is
     /// deterministic for an identical snapshot. A mounted entry wins the
     /// mounted flag for its disk (a disk can hold both while unmounting).
     static func trackedDisks(in report: StatusReport) -> [ManagerDisk] {
-        var order: [String] = []
-        var byUUID: [String: ManagerDisk] = [:]
-        for entry in report.entries {
-            if var disk = byUUID[entry.diskUUID] {
-                if entry.diskMounted, !disk.isMounted {
-                    disk = ManagerDisk(uuid: disk.uuid, name: disk.name, isMounted: true)
-                    byUUID[disk.uuid] = disk
-                }
-            } else {
-                order.append(entry.diskUUID)
-                byUUID[entry.diskUUID] = ManagerDisk(
-                    uuid: entry.diskUUID, name: entry.diskName, isMounted: entry.diskMounted)
-            }
-        }
-        return order.compactMap { byUUID[$0] }
+        diskProjection(in: report).disks
     }
 
     private var trimmedQuery: String {

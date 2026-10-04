@@ -75,7 +75,8 @@ struct ManagerView: View {
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Disks: snapshot totals, unaffected by filters")
                     ForEach(disks.disks, id: \.uuid) { volume in
-                        DiskCard(volume: volume, trackedLinks: trackedLinks(on: volume))
+                        DiskCard(volume: volume,
+                                 trackedLinks: diskProjection.linkCount(forDiskUUID: volume.uuid))
                     }
                 }
             }
@@ -182,7 +183,7 @@ struct ManagerView: View {
     }
 
     private var diskPicker: some View {
-        let disks = trackedDisks
+        let disks = diskProjection.disks
         return Picker("Disk", selection: $filter.diskUUID) {
             Text("All disks").tag(String?.none)
             ForEach(disks) { disk in
@@ -281,14 +282,11 @@ struct ManagerView: View {
         }
     }
 
-    private var trackedDisks: [ManagerDisk] {
-        guard let status = app.status else { return [] }
-        return ManagerFilter.trackedDisks(in: status)
-    }
-
-    /// Disk cards always show snapshot totals — they are deliberately not
-    /// narrowed by the filter bar.
-    private func trackedLinks(on volume: DiskVolume) -> Int {
-        app.status?.entries.filter { $0.diskUUID == volume.uuid }.count ?? 0
+    /// Both disk surfaces in one projection: the picker's rows and the disk
+    /// cards' snapshot-total link counts (deliberately not narrowed by the
+    /// filter bar).
+    private var diskProjection: ManagerDiskProjection {
+        guard let status = app.status else { return .empty }
+        return ManagerFilter.diskProjection(in: status)
     }
 }
