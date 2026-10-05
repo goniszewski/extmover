@@ -503,6 +503,281 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(diagnostics.recordedCalls.last?.arguments,
                        ["verify", TestEnvelopes.archiveSource, "--json"])
     }
+
+    // MARK: - Repair plan (read-only preview)
+
+    private static let cannedPlan =
+        TestEnvelopes.repairPlanJSON(state: "link-broken", status: "broken_symlink")
+
+    /// The explicit plan action runs exactly the whitelisted argv and binds
+    /// the answer to entry ID, source and checked time. Selection itself
+    /// never plans.
+    func testRepairPlanRunsWhitelistedArgvAndCompletes() async {
+        let diagnostics = FakeDiagnosticRunner(
+            history: .captured(.json(TestEnvelopes.emptyHistory)),
+            plan: .captured(.json(Self.cannedPlan)))
+        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let entry = photosEntry(in: app)
+        app.selectEntry(entry)
+        await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
+        XCTAssertEqual(diagnostics.recordedCalls.count, 1, "selection only reads the journal")
+
+        app.runRepairPlan(for: entry)
+        let landed = await DiagnosticTestPump.waitUntil {
+            if case .completed = app.diagnostics[TestEnvelopes.photosID]?.plan { return true }
+            return false
+        }
+        XCTAssertTrue(landed, "the plan never landed")
+        guard case .completed(let diagnosis) = app.diagnostics[TestEnvelopes.photosID]?.plan else {
+            return XCTFail("expected a completed plan")
+        }
+        XCTAssertEqual(diagnosis.entryID, TestEnvelopes.photosID)
+        XCTAssertEqual(diagnosis.source, TestEnvelopes.photosSource)
+        XCTAssertEqual(diagnosis.checkedAt, Self.pinnedNow)
+        XCTAssertEqual(diagnosis.entry.state, "link-broken")
+        XCTAssertEqual(diagnostics.recordedCalls.map { $0.arguments },
+                       [["history", TestEnvelopes.photosSource, "--json"],
+                        ["repair", "--plan", TestEnvelopes.photosSource, "--json"]],
+                       "the plan is the only additional child, with the exact whitelisted argv")
+    }
+
+    /// A readable repair envelope that is not this entry's dry-run plan —
+    /// dry_run false, an empty entries list, a foreign entry — is an
+    /// explicit refusal, never a success, whatever the exit code.
+    func testRepairPlanRefusesAnswersThatAreNotThisEntryPlan() async {
+        let cases: [(String, String, String)] = [
+            ("not dry-run",
+             TestEnvelopes.repairPlanJSON(state: "healthy", status: "ok", dryRun: false),
+             "dry_run"),
+            ("empty plan",
+             "{\"v\":1,\"cmd\":\"repair\",\"generated_at\":\"2026-09-30T19:09:11Z\",\"dry_run\":true,\"entries\":[]}",
+             "no entries"),
+            ("foreign entry",
+             TestEnvelopes.repairPlanJSON(state: "healthy", status: "ok",
+                                          entryID: TestEnvelopes.archiveID,
+                                          source: TestEnvelopes.archiveSource),
+             "different entry"),
+        ]
+        for (name, payload, refusedPart) in cases {
+            let diagnostics = FakeDiagnosticRunner(
+                history: .captured(.json(TestEnvelopes.emptyHistory)),
+                plan: .captured(.json(payload)))
+            let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+            let entry = photosEntry(in: app)
+            app.selectEntry(entry)
+            await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
+
+            app.runRepairPlan(for: entry)
+            let settled = await DiagnosticTestPump.waitUntil {
+                if case .refused = app.diagnostics[TestEnvelopes.photosID]?.plan { return true }
+                return false
+            }
+            XCTAssertTrue(settled, "\(name): the plan never settled")
+            guard case .refused(let reason, let at) = app.diagnostics[TestEnvelopes.photosID]?.plan else {
+                return XCTFail("\(name): expected refused, got \(app.diagnostics[TestEnvelopes.photosID]?.plan as Any)")
+            }
+            XCTAssertTrue(reason.contains(refusedPart), "\(name): \(reason)")
+            XCTAssertEqual(at, Self.pinnedNow)
+        }
+    }
+
+    /// Wrong command, wrong version, malformed bytes and a nonzero exit
+    /// with stderr are all unreadable answers — explicit failures, never
+    /// successes.
+    func testRepairPlanWrongEnvelopeIsNeverSuccess() async {
+        let cases: [(String, DiagnosticResult)] = [
+            ("wrong cmd", .captured(.json(
+                "{\"v\":1,\"cmd\":\"status\",\"generated_at\":\"2026-09-30T19:09:11Z\",\"dry_run\":true,\"entries\":[]}"))),
+            ("wrong version", .captured(.json(
+                "{\"v\":2,\"cmd\":\"repair\",\"generated_at\":\"2026-09-30T19:09:11Z\",\"dry_run\":true,\"entries\":[]}"))),
+            ("malformed", .captured(.json("not json"))),
+            ("exit 1 stderr", .captured(.json("", exitStatus: 1,
+                                              stderr: "error: no registry entry for /x"))),
+        ]
+        for (name, result) in cases {
+            let diagnostics = FakeDiagnosticRunner(
+                history: .captured(.json(TestEnvelopes.emptyHistory)),
+                plan: result)
+            let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+            let entry = photosEntry(in: app)
+            app.selectEntry(entry)
+            await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
+
+            app.runRepairPlan(for: entry)
+            let settled = await DiagnosticTestPump.waitUntil {
+                if case .failed = app.diagnostics[TestEnvelopes.photosID]?.plan { return true }
+                return false
+            }
+            XCTAssertTrue(settled, "\(name): the plan never settled")
+            guard case .failed(.noEnvelope(let code, _), _) = app.diagnostics[TestEnvelopes.photosID]?.plan else {
+                return XCTFail("\(name): expected noEnvelope, got \(app.diagnostics[TestEnvelopes.photosID]?.plan as Any)")
+            }
+            if name == "exit 1 stderr" {
+                XCTAssertEqual(code, 1)
+            } else {
+                XCTAssertEqual(code, 0, "\(name): a readable-but-wrong envelope arrived on exit 0")
+            }
+        }
+    }
+
+    /// The bounded runner's explicit non-answers stay explicit failures.
+    func testRepairPlanUnavailableFailsExplicitly() async {
+        let diagnostics = FakeDiagnosticRunner(
+            history: .captured(.json(TestEnvelopes.emptyHistory)),
+            plan: .unavailable(.timedOut))
+        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let entry = photosEntry(in: app)
+        app.selectEntry(entry)
+        await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
+
+        app.runRepairPlan(for: entry)
+        let settled = await DiagnosticTestPump.waitUntil {
+            if case .failed(let failure, _) = app.diagnostics[TestEnvelopes.photosID]?.plan,
+               case .unavailable(.timedOut) = failure { return true }
+            return false
+        }
+        XCTAssertTrue(settled, "timeout is an explicit plan state")
+    }
+
+    /// Cancelling a planning run records the explicit cancelled answer, and
+    /// the late response cannot overwrite it.
+    func testCancelRepairPlanRecordsCancelledState() async {
+        let diagnostics = FakeDiagnosticRunner()
+        diagnostics.hold("plan")
+        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let entry = photosEntry(in: app)
+        app.selectEntry(entry)
+        await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
+
+        app.runRepairPlan(for: entry)
+        await DiagnosticTestPump.waitUntil { diagnostics.recordedCalls.count == 2 }
+        if case .planning = app.diagnostics[TestEnvelopes.photosID]?.plan {} else {
+            return XCTFail("expected planning after the explicit preview")
+        }
+
+        app.cancelRepairPlan(for: TestEnvelopes.photosID)
+        guard case .failed(.unavailable(.cancelled), _) = app.diagnostics[TestEnvelopes.photosID]?.plan else {
+            return XCTFail("expected the explicit cancelled state")
+        }
+        diagnostics.releaseAll(with: .captured(.json(Self.cannedPlan)))
+        await DiagnosticTestPump.settle()
+        guard case .failed(.unavailable(.cancelled), _) = app.diagnostics[TestEnvelopes.photosID]?.plan else {
+            return XCTFail("the cancelled state must survive the late answer")
+        }
+    }
+
+    /// Selection policy: a plan is a point-in-time read, so selecting away
+    /// and back invalidates the earned plan (unlike verify/history, whose
+    /// earned answers stay) and a rerun is required.
+    func testSelectionChangeInvalidatesEarnedPlan() async {
+        let diagnostics = FakeDiagnosticRunner(
+            history: .captured(.json(TestEnvelopes.emptyHistory)),
+            plan: .captured(.json(Self.cannedPlan)))
+        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let photos = photosEntry(in: app)
+        let archive = app.status!.entries.first { $0.id == TestEnvelopes.archiveID }!
+        app.selectEntry(photos)
+        await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
+        app.runRepairPlan(for: photos)
+        let earned = await DiagnosticTestPump.waitUntil {
+            if case .completed = app.diagnostics[TestEnvelopes.photosID]?.plan { return true }
+            return false
+        }
+        XCTAssertTrue(earned)
+
+        app.selectEntry(archive)
+        await DiagnosticTestPump.settle()
+        if case .idle = app.diagnostics[TestEnvelopes.photosID]?.plan {} else {
+            return XCTFail("selecting away must invalidate the earned plan")
+        }
+        app.selectEntry(photos)
+        if case .idle = app.diagnostics[TestEnvelopes.photosID]?.plan {} else {
+            return XCTFail("the stale plan cannot come back with the selection")
+        }
+
+        app.runRepairPlan(for: photos)
+        let reEarned = await DiagnosticTestPump.waitUntil {
+            if case .completed = app.diagnostics[TestEnvelopes.photosID]?.plan { return true }
+            return false
+        }
+        XCTAssertTrue(reEarned, "a fresh preview earns a fresh answer")
+        XCTAssertEqual(diagnostics.recordedCalls.last?.arguments,
+                       ["repair", "--plan", TestEnvelopes.photosSource, "--json"])
+    }
+
+    /// Refresh policy: the snapshot moved, so earned plans drop to idle
+    /// while earned verify answers stay — and a refresh spawns no plan.
+    func testRefreshInvalidatesEarnedPlanButKeepsVerify() async {
+        let diagnostics = FakeDiagnosticRunner(
+            verify: .captured(.json(TestEnvelopes.verifyJSON(ok: true, verifiable: true, filesMatched: 3))),
+            history: .captured(.json(TestEnvelopes.emptyHistory)),
+            plan: .captured(.json(Self.cannedPlan)))
+        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let entry = photosEntry(in: app)
+        app.selectEntry(entry)
+        await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
+        app.runVerify(for: entry)
+        await DiagnosticTestPump.waitUntil {
+            if case .completed = app.diagnostics[TestEnvelopes.photosID]?.verify { return true }
+            return false
+        }
+        app.runRepairPlan(for: entry)
+        await DiagnosticTestPump.waitUntil {
+            if case .completed = app.diagnostics[TestEnvelopes.photosID]?.plan { return true }
+            return false
+        }
+
+        app.refresh()
+        if case .completed = app.diagnostics[TestEnvelopes.photosID]?.verify {} else {
+            return XCTFail("earned verify answers survive a refresh")
+        }
+        if case .idle = app.diagnostics[TestEnvelopes.photosID]?.plan {} else {
+            return XCTFail("a refresh invalidates the earned plan")
+        }
+        XCTAssertEqual(diagnostics.recordedCalls.count, 3,
+                       "the refresh spawns status+disks only, never a plan")
+    }
+
+    /// A plan answer held past its selection's lifetime has nowhere to
+    /// land: the invalidated request identity drops it entirely.
+    func testInFlightPlanDropsLateAnswerAfterSelectionLeaves() async {
+        let diagnostics = FakeDiagnosticRunner()
+        diagnostics.hold("plan")
+        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let entry = photosEntry(in: app)
+        app.selectEntry(entry)
+        await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
+        app.runRepairPlan(for: entry)
+        await DiagnosticTestPump.waitUntil { diagnostics.recordedCalls.count == 2 }
+
+        app.selectEntry(nil)
+        if case .idle = app.diagnostics[TestEnvelopes.photosID]?.plan {} else {
+            return XCTFail("leaving the selection reverts the planning run to idle")
+        }
+        diagnostics.releaseAll(with: .captured(.json(Self.cannedPlan)))
+        await DiagnosticTestPump.settle()
+        if case .idle = app.diagnostics[TestEnvelopes.photosID]?.plan {} else {
+            return XCTFail("the cancelled run's late answer must never land")
+        }
+    }
+
+    /// With the diagnostics gate closed, the plan surface cannot spawn.
+    func testRepairPlanRefusedWhileGateClosed() async {
+        let healthy = AppState.started(runner: fakeRunner())
+        let entry = photosEntry(in: healthy)
+
+        let diagnostics = FakeDiagnosticRunner()
+        let app = AppState(
+            runner: fakeRunner(version: .success(Fixtures.data("version_v2_mismatch"))),
+            diagnosticRunner: diagnostics)
+        app.startIfNeeded()
+        XCTAssertFalse(app.canRunDiagnostics)
+
+        app.selectEntry(entry)
+        app.runRepairPlan(for: entry)
+        await DiagnosticTestPump.settle()
+        XCTAssertEqual(diagnostics.recordedCalls, [], "a closed gate refuses the plan too")
+    }
 }
 
 

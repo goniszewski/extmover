@@ -15,6 +15,8 @@ struct ManagerDiagnosticsView: View {
         VStack(alignment: .leading, spacing: 12) {
             verifySection
             Divider()
+            planSection
+            Divider()
             historySection
         }
         .padding(10)
@@ -96,6 +98,90 @@ struct ManagerDiagnosticsView: View {
             return VerifyFacts(entry: entry, diagnosis: diagnosis)
         case .failed(let failure, let at):
             return VerifyFacts(entry: entry, failure: failure, checkedAt: at)
+        }
+    }
+
+    // MARK: Repair plan preview
+
+    /// The selected entry's `repair --plan` read model, on explicit demand
+    /// only. Every state shown is what the bounded runner returned and the
+    /// strict decode gate admitted; the CLI's apply command appears as
+    /// text guidance only, never as a control — nothing here can mutate.
+    private var planSection: some View {
+        let facts = planFacts
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Repair plan").font(.caption).fontWeight(.semibold).foregroundStyle(.secondary)
+                Spacer()
+                LastCheckedLabel(date: facts.checkedAt, isRefreshing: facts.isRunning)
+            }
+            HStack(spacing: 6) {
+                Image(systemName: facts.symbol)
+                Text(facts.headline).font(.callout).fontWeight(.medium)
+            }
+            .foregroundStyle(facts.tint)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(facts.accessibilitySummary)
+
+            // The card's reading order: the verdict above, then the exact
+            // proposed actions (paths, byte counts, refusal reasons) and
+            // residue that justify it, then the CLI's apply command as
+            // text — and only after all three the secondary metadata.
+            ForEach(facts.primaryLines, id: \.self) { line in
+                Text(line).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(line)
+            }
+            if let guidance = facts.guidance {
+                // The write stays in the CLI: this names the command, it
+                // never performs it.
+                Label {
+                    Text(guidance).font(.caption).textSelection(.enabled)
+                } icon: {
+                    Image(systemName: "terminal")
+                }
+                .foregroundStyle(.secondary)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("CLI guidance: \(guidance)")
+            }
+            ForEach(facts.secondaryLines, id: \.self) { line in
+                Text(line).font(.caption).foregroundStyle(.tertiary).textSelection(.enabled)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(line)
+            }
+
+            HStack(spacing: 8) {
+                if facts.isRunning {
+                    if !reduceMotion {
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                    }
+                    Button("Cancel") { app.cancelRepairPlan(for: entry.id) }
+                        .controlSize(.small)
+                        .accessibilityLabel("Cancel repair plan preview")
+                } else {
+                    Button("Preview repair plan") { app.runRepairPlan(for: entry) }
+                        .controlSize(.small)
+                        .disabled(!app.canRunDiagnostics)
+                        .keyboardShortcut("p", modifiers: [.command, .shift])
+                        .help("Runs `extmover repair --plan <source> --json` once, now. Read-only: nothing is applied.")
+                }
+            }
+        }
+    }
+
+    private var planFacts: RepairPlanFacts {
+        guard let slot = app.diagnostics[entry.id] else { return RepairPlanFacts(entry: entry) }
+        switch slot.plan {
+        case .idle:
+            return RepairPlanFacts(entry: entry)
+        case .planning:
+            return RepairPlanFacts(entry: entry, running: true)
+        case .completed(let diagnosis):
+            return RepairPlanFacts(entry: entry, diagnosis: diagnosis)
+        case .refused(let reason, let at):
+            return RepairPlanFacts(entry: entry, refused: reason, checkedAt: at)
+        case .failed(let failure, let at):
+            return RepairPlanFacts(entry: entry, failure: failure, checkedAt: at)
         }
     }
 
@@ -360,6 +446,195 @@ struct VerifyFacts: Equatable {
         let hidden = lines.count - limit
         return Array(lines.prefix(limit))
             + ["… and \(hidden) more detail line\(hidden == 1 ? "" : "s") not shown"]
+    }
+}
+
+/// Bounded, truthful presentation facts for one repair-plan phase: the
+/// decoded verdict first, then the exact offered actions (paths, byte
+/// counts, refusal reasons) and interrupted-operation residue that justify
+/// it, then the CLI's apply command as text — and only after those the
+/// secondary metadata (warnings, last journal event, snapshot context).
+/// Built from the decoded plan entry and the snapshot entry only; an
+/// unrecognized state from a newer CLI is named verbatim instead of
+/// translated, and no state here offers a mutation control.
+struct RepairPlanFacts: Equatable {
+    var headline: String
+    var symbol: String
+    var tint: Color
+    /// Verdict-adjacent detail: what the plan offers or refuses, and why.
+    /// Bounded like the verify drift list.
+    var primaryLines: [String] = []
+    /// The CLI's apply command, shown as text — only when the decoded plan
+    /// actually offers recreate-link in a state this app understands.
+    var guidance: String?
+    /// Secondary metadata; never rendered above the verdict, the actions
+    /// or the guidance.
+    var secondaryLines: [String] = []
+    var checkedAt: Date?
+    var isRunning = false
+
+    init(entry: StatusEntry) {
+        headline = "No repair plan yet"
+        symbol = "circle.dashed"
+        tint = .secondary
+        secondaryLines = VerifyFacts.contextLines(for: entry)
+    }
+
+    init(entry: StatusEntry, running: Bool) {
+        headline = "Reading the repair plan…"
+        symbol = "clock"
+        tint = .secondary
+        secondaryLines = VerifyFacts.contextLines(for: entry)
+        isRunning = running
+    }
+
+    init(entry: StatusEntry, diagnosis: RepairPlanDiagnosis) {
+        checkedAt = diagnosis.checkedAt
+        let plan = diagnosis.entry
+        switch plan.state {
+        case "healthy":
+            headline = "Healthy"
+            symbol = "checkmark.seal.fill"
+            tint = .green
+        case "offline":
+            headline = "Offline"
+            symbol = "circle.dashed"
+            tint = .secondary
+        case "link-broken":
+            headline = "Link broken"
+            symbol = "link.badge.plus"
+            tint = .orange
+        case "destination-missing":
+            headline = "Destination missing"
+            symbol = "exclamationmark.triangle.fill"
+            tint = .orange
+        case "ambiguous":
+            headline = "Ambiguous"
+            symbol = "exclamationmark.triangle.fill"
+            tint = .red
+        default:
+            headline = "Unrecognized repair state “\(plan.state)” (newer CLI?)"
+            symbol = "questionmark.circle"
+            tint = .secondary
+        }
+        primaryLines = VerifyFacts.bounded(Self.actionLines(plan))
+        // The apply path stays in the CLI: text, and only for a relink the
+        // plan itself offers in a state this app understands.
+        if plan.state == "link-broken" || plan.state == "destination-missing",
+           let relink = plan.actions.first(where: { $0.action == "recreate-link" }),
+           relink.available, let source = relink.paths.first {
+            guidance = "extmover repair \(source)"
+        }
+        secondaryLines += Self.contextLines(plan) + VerifyFacts.contextLines(for: entry)
+    }
+
+    init(entry: StatusEntry, refused reason: String, checkedAt: Date) {
+        self.checkedAt = checkedAt
+        headline = "Not this entry's plan"
+        symbol = "xmark.circle"
+        tint = .red
+        primaryLines = [reason]
+        secondaryLines = VerifyFacts.contextLines(for: entry)
+    }
+
+    init(entry: StatusEntry, failure: DiagnosticFailure, checkedAt: Date) {
+        self.checkedAt = checkedAt
+        switch failure {
+        case .unavailable(.cancelled):
+            headline = "Cancelled"
+            symbol = "slash.circle"
+            tint = .secondary
+        case .unavailable(.timedOut):
+            headline = "Repair plan timed out"
+            symbol = "clock"
+            tint = .red
+        case .unavailable(.outputOverflow):
+            headline = "Repair plan output too large"
+            symbol = "exclamationmark.triangle.fill"
+            tint = .red
+        case .unavailable(.launchFailed):
+            headline = "Could not run the bundled CLI"
+            symbol = "xmark.shield.fill"
+            tint = .red
+        case .unavailable(.refusedSource):
+            headline = "Source refused"
+            symbol = "xmark.shield.fill"
+            tint = .red
+        case .noEnvelope(let code, _) where code == 0:
+            headline = "Unreadable answer"
+            symbol = "doc.text.magnifyingglass"
+            tint = .red
+        case .noEnvelope(let code, _):
+            headline = "Repair plan failed (exit \(code))"
+            symbol = "xmark.circle.fill"
+            tint = .red
+        }
+        primaryLines = [DiagnosticFailureText.detail(failure)]
+        secondaryLines = VerifyFacts.contextLines(for: entry)
+    }
+
+    var accessibilitySummary: String {
+        var summary = "Repair plan: \(headline)"
+        if let checkedAt {
+            summary += ", checked " + checkedAt.formatted(.relative(presentation: .named))
+        }
+        let detailCount = primaryLines.count + secondaryLines.count
+        if detailCount > 0 {
+            summary += ", \(detailCount) detail line\(detailCount == 1 ? "" : "s")"
+        }
+        return summary
+    }
+
+    /// The plan's own action list verbatim: the offered relink with its
+    /// exact source and proposed destination, the copy-back with its byte
+    /// count, reveal's exact paths, and every refusal reason the CLI
+    /// supplied — plus interrupted-operation residue with exact paths and
+    /// sizes. Unknown action kinds render verbatim, never translated.
+    static func actionLines(_ plan: RepairPlanEntry) -> [String] {
+        var lines: [String] = []
+        for action in plan.actions {
+            switch action.action {
+            case "recreate-link":
+                if action.available, action.paths.count >= 2 {
+                    lines.append("recreate-link · \(action.paths[0]) -> \(action.paths[1])")
+                    if let note = action.note { lines.append("  \(note)") }
+                } else {
+                    lines.append("recreate-link unavailable: \(action.reason ?? "no reason given")")
+                }
+            case "restore-source":
+                if action.available, action.paths.count >= 2 {
+                    lines.append("restore-source · \(action.paths[0]) -> \(action.paths[1]) (\(action.bytes) bytes to copy back)")
+                } else {
+                    lines.append("restore-source unavailable: \(action.reason ?? "no reason given")")
+                }
+            case "reveal":
+                var line = "reveal · source \(action.paths.first ?? "?")"
+                if action.paths.count == 3 { line += ", link \(action.paths[1])" }
+                if let last = action.paths.last { line += ", external \(last)" }
+                lines.append(line)
+            default:
+                if action.available {
+                    lines.append("\(action.action) · \(action.paths.joined(separator: " -> "))")
+                } else {
+                    lines.append("\(action.action) unavailable: \(action.reason ?? "no reason given")")
+                }
+            }
+        }
+        for item in plan.residue {
+            lines.append("residue \(item.kind) · \(item.path) (\(item.bytes) bytes)")
+            if let note = item.note { lines.append("  \(note)") }
+        }
+        return lines
+    }
+
+    /// The plan's own secondary metadata: warnings verbatim and the cited
+    /// last journal event.
+    static func contextLines(_ plan: RepairPlanEntry) -> [String] {
+        var lines = plan.warningTexts
+        if let last = plan.lastEvent {
+            lines.append("Last journal event: \(last.event) · \(last.at.formatted(date: .abbreviated, time: .shortened))")
+        }
+        return lines
     }
 }
 

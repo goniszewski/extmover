@@ -18,6 +18,14 @@ extension Contract {
         try checkEnvelope(data, expectedCmd: "history")
         return try JSONDecoder.extmover.decode(HistoryReport.self, from: data)
     }
+
+    /// Validates the envelope, then decodes a `repair --plan` payload (the
+    /// read-only repair-center read model; its `dry_run` is true by
+    /// contract, and the consumer gates on that — decoding carries it).
+    static func decodeRepairPlan(_ data: Data) throws -> RepairPlanReport {
+        try checkEnvelope(data, expectedCmd: "repair")
+        return try JSONDecoder.extmover.decode(RepairPlanReport.self, from: data)
+    }
 }
 
 /// One changed node of a verify comparison: the manifest-relative path and
@@ -98,6 +106,71 @@ struct HistoryReport: Equatable {
     var events: [JournalRecord]
 }
 
+/// The `repair --plan` payload: the repair-center read model for one
+/// filtered source (the app only ever asks for the selected entry).
+/// `dry_run` is present in every v1 plan payload and marks the read-only
+/// form; the consumer refuses an envelope that lacks or contradicts it,
+/// because a `repair` answer without it could be a mutating command's
+/// payload.
+struct RepairPlanReport: Equatable {
+    var dryRun: Bool
+    var entries: [RepairPlanEntry]
+}
+
+/// One registry entry's repair-center read model. `state` and `status`
+/// stay raw strings: the CLI's state set is its vocabulary, and a newer
+/// CLI's additional states keep decoding so the consumer can name them
+/// verbatim instead of mistaking them for a known verdict.
+struct RepairPlanEntry: Equatable {
+    var id: String
+    var state: String
+    var status: String
+    var source: String
+    var externalPath: String
+    /// What the source symlink points at; absent when it is not a symlink.
+    var linkTarget: String?
+    var diskUUID: String
+    var diskName: String
+    var diskMounted: Bool
+    /// The offered actions with exact paths and byte counts. Only offered
+    /// actions are listed (plus forget-entry, always unavailable).
+    var actions: [RepairPlanAction]
+    /// Evidence of interrupted operations; absent ≡ none.
+    var residue: [RepairPlanResidue]
+    /// The entry's most recent journal record; absent when it has none.
+    var lastEvent: RepairPlanLastEvent?
+    var warnings: [String]?
+
+    var warningTexts: [String] { warnings ?? [] }
+}
+
+/// One action the plan offers (or refuses with its reason), exactly as the
+/// CLI listed it: `recreate-link`, `restore-source`, `reveal`,
+/// `forget-entry` today — the raw string keeps future actions decodable.
+struct RepairPlanAction: Equatable {
+    var action: String
+    var available: Bool
+    var reason: String?
+    var note: String?
+    var paths: [String]
+    var bytes: Int64
+}
+
+/// One piece of interrupted-operation evidence, reported read-only.
+struct RepairPlanResidue: Equatable {
+    var kind: String
+    var path: String
+    var bytes: Int64
+    var note: String?
+}
+
+/// The plan's citation of the entry's most recent journal record.
+struct RepairPlanLastEvent: Equatable {
+    var event: String
+    var at: Date
+    var externalPath: String?
+}
+
 // MARK: - Decoding
 
 extension VerifyDifference: Decodable {
@@ -157,5 +230,91 @@ extension JournalRecord: Decodable {
 extension HistoryReport: Decodable {
     enum CodingKeys: String, CodingKey {
         case events
+    }
+}
+
+extension RepairPlanReport: Decodable {
+    enum CodingKeys: String, CodingKey {
+        case dryRun = "dry_run"
+        case entries
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // Present in every v1 plan payload: their absence is malformed.
+        dryRun = try c.decode(Bool.self, forKey: .dryRun)
+        entries = try c.decode([RepairPlanEntry].self, forKey: .entries)
+    }
+}
+
+extension RepairPlanEntry: Decodable {
+    enum CodingKeys: String, CodingKey {
+        case id, state, status, source
+        case externalPath = "external_path"
+        case linkTarget = "link_target"
+        case diskUUID = "disk_uuid"
+        case diskName = "disk_name"
+        case diskMounted = "disk_mounted"
+        case actions
+        case residue
+        case lastEvent = "last_event"
+        case warnings
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // Required recorded and live members (the CLI writes them for every
+        // entry, and `actions` without `omitempty` is always present).
+        id = try c.decode(String.self, forKey: .id)
+        state = try c.decode(String.self, forKey: .state)
+        status = try c.decode(String.self, forKey: .status)
+        source = try c.decode(String.self, forKey: .source)
+        externalPath = try c.decode(String.self, forKey: .externalPath)
+        diskUUID = try c.decode(String.self, forKey: .diskUUID)
+        diskName = try c.decode(String.self, forKey: .diskName)
+        diskMounted = try c.decode(Bool.self, forKey: .diskMounted)
+        actions = try c.decode([RepairPlanAction].self, forKey: .actions)
+        // `omitempty` members: absent ≡ none.
+        linkTarget = try c.decodeIfPresent(String.self, forKey: .linkTarget)
+        residue = try c.decodeIfPresent([RepairPlanResidue].self, forKey: .residue) ?? []
+        lastEvent = try c.decodeIfPresent(RepairPlanLastEvent.self, forKey: .lastEvent)
+        warnings = try c.decodeIfPresent([String].self, forKey: .warnings)
+    }
+}
+
+extension RepairPlanAction: Decodable {
+    enum CodingKeys: String, CodingKey {
+        case action, available, reason, note, paths, bytes
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        action = try c.decode(String.self, forKey: .action)
+        available = try c.decode(Bool.self, forKey: .available)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        note = try c.decodeIfPresent(String.self, forKey: .note)
+        paths = try c.decodeIfPresent([String].self, forKey: .paths) ?? []
+        bytes = try c.decodeIfPresent(Int64.self, forKey: .bytes) ?? 0
+    }
+}
+
+extension RepairPlanResidue: Decodable {
+    enum CodingKeys: String, CodingKey {
+        case kind, path, bytes, note
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decode(String.self, forKey: .kind)
+        path = try c.decode(String.self, forKey: .path)
+        bytes = try c.decode(Int64.self, forKey: .bytes)
+        note = try c.decodeIfPresent(String.self, forKey: .note)
+    }
+}
+
+extension RepairPlanLastEvent: Decodable {
+    enum CodingKeys: String, CodingKey {
+        case event, at
+        case externalPath = "external_path"
     }
 }

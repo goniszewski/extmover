@@ -115,25 +115,29 @@ struct FixtureCLIRunner: CLIRunning {
 
 // MARK: - Optional bounded diagnostic runner
 
-/// Exactly the two read-only diagnostic commands this seam can run:
-/// `verify <source> --json` and `history <source> --json`. The case set
-/// is the allowlist — no other verb and no caller-supplied flag can be
-/// expressed, so move, restore, repair, forget and `--baseline` writes
-/// are unreachable by construction.
+/// Exactly the read-only diagnostic commands this seam can run:
+/// `verify <source> --json`, `history <source> --json`, and the plan form
+/// `repair --plan <source> --json`. The case set is the allowlist — no
+/// other verb and no caller-supplied flag can be expressed, so move,
+/// restore, forget and `--baseline` writes stay unreachable by
+/// construction; the mutating `repair <source>` form is unreachable too,
+/// because the argv always carries `--plan` before the one positional.
 enum DiagnosticCommand: Equatable {
     case verify(source: String)
     case history(source: String)
+    case repairPlan(source: String)
 
-    /// The complete argv, assembled here and nowhere else: verb, the
-    /// source as ONE argument, then `--json`. No shell ever sees the
-    /// source; a flag-shaped source is refused by the runner before any
-    /// spawn, because the CLI extracts flags from any argument position
-    /// and a source spelled `--baseline` would otherwise turn this
-    /// read-only seam into a manifest write.
+    /// The complete argv, assembled here and nowhere else: verb, any
+    /// fixed flags, the source as ONE argument, then `--json`. No shell
+    /// ever sees the source; a flag-shaped source is refused by the
+    /// runner before any spawn, because the CLI extracts flags from any
+    /// argument position and a source spelled `--baseline` would otherwise
+    /// turn this read-only seam into a manifest write.
     var arguments: [String] {
         switch self {
         case let .verify(source): return ["verify", source, "--json"]
         case let .history(source): return ["history", source, "--json"]
+        case let .repairPlan(source): return ["repair", "--plan", source, "--json"]
         }
     }
 
@@ -141,7 +145,7 @@ enum DiagnosticCommand: Equatable {
     /// as an option (leading `-`) is refused before spawn.
     var refusedSource: String? {
         switch self {
-        case let .verify(source), let .history(source):
+        case let .verify(source), let .history(source), let .repairPlan(source):
             return source.hasPrefix("-") ? source : nil
         }
     }

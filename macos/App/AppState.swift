@@ -49,6 +49,7 @@ final class AppState: ObservableObject {
     /// One in-flight task per entry and operation, for cancellation.
     private var verifyTasks: [String: Task<Void, Never>] = [:]
     private var historyTasks: [String: Task<Void, Never>] = [:]
+    private var planTasks: [String: Task<Void, Never>] = [:]
 
     init(runner: CLIRunning,
          debounceInterval: TimeInterval = 0.5,
@@ -190,18 +191,26 @@ final class AppState: ObservableObject {
     /// it. Selecting cancels the previous entry's in-flight diagnostics
     /// (their late results are dropped by the generation guards) and loads
     /// the new entry's lifecycle history — a journal read, so it may load
-    /// with the selection. Verification is never started here: it has
-    /// exactly one entry point, `runVerify(for:)`.
+    /// with the selection. Verification and the repair plan are never
+    /// started here: each has exactly one entry point, `runVerify(for:)`
+    /// and `runRepairPlan(for:)`. A plan earned under an earlier selection
+    /// is invalidated: it is a point-in-time read of live disks, and
+    /// moving the selection moves the world it described.
     func selectEntry(_ entry: StatusEntry?) {
         guard let entry else {
-            if let previous = selectedEntryID { cancelDiagnostics(for: previous) }
+            if let previous = selectedEntryID {
+                cancelDiagnostics(for: previous)
+                invalidatePlan(for: previous)
+            }
             selectedEntryID = nil
             return
         }
         guard phase == .ready else { return }
         if let previous = selectedEntryID, previous != entry.id {
             cancelDiagnostics(for: previous)
+            invalidatePlan(for: previous)
         }
+        invalidatePlan(for: entry.id)
         selectedEntryID = entry.id
         if let slot = diagnostics[entry.id], slot.source != entry.source {
             // Same ID naming a different source: identity drift — no
@@ -266,6 +275,60 @@ final class AppState: ObservableObject {
         if case .loading = slot.history {
             slot.history = .failed(.unavailable(.cancelled), checkedAt: now())
         }
+        diagnostics[entryID] = slot
+    }
+
+    /// The explicit repair-plan preview: the only code path that can spawn
+    /// a `repair --plan` child, so planning can never ride a selection, a
+    /// refresh or a mount event. The command is read-only by argv
+    /// (`--plan` precedes the source) and its answer is gated on being
+    /// this entry's own dry-run plan in `finishRepairPlan`.
+    func runRepairPlan(for entry: StatusEntry) {
+        guard canRunDiagnostics, let runner = diagnosticRunner else { return }
+        planTasks[entry.id]?.cancel()
+        planTasks[entry.id] = nil
+        var slot = ensureSlot(for: entry)
+        slot.planRequestID = UUID()
+        let requestID = slot.planRequestID
+        slot.plan = .planning
+        diagnostics[entry.id] = slot
+        let source = entry.source
+        let entryID = entry.id
+        planTasks[entryID] = Task { [weak self] in
+            let result = await runner.run(.repairPlan(source: source))
+            guard !Task.isCancelled else { return }
+            await self?.finishRepairPlan(entryID: entryID, source: source,
+                                         requestID: requestID, result: result)
+        }
+    }
+
+    /// Cancels a running plan preview and records the explicit cancelled
+    /// state — a truthful answer, distinct from "no plan yet".
+    func cancelRepairPlan(for entryID: String) {
+        planTasks[entryID]?.cancel()
+        planTasks[entryID] = nil
+        guard var slot = diagnostics[entryID] else { return }
+        slot.planRequestID = UUID()
+        if case .planning = slot.plan {
+            slot.plan = .failed(.unavailable(.cancelled), checkedAt: now())
+        }
+        diagnostics[entryID] = slot
+    }
+
+    /// Selection/refresh policy: a plan is a point-in-time read of live
+    /// disks, so once the selection or the snapshot moves, an earned or
+    /// in-flight plan is stale — it reverts to idle and its request
+    /// identity is retired, dropping any late answer. (Verify and history
+    /// keep their earned answers; the plan's world changes underneath it.)
+    /// A slot whose plan is already idle is left untouched, so unrelated
+    /// refreshes stay invisible to slot equality.
+    private func invalidatePlan(for entryID: String) {
+        planTasks[entryID]?.cancel()
+        planTasks[entryID] = nil
+        guard var slot = diagnostics[entryID] else { return }
+        if case .idle = slot.plan { return }
+        slot.planRequestID = UUID()
+        slot.plan = .idle
         diagnostics[entryID] = slot
     }
 
@@ -345,19 +408,70 @@ final class AppState: ObservableObject {
         historyTasks[entryID] = nil
     }
 
-    /// Cancels both in-flight operations of one entry and reverts any
+    /// Applies a plan answer under the same identity guards as verify and
+    /// history, plus the plan's own strict gate: a success is only ever a
+    /// readable v1 `repair` envelope, on exit 0, marked `dry_run`, listing
+    /// exactly one entry that is this entry (ID and source). Everything
+    /// else — another command's payload, a mutating `repair` answer, an
+    /// empty or foreign plan — is an explicit refusal or failure, never a
+    /// success.
+    private func finishRepairPlan(entryID: String, source: String, requestID: UUID,
+                                  result: DiagnosticResult) {
+        guard var slot = diagnostics[entryID],
+              slot.source == source,
+              slot.planRequestID == requestID else { return }
+        switch result {
+        case let .captured(capture):
+            if capture.exitStatus != 0 {
+                slot.plan = .failed(.noEnvelope(exitCode: capture.exitStatus,
+                                                stderr: String(decoding: capture.stderr, as: UTF8.self)),
+                                    checkedAt: now())
+            } else if let report = try? Contract.decodeRepairPlan(capture.stdout) {
+                if !report.dryRun {
+                    slot.plan = .refused("the envelope is not marked dry_run", checkedAt: now())
+                } else if report.entries.isEmpty {
+                    slot.plan = .refused("the plan lists no entries", checkedAt: now())
+                } else if report.entries.count > 1 {
+                    slot.plan = .refused("the plan lists \(report.entries.count) entries", checkedAt: now())
+                } else if report.entries[0].id != entryID || report.entries[0].source != source {
+                    slot.plan = .refused("the plan names a different entry", checkedAt: now())
+                } else {
+                    slot.plan = .completed(RepairPlanDiagnosis(entryID: entryID, source: source,
+                                                               entry: report.entries[0],
+                                                               checkedAt: now()))
+                }
+            } else {
+                slot.plan = .failed(.noEnvelope(exitCode: capture.exitStatus,
+                                                stderr: String(decoding: capture.stderr, as: UTF8.self)),
+                                    checkedAt: now())
+            }
+        case let .unavailable(failure):
+            slot.plan = .failed(.unavailable(failure), checkedAt: now())
+        }
+        diagnostics[entryID] = slot
+        planTasks[entryID] = nil
+    }
+
+    /// Cancels all in-flight operations of one entry and reverts any
     /// loading phase to idle. Results already earned stay: they are tied
-    /// to the entry identity, so toggling back shows them again.
+    /// to the entry identity, so toggling back shows them again. (A plan's
+    /// earned answer is retracted separately, by `invalidatePlan`.)
     private func cancelDiagnostics(for entryID: String) {
         verifyTasks[entryID]?.cancel()
         verifyTasks[entryID] = nil
         historyTasks[entryID]?.cancel()
         historyTasks[entryID] = nil
+        planTasks[entryID]?.cancel()
+        planTasks[entryID] = nil
         guard var slot = diagnostics[entryID] else { return }
         slot.verifyRequestID = UUID()
         slot.historyRequestID = UUID()
         if case .checking = slot.verify { slot.verify = .idle }
         if case .loading = slot.history { slot.history = .idle }
+        if case .planning = slot.plan {
+            slot.planRequestID = UUID()
+            slot.plan = .idle
+        }
         diagnostics[entryID] = slot
     }
 
@@ -381,6 +495,10 @@ final class AppState: ObservableObject {
         for stale in diagnostics.keys where !live.contains(stale) {
             cancelDiagnostics(for: stale)
             diagnostics[stale] = nil
+        }
+        // The snapshot moved: every plan still in the store is stale.
+        for id in Array(diagnostics.keys) {
+            invalidatePlan(for: id)
         }
     }
 }
@@ -418,6 +536,16 @@ struct HistoryDiagnosis: Equatable {
     let checkedAt: Date
 }
 
+/// A finished repair-plan preview, bound to the identity it was asked
+/// about. `entry` is the CLI's single filtered read model for this source,
+/// carried verbatim — the app renders it and nothing else.
+struct RepairPlanDiagnosis: Equatable {
+    let entryID: String
+    let source: String
+    let entry: RepairPlanEntry
+    let checkedAt: Date
+}
+
 /// Why a diagnostic has no decodable answer. `noEnvelope` covers a child
 /// that ran but produced no v1 envelope (the unreadable-journal case:
 /// nonzero exit, stderr only — and a malformed claimed success);
@@ -441,6 +569,19 @@ enum HistoryPhase: Equatable {
     case failed(DiagnosticFailure, checkedAt: Date)
 }
 
+/// One repair-plan preview's lifecycle. `refused` is its own explicit
+/// state: the CLI produced a readable `repair` envelope that is not this
+/// entry's dry-run plan (another command's payload shape with the right
+/// cmd, a mutating answer, an empty or foreign plan) — that is never a
+/// success, and never blurred with a decode failure.
+enum PlanPhase: Equatable {
+    case idle
+    case planning
+    case completed(RepairPlanDiagnosis)
+    case refused(String, checkedAt: Date)
+    case failed(DiagnosticFailure, checkedAt: Date)
+}
+
 /// One entry's diagnostic read state. The source rides along as part of
 /// the identity: a finishing result applies only while the entry still
 /// names the source it was asked about. Request identities are renewed on
@@ -450,22 +591,25 @@ struct EntryDiagnostics: Equatable {
     let source: String
     var verify: VerifyPhase = .idle
     var history: HistoryPhase = .idle
+    var plan: PlanPhase = .idle
     var verifyRequestID = UUID()
     var historyRequestID = UUID()
+    var planRequestID = UUID()
 }
 
 #if DEBUG
 /// DEBUG-only diagnostics runner serving golden fixture files from launch
-/// arguments (`--fixture-verify <file> --fixture-history <file>`): the
-/// detail UI can be exercised and captured without spawning any child and
-/// without touching a real registry. The file's bytes come back as a
-/// captured exit-0 stdout — the identical decode path as production.
+/// arguments (`--fixture-verify <file> --fixture-history <file>
+/// --fixture-plan <file>`): the detail UI can be exercised and captured
+/// without spawning any child and without touching a real registry. The
+/// file's bytes come back as a captured exit-0 stdout — the identical
+/// decode path as production.
 struct FixtureDiagnosticRunner: DiagnosticRunning {
     let fixtures: [String: URL]
 
     init(arguments: [String] = ProcessInfo.processInfo.arguments) {
         var map: [String: URL] = [:]
-        for command in ["verify", "history"] {
+        for command in ["verify", "history", "plan"] {
             guard let i = arguments.firstIndex(of: "--fixture-\(command)"), i + 1 < arguments.count else { continue }
             map[command] = URL(fileURLWithPath: arguments[i + 1])
         }
@@ -477,6 +621,7 @@ struct FixtureDiagnosticRunner: DiagnosticRunning {
         switch command {
         case .verify: key = "verify"
         case .history: key = "history"
+        case .repairPlan: key = "plan"
         }
         guard let url = fixtures[key] else {
             return .unavailable(.launchFailed(

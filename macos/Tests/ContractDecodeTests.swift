@@ -325,6 +325,138 @@ final class ContractDecodeTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - Repair plan (`repair --plan --json`)
+
+    /// Golden-shape plan envelope (per the CLI's runRepairPlan): v1, cmd
+    /// "repair", dry_run true, one entry carrying the full read model —
+    /// state, recorded and live paths, offered actions with exact paths and
+    /// byte counts, interrupted-operation residue, the last journal event
+    /// and warnings. Only the envelope's own members decode; nothing is
+    /// inferred beyond them.
+    func testGoldenRepairPlanEnvelopeDecodes() throws {
+        let plan = try Contract.decodeRepairPlan(Data(TestEnvelopes.repairPlanFull.utf8))
+        XCTAssertTrue(plan.dryRun, "the read-only form is always marked dry_run")
+        XCTAssertEqual(plan.entries.count, 1)
+        let entry = plan.entries[0]
+        XCTAssertEqual(entry.id, TestEnvelopes.photosID)
+        XCTAssertEqual(entry.state, "link-broken")
+        XCTAssertEqual(entry.status, "broken_symlink")
+        XCTAssertEqual(entry.source, TestEnvelopes.photosSource)
+        XCTAssertEqual(entry.externalPath, "/Volumes/extmover-fixture/extmover/Photos")
+        XCTAssertEqual(entry.linkTarget, "/Volumes/Gone-Disk/extmover/Photos")
+        XCTAssertEqual(entry.diskName, "extmover-fixture")
+        XCTAssertTrue(entry.diskMounted)
+        XCTAssertEqual(entry.actions.count, 4)
+        let relink = entry.actions[0]
+        XCTAssertEqual(relink.action, "recreate-link")
+        XCTAssertTrue(relink.available)
+        XCTAssertEqual(relink.paths,
+                       [TestEnvelopes.photosSource, "/Volumes/extmover-fixture/extmover/Photos"])
+        XCTAssertEqual(relink.note,
+                       "relinks the source to the verified live copy")
+        let restore = entry.actions[1]
+        XCTAssertEqual(restore.action, "restore-source")
+        XCTAssertTrue(restore.available)
+        XCTAssertEqual(restore.paths,
+                       ["/Volumes/extmover-fixture/extmover/Photos", TestEnvelopes.photosSource])
+        XCTAssertEqual(restore.bytes, 4096)
+        XCTAssertEqual(entry.actions[2].action, "reveal")
+        XCTAssertTrue(entry.actions[2].available)
+        XCTAssertEqual(entry.actions[3].action, "forget-entry")
+        XCTAssertFalse(entry.actions[3].available)
+        XCTAssertEqual(entry.residue.count, 1)
+        XCTAssertEqual(entry.residue[0].kind, "repair-tmp")
+        XCTAssertEqual(entry.residue[0].path, "\(TestEnvelopes.photosSource).repair-tmp")
+        XCTAssertEqual(entry.residue[0].bytes, 18)
+        let last = try XCTUnwrap(entry.lastEvent)
+        XCTAssertEqual(last.event, "move")
+        XCTAssertEqual(last.externalPath, "/Volumes/extmover-fixture/extmover/Photos")
+        XCTAssertEqual(entry.warningTexts,
+                       ["Disk slept during the last move; the copy could not be re-checked."])
+    }
+
+    /// Additive tolerance on the plan: unknown members at envelope, entry
+    /// and action level decode away, and an unrecognized `state` string
+    /// from a newer CLI keeps its verbatim value — the decoder never
+    /// translates an unknown state into a known verdict.
+    func testRepairPlanAdditiveFieldsAndUnknownStateDecode() throws {
+        let data = Data("""
+        {"v":1,"cmd":"repair","generated_at":"2026-09-30T19:09:12Z","dry_run":true,"future_envelope_field":1,
+         "entries":[{"id":"E1","state":"newer-source","status":"ok","source":"/s",
+                     "external_path":"/e","disk_uuid":"u","disk_name":"d","disk_mounted":true,
+                     "actions":[{"action":"future-action","available":true,"future_action_field":true}],
+                     "future_entry_field":true}]}
+        """.utf8)
+        let plan = try Contract.decodeRepairPlan(data)
+        XCTAssertEqual(plan.entries.count, 1)
+        XCTAssertEqual(plan.entries[0].state, "newer-source")
+        XCTAssertEqual(plan.entries[0].actions.count, 1)
+        XCTAssertEqual(plan.entries[0].actions[0].action, "future-action")
+        XCTAssertTrue(plan.entries[0].actions[0].available)
+        XCTAssertTrue(plan.entries[0].residue.isEmpty, "omitted residue decodes as empty, never invented")
+        XCTAssertNil(plan.entries[0].lastEvent)
+    }
+
+    /// Fail closed: wrong cmd and wrong version are refused exactly as for
+    /// the other diagnostic envelopes, and the decoders refuse crossed
+    /// payloads both ways.
+    func testRepairPlanRejectsWrongCmdAndVersion() {
+        let wrongCmd = Data("{\"v\":1,\"cmd\":\"status\",\"dry_run\":true,\"entries\":[]}".utf8)
+        XCTAssertThrowsError(try Contract.decodeRepairPlan(wrongCmd)) { error in
+            guard case .malformed(let message) = error as? ContractError else {
+                return XCTFail("expected malformed, got \(error)")
+            }
+            XCTAssertTrue(message.contains("repair"))
+        }
+        let wrongVersion = Data("{\"v\":2,\"cmd\":\"repair\",\"dry_run\":true,\"entries\":[]}".utf8)
+        XCTAssertThrowsError(try Contract.decodeRepairPlan(wrongVersion)) { error in
+            guard case let .versionMismatch(expected, received) = error as! ContractError else {
+                return XCTFail("expected versionMismatch, got \(error)")
+            }
+            XCTAssertEqual(expected, 1)
+            XCTAssertEqual(received, 2)
+        }
+        XCTAssertThrowsError(try Contract.decodeRepairPlan(Fixtures.data("history"))) { error in
+            guard case .malformed = error as? ContractError else {
+                return XCTFail("expected malformed, got \(error)")
+            }
+        }
+    }
+
+    /// Required members: dry_run and entries (and the entry's identity and
+    /// state fields) are present in every v1 plan payload the CLI writes;
+    /// their absence or a wrong type never decodes into a plan.
+    func testRepairPlanMalformedRequiredFieldsAreRefused() throws {
+        func variant(_ mutate: (inout [String: Any]) -> Void) throws -> Data {
+            var obj = try JSONSerialization.jsonObject(with: Data(TestEnvelopes.repairPlanFull.utf8)) as! [String: Any]
+            mutate(&obj)
+            return try JSONSerialization.data(withJSONObject: obj)
+        }
+        let removals: [(String, (inout [String: Any]) -> Void)] = [
+            ("dry_run removed", { $0.removeValue(forKey: "dry_run") }),
+            ("dry_run wrong type", { $0["dry_run"] = "yes" }),
+            ("entries removed", { $0.removeValue(forKey: "entries") }),
+            ("entries wrong type", { $0["entries"] = "none" }),
+        ]
+        for (name, mutate) in removals {
+            XCTAssertThrowsError(try Contract.decodeRepairPlan(try variant(mutate)), name) { error in
+                XCTAssertTrue(error is DecodingError, "\(name): expected DecodingError, got \(error)")
+            }
+        }
+        let sparseEntry = try variant {
+            $0["entries"] = [["id": "E1", "state": "healthy", "status": "ok"]]
+        }
+        XCTAssertThrowsError(try Contract.decodeRepairPlan(sparseEntry)) { error in
+            guard case DecodingError.keyNotFound(let key, _) = error else {
+                return XCTFail("expected keyNotFound, got \(error)")
+            }
+            XCTAssertEqual(key.stringValue, "source")
+        }
+        let noEntries = try variant { $0["entries"] = [] }
+        XCTAssertNoThrow(try Contract.decodeRepairPlan(noEntries),
+                         "an empty entries array is a well-formed plan the consumer must gate on")
+    }
 }
 
 private extension Contract {
