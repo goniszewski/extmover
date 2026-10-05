@@ -54,15 +54,36 @@ struct ProcessCLIRunner: CLIRunning {
         } catch {
             throw ContractError.binaryNotFound(path: executableURL.path)
         }
-        // Drain pipes before waiting so a chatty child cannot fill them.
-        let out = stdout.fileHandleForReading.readDataToEndOfFile()
-        let err = stderr.fileHandleForReading.readDataToEndOfFile()
+        // Drain BOTH pipes concurrently. Reading stdout to EOF before
+        // touching stderr deadlocks against any child that emits more than
+        // the ~64 KiB pipe buffer of stderr while its stdout is still
+        // open: the parent blocks waiting for stdout EOF while the child
+        // blocks on a stderr write nobody drains. Draining both at once
+        // lets the one-shot CLI child make progress on both streams. Each
+        // read returns when all writers close; a descendant inheriting a
+        // pipe can keep it open beyond the original child's exit. This
+        // runner joins both drains without adding a production deadline.
+        // A launch failure above throws before any reader exists, so there is
+        // nothing to tear down on that path.
+        let captured = ConcurrentPipeCapture()
+        let drained = DispatchGroup()
+        drained.enter()
+        Thread.detachNewThread {
+            defer { drained.leave() }
+            captured.storeStdout(stdout.fileHandleForReading.readDataToEndOfFile())
+        }
+        drained.enter()
+        Thread.detachNewThread {
+            defer { drained.leave() }
+            captured.storeStderr(stderr.fileHandleForReading.readDataToEndOfFile())
+        }
+        drained.wait()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
             throw ContractError.cliFailed(exitCode: Int(process.terminationStatus),
-                                          stderr: String(decoding: err, as: UTF8.self))
+                                          stderr: String(decoding: captured.stderr, as: UTF8.self))
         }
-        return out
+        return captured.stdout
     }
 }
 
@@ -459,5 +480,36 @@ private final class BoundedCapture {
     var snapshot: Data {
         lock.lock(); defer { lock.unlock() }
         return buffer
+    }
+}
+
+/// Locked hand-off for the two concurrent pipe drains in
+/// `ProcessCLIRunner.run`. Each detached drain thread stores its
+/// `readDataToEndOfFile` result; `DispatchGroup.wait` orders the reads
+/// after both stores. The lock keeps that hand-off explicit instead of
+/// relying on captured-var mutation inside detached threads.
+private final class ConcurrentPipeCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stdoutValue = Data()
+    private var stderrValue = Data()
+
+    func storeStdout(_ data: Data) {
+        lock.lock(); defer { lock.unlock() }
+        stdoutValue = data
+    }
+
+    func storeStderr(_ data: Data) {
+        lock.lock(); defer { lock.unlock() }
+        stderrValue = data
+    }
+
+    var stdout: Data {
+        lock.lock(); defer { lock.unlock() }
+        return stdoutValue
+    }
+
+    var stderr: Data {
+        lock.lock(); defer { lock.unlock() }
+        return stderrValue
     }
 }
