@@ -19,6 +19,7 @@ const (
 	screenRestore
 	screenImport
 	screenDisks
+	screenRepair
 	screenHelp
 )
 
@@ -87,6 +88,7 @@ type App struct {
 	restore restoreModel
 	importW importModel
 	disksP  disksPanelModel
+	repair  repairModel
 }
 
 func NewApp() *App {
@@ -101,11 +103,13 @@ func NewApp() *App {
 // could abandon the operation is refused while it is on screen.
 const busyNotice = "operation in progress — wait for it to finish"
 
-// busy reports whether a move or restore is in its progress step, i.e. its
-// operation is running and its completion message has not arrived yet.
+// busy reports whether a move, restore or confirmed repair is in its
+// progress step, i.e. its operation is running and its completion message
+// has not arrived yet.
 func (a *App) busy() bool {
 	return (a.screen == screenMove && a.moveW.step == moveStepProgress) ||
-		(a.screen == screenRestore && a.restore.step == restoreStepProgress)
+		(a.screen == screenRestore && a.restore.step == restoreStepProgress) ||
+		(a.screen == screenRepair && a.repair.step == repairStepProgress)
 }
 
 func (a *App) Init() tea.Cmd {
@@ -137,6 +141,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.importW.resize(msg.Width, inner)
 		case screenDisks:
 			a.disksP.resize(msg.Width, inner)
+		case screenRepair:
+			a.repair.resize(msg.Width, inner)
 		}
 		return a, nil
 
@@ -276,7 +282,26 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.status = ""
 		return a, nil
 
+	case startRepairMsg:
+		// The preview was built read-only; a load or lookup failure keeps
+		// the list on screen and reports why in the footer.
+		if msg.err != nil {
+			a.errMsg = msg.err.Error()
+			return a, nil
+		}
+		a.repair = newRepairModel(msg.entry, msg.plan)
+		a.repair.resize(a.width, a.height-4)
+		a.screen = screenRepair
+		a.errMsg = ""
+		a.status = ""
+		return a, nil
+
 	case repairDoneMsg:
+		// Return to the list only if the repair's own screen is still
+		// showing; this completion also ends the busy state.
+		if a.screen == screenRepair {
+			a.screen = screenList
+		}
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
 		} else {
@@ -373,6 +398,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.importW, cmd = a.importW.update(msg)
 	case screenDisks:
 		a.disksP, cmd = a.disksP.update(msg, a)
+	case screenRepair:
+		a.repair, cmd = a.repair.update(msg)
 	}
 	return a, cmd
 }
@@ -395,6 +422,8 @@ func (a *App) View() string {
 			body = a.importW.view()
 		case screenDisks:
 			body = a.disksP.view()
+		case screenRepair:
+			body = a.repair.view()
 		case screenHelp:
 			body = helpView()
 		}
@@ -419,7 +448,7 @@ func helpView() string {
 
   m        Move a file/directory to external disk
   r        Restore selected entry to original location
-  f        Repair a broken symlink
+  f        Preview the selected entry's repair plan, confirm to relink
   s        Reveal the selected entry's source link in Finder
   o        Reveal the destination (external copy) in Finder
   O        Open the destination in Finder

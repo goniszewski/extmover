@@ -162,6 +162,35 @@ func BuildRepairPlan(reg *registry.Registry, vols []disks.Volume, recs []journal
 	return entries
 }
 
+// BuildRepairPlanEntry maps one registry entry to the same read model
+// BuildRepairPlan reports per entry, for callers that preview a single
+// selected entry. Read-only like BuildRepairPlan.
+func BuildRepairPlanEntry(e *registry.Entry, vols []disks.Volume, recs []journal.Record) RepairPlanEntry {
+	return buildRepairPlanEntry(e, vols, recs)
+}
+
+// RepairRefusal names why recreate-link must not run against this live
+// state; "" means the relink may proceed. It is the decision the CLI's
+// fresh repair preflight applies inside its registry transaction (see
+// cmd/extmover repairPreflightRefusal — the strings and the decision table
+// are pinned identical by plan_test.go), and the TUI's confirmable repair
+// applies the same refusal inside its own transaction, so neither
+// interface can act on a state the other would refuse.
+func RepairRefusal(state RepairState, m Entry) string {
+	switch state {
+	case RepairHealthy:
+		return "nothing to relink"
+	case RepairOffline:
+		return "the recorded disk is not mounted, so the relink target cannot be verified"
+	case RepairAmbiguous:
+		return "two candidate copies; resolve manually"
+	}
+	if !m.RepairSafe {
+		return "the relink target cannot be verified from this state"
+	}
+	return ""
+}
+
 func buildRepairPlanEntry(e *registry.Entry, vols []disks.Volume, recs []journal.Record) RepairPlanEntry {
 	m := Evaluate(e, vols)
 	state := RepairStateOf(e, m)

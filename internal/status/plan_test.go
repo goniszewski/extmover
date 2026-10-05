@@ -423,3 +423,119 @@ func TestBuildRepairPlanLastEvent(t *testing.T) {
 		t.Fatalf("entry with no history must have no last event, got %+v", plan[1].LastEvent)
 	}
 }
+
+// TestRepairRefusalParityWithCLIPreflight pins RepairRefusal to the exact
+// decision table and strings of the CLI's fresh repair preflight
+// (cmd/extmover repairPreflightRefusal): healthy, offline and ambiguous are
+// always refused; a relink state whose target cannot be verified is
+// refused; only a verifiable link-broken or destination-missing proceeds.
+// The TUI confirmable repair gates on this helper, so any drift from the
+// CLI's gate fails here.
+func TestRepairRefusalParityWithCLIPreflight(t *testing.T) {
+	tests := []struct {
+		name  string
+		state RepairState
+		m     Entry
+		want  string
+	}{
+		{name: "healthy is refused", state: RepairHealthy, m: Entry{RepairSafe: true},
+			want: "nothing to relink"},
+		{name: "offline is refused", state: RepairOffline, m: Entry{RepairSafe: true},
+			want: "the recorded disk is not mounted, so the relink target cannot be verified"},
+		{name: "ambiguous is refused", state: RepairAmbiguous, m: Entry{RepairSafe: true},
+			want: "two candidate copies; resolve manually"},
+		{name: "link-broken with a verifiable target proceeds", state: RepairLinkBroken,
+			m: Entry{RepairSafe: true}, want: ""},
+		{name: "destination-missing with a verifiable target proceeds", state: RepairDestMissing,
+			m: Entry{RepairSafe: true}, want: ""},
+		{name: "link-broken without a verifiable target is refused", state: RepairLinkBroken,
+			m: Entry{RepairSafe: false}, want: "the relink target cannot be verified from this state"},
+		{name: "destination-missing without a verifiable target is refused", state: RepairDestMissing,
+			m: Entry{RepairSafe: false}, want: "the relink target cannot be verified from this state"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := RepairRefusal(tt.state, tt.m); got != tt.want {
+				t.Fatalf("RepairRefusal(%q, RepairSafe=%v) = %q, want %q",
+					tt.state, tt.m.RepairSafe, got, tt.want)
+			}
+		})
+	}
+
+	// The same refusals fall out of real on-disk fixtures, classified the
+	// way the TUI's transaction classifies: Evaluate + RepairStateOf.
+	root := t.TempDir()
+	mount := filepath.Join(root, "TestDisk")
+	vols := []disks.Volume{{UUID: diskUUID, Name: "TestDisk", MountPoint: mount}}
+
+	mkEntry := func(t *testing.T, name string) *registry.Entry {
+		t.Helper()
+		return &registry.Entry{ID: "E-" + name, Source: filepath.Join(root, name),
+			ExternalPath: filepath.Join(mount, "extmover", name), DiskUUID: diskUUID}
+	}
+
+	healthy := mkEntry(t, "healthy")
+	mustWrite(t, healthy.ExternalPath, "data")
+	mustSymlink(t, healthy.ExternalPath, healthy.Source)
+
+	offline := mkEntry(t, "offline")
+	mustSymlink(t, offline.ExternalPath, offline.Source) // copy never created, disk unmounted
+	// A recorded disk that is not among the mounted volumes: only then is
+	// the entry offline rather than destination-missing.
+	offline.DiskUUID = "V-GONE"
+
+	lb := mkEntry(t, "linkbroken")
+	mustWrite(t, lb.ExternalPath, "data") // source missing entirely
+
+	ambig := mkEntry(t, "ambiguous")
+	mustWrite(t, ambig.ExternalPath, "data")
+	mustWrite(t, filepath.Join(ambig.Source, "inner.txt"), "real dir")
+
+	for _, tt := range []struct {
+		name string
+		e    *registry.Entry
+		want string
+	}{
+		{"healthy fixture", healthy, "nothing to relink"},
+		{"offline fixture", offline, "the recorded disk is not mounted, so the relink target cannot be verified"},
+		{"link-broken fixture", lb, ""},
+		{"ambiguous fixture", ambig, "two candidate copies; resolve manually"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := Evaluate(tt.e, vols)
+			if got := RepairRefusal(RepairStateOf(tt.e, m), m); got != tt.want {
+				t.Fatalf("fixture refusal = %q (status %q), want %q", got, m.Status, tt.want)
+			}
+		})
+	}
+}
+
+// TestBuildRepairPlanEntryMatchesBulkPlan pins the single-entry preview
+// helper to exactly the read model the bulk plan reports for the same
+// entry, so the TUI's selected-entry preview cannot drift from
+// `repair --plan`.
+func TestBuildRepairPlanEntryMatchesBulkPlan(t *testing.T) {
+	root := t.TempDir()
+	mount := filepath.Join(root, "TestDisk")
+	vols := []disks.Volume{{UUID: diskUUID, Name: "TestDisk", MountPoint: mount}}
+
+	mkEntry := func(t *testing.T, name string) *registry.Entry {
+		t.Helper()
+		return &registry.Entry{ID: "E-" + name, Source: filepath.Join(root, name),
+			ExternalPath: filepath.Join(mount, "extmover", name), DiskUUID: diskUUID}
+	}
+	healthy := mkEntry(t, "healthy")
+	mustWrite(t, healthy.ExternalPath, "data")
+	mustSymlink(t, healthy.ExternalPath, healthy.Source)
+	lb := mkEntry(t, "linkbroken")
+	mustWrite(t, lb.ExternalPath, "data")
+
+	reg := &registry.Registry{Entries: []*registry.Entry{healthy, lb}}
+	bulk := BuildRepairPlan(reg, vols, nil)
+	for i, e := range reg.Entries {
+		single := BuildRepairPlanEntry(e, vols, nil)
+		if !reflect.DeepEqual(single, bulk[i]) {
+			t.Fatalf("single-entry preview for %s differs from the bulk plan:\n%+v\n%+v", e.ID, single, bulk[i])
+		}
+	}
+}

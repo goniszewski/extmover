@@ -15,7 +15,6 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"extmover/internal/disks"
-	"extmover/internal/mover"
 	"extmover/internal/registry"
 	"extmover/internal/status"
 )
@@ -245,16 +244,9 @@ func (m listModel) update(msg tea.Msg) (listModel, tea.Cmd) {
 		case key.Matches(msg, keys.Repair):
 			if e := m.selectedEntry(); e != nil {
 				entry := e
-				return m, func() tea.Msg {
-					repaired, err := doRepair(entry)
-					msg := repairDoneMsg{err: err}
-					if repaired != nil {
-						msg.entryID = repaired.ID
-						msg.source = repaired.Source
-						msg.externalPath = repaired.ExternalPath
-					}
-					return msg
-				}
+				// f opens the read-only repair preview; only an explicit
+				// confirm on that screen relinks (see repair.go).
+				return m, repairPreviewCmd(entry)
 			}
 		case key.Matches(msg, keys.RevealSource):
 			return m, runActionCmd(actRevealSource, m.selectedEntry())
@@ -356,36 +348,6 @@ func humanAge(t time.Time) string {
 	default:
 		return t.Format("2006-01-02")
 	}
-}
-
-func doRepair(e *registry.Entry) (*registry.Entry, error) {
-	// The whole repair is one transaction: mover.Repair rewrites the entry's
-	// external path in place and the mutated registry is persisted under the
-	// same lock, so a concurrent writer cannot undo the repair.
-	var repaired *registry.Entry
-	_, err := registry.Mutate(func(r *registry.Registry) error {
-		cur := r.FindByID(e.ID)
-		if cur == nil {
-			return fmt.Errorf("entry no longer in registry: %s", e.Source)
-		}
-		vols, _ := disks.ListExternal()
-		var mountPoint string
-		for _, v := range vols {
-			if v.UUID == cur.DiskUUID {
-				mountPoint = v.MountPoint
-				break
-			}
-		}
-		if err := mover.Repair(cur, mountPoint); err != nil {
-			return err
-		}
-		// Repair may re-point the entry at a remounted volume's path; capture
-		// the entry as it stands after the transaction persisted so the
-		// journal records the link's live destination.
-		repaired = cur
-		return nil
-	})
-	return repaired, err
 }
 
 func shortenVolPath(p string) string {
