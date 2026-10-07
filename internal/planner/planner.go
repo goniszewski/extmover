@@ -79,26 +79,42 @@ func homeDenylist() (exact []string, prefixed []string) {
 
 // DenyReason reports which denylist entry matches path, or "" when none
 // does. System namespaces and the container plumbing match by exact path or
-// prefix; ~/Library itself only by exact path.
+// prefix; ~/Library itself only by exact path. Comparisons ignore letter
+// case: the default macOS volume resolves /system to the real /System, so
+// a case-spelled path must not slip past the denylist, and the canonical
+// entry spelling is what gets reported. On a case-sensitive volume the
+// fold can over-deny a genuine sibling that differs only by case — the
+// accepted conservative trade-off.
 func DenyReason(path string) string {
 	clean := filepath.Clean(path)
 	libraryExact, libraryPrefixed := homeDenylist()
 	for _, entry := range libraryExact {
-		if clean == entry {
+		if strings.EqualFold(clean, entry) {
 			return entry
 		}
 	}
 	for _, entry := range append([]string{}, systemDenylist...) {
-		if clean == entry || strings.HasPrefix(clean, entry+string(filepath.Separator)) {
+		if matchesDenyEntry(clean, entry) {
 			return entry
 		}
 	}
 	for _, entry := range libraryPrefixed {
-		if clean == entry || strings.HasPrefix(clean, entry+string(filepath.Separator)) {
+		if matchesDenyEntry(clean, entry) {
 			return entry
 		}
 	}
 	return ""
+}
+
+// matchesDenyEntry reports whether path is the denylist entry itself or
+// lies beneath it, compared without letter case.
+func matchesDenyEntry(path, entry string) bool {
+	if strings.EqualFold(path, entry) {
+		return true
+	}
+	return len(path) > len(entry) &&
+		path[len(entry)] == filepath.Separator &&
+		strings.EqualFold(path[:len(entry)], entry)
 }
 
 // Exclusion is a path the scan refused to offer as a candidate.
