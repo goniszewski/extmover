@@ -19,6 +19,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"extmover/internal/disks"
 	"extmover/internal/journal"
 	"extmover/internal/registry"
 	"extmover/internal/status"
@@ -478,6 +479,246 @@ func TestTUIRepairPreviewSmallLayoutTruncatesPaths(t *testing.T) {
 		if w := lipgloss.Width(line); w > 40 {
 			t.Fatalf("preview line exceeds the 40-cell width (%d): %q", w, line)
 		}
+	}
+}
+
+// remountWorld is a stale-record fixture's synthetic volume world: the
+// recorded external path sits under a /Volumes name that is not mounted and
+// is never created (it exists only as link text and registry data), while
+// the payload lives under owned temp mount points that only the injected
+// volume lister reports.
+type remountWorld struct {
+	fixture        repairFixture
+	recorded       string
+	mountA, mountB string
+	volumeUUID     string
+}
+
+// newRemountFixture builds that world: the same payload at both mount
+// points (a remount re-names the volume, it does not move bytes) and a
+// source link whose text still matches the stale recorded path, so the
+// entry classifies destination-missing — relinkable — never ambiguous.
+func newRemountFixture(t *testing.T) (f repairFixture, w remountWorld) {
+	t.Helper()
+	f = newRepairFixture(t) // temp HOME pinning registry and journal
+	w = remountWorld{
+		fixture:    f,
+		recorded:   filepath.Join("/Volumes", "extmover-tui-remount-fixture", "extmover", "Assets"),
+		mountA:     filepath.Join(f.home, "remount-a"),
+		mountB:     filepath.Join(f.home, "remount-b"),
+		volumeUUID: "V-TUI-REMOUNT-FIXTURE",
+	}
+	for _, mp := range []string{w.mountA, w.mountB} {
+		p := filepath.Join(mp, "extmover", "Assets")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(f.payload), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(w.recorded, f.source); err != nil {
+		t.Fatal(err)
+	}
+	return f, w
+}
+
+// useVolumeWorld installs world as the volume list every repair code path
+// sees, restoring the real lister when the test finishes. world is read on
+// every call, so a test remounts or unmounts by flipping the mount point it
+// captures.
+func useVolumeWorld(t *testing.T, world func() []disks.Volume) {
+	t.Helper()
+	orig := listExternalVolumes
+	listExternalVolumes = func() ([]disks.Volume, error) { return world(), nil }
+	t.Cleanup(func() { listExternalVolumes = orig })
+}
+
+// volumeAt reports the fixture's volume mounted at mp; an empty mount point
+// is the volume unmounted.
+func (w remountWorld) volumeAt(mp string) []disks.Volume {
+	if mp == "" {
+		return nil
+	}
+	return []disks.Volume{{UUID: w.volumeUUID, Name: "remount-fixture", MountPoint: mp}}
+}
+
+// pointAtStaleVolume rewrites the persisted entry into the stale-record
+// shape a remount leaves behind: the external path recorded under the old
+// /Volumes name and the fixture volume's UUID.
+func pointAtStaleVolume(t *testing.T, entry *registry.Entry, w remountWorld) {
+	t.Helper()
+	if _, err := registry.Mutate(func(r *registry.Registry) error {
+		cur := r.FindByID(entry.ID)
+		cur.ExternalPath = w.recorded
+		cur.DiskUUID = w.volumeUUID
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestTUIApplyRepairRelinksToRemountedVolume pins the fresh volume list in
+// the confirm transaction: the preview sees the volume at remount-a, the
+// disk remounts under remount-b before the operator confirms, and the
+// relink lands on the fresh path — which the registry persists too.
+func TestTUIApplyRepairRelinksToRemountedVolume(t *testing.T) {
+	f, w := newRemountFixture(t)
+	entry := f.register(t)
+	pointAtStaleVolume(t, entry, w)
+
+	mounted := w.mountA
+	useVolumeWorld(t, func() []disks.Volume { return w.volumeAt(mounted) })
+
+	a, _ := repairApp(t, f)
+	msg := openRepairPreview(t, a)
+	if msg.err != nil {
+		t.Fatalf("preview: %v", msg.err)
+	}
+	if msg.plan.State != status.RepairDestMissing {
+		t.Fatalf("preview state = %q, want %q", msg.plan.State, status.RepairDestMissing)
+	}
+	relink, ok := recreateLinkAction(msg.plan)
+	if !ok || !relink.Available {
+		t.Fatalf("preview must offer the relink: %+v", relink)
+	}
+	if want := filepath.Join(w.mountA, "extmover", "Assets"); relink.Paths[1] != want {
+		t.Fatalf("preview relink target = %q, want %q", relink.Paths[1], want)
+	}
+
+	// The remount happens after the preview: same volume UUID, new mount
+	// point.
+	mounted = w.mountB
+
+	repaired, err := applyRepair(entry)
+	if err != nil {
+		t.Fatalf("remounted repair: %v", err)
+	}
+	fresh := filepath.Join(w.mountB, "extmover", "Assets")
+	if repaired.ExternalPath != fresh {
+		t.Fatalf("repaired record = %q, want the fresh path %q", repaired.ExternalPath, fresh)
+	}
+	if target, err := os.Readlink(f.source); err != nil || target != fresh {
+		t.Fatalf("relinked link = %q %v, want the fresh path %q", target, err, fresh)
+	}
+	if got, err := os.ReadFile(fresh); err != nil || string(got) != f.payload {
+		t.Fatalf("payload unreadable at the fresh path: %q %v", got, err)
+	}
+	if reg, _ := registry.Load(); reg.FindByID(entry.ID).ExternalPath != fresh {
+		t.Fatalf("registry kept a stale path: %+v", reg.FindByID(entry.ID))
+	}
+}
+
+// TestTUIRepairUnmountBeforeConfirmIsRefused pins the fresh guard's unmount
+// barrier: the preview saw a confirmable relink, but the volume unmounts
+// before enter — the in-transaction classification is offline, the refusal
+// is reported truthfully, and registry, journal, link and payload are all
+// exactly as the preview left them.
+func TestTUIRepairUnmountBeforeConfirmIsRefused(t *testing.T) {
+	f, w := newRemountFixture(t)
+	entry := f.register(t)
+	pointAtStaleVolume(t, entry, w)
+
+	mounted := w.mountA
+	useVolumeWorld(t, func() []disks.Volume { return w.volumeAt(mounted) })
+
+	a, _ := repairApp(t, f)
+	msg := openRepairPreview(t, a)
+	if msg.err != nil {
+		t.Fatalf("preview: %v", msg.err)
+	}
+	a.Update(msg)
+	if a.screen != screenRepair {
+		t.Fatalf("screen = %v, want the repair preview", a.screen)
+	}
+
+	// The volume unmounts between preview and confirm.
+	mounted = ""
+
+	_, cmd := a.Update(enterKey())
+	if cmd == nil {
+		t.Fatal("enter on the confirmable preview must attempt the repair")
+	}
+	done, ok := cmd().(repairDoneMsg)
+	if !ok {
+		t.Fatalf("confirm must complete, got %T", cmd())
+	}
+	if done.err == nil {
+		t.Fatal("the unmounted repair must be refused")
+	}
+	if !strings.Contains(done.err.Error(), "offline") {
+		t.Fatalf("refusal = %v, want the classified offline refusal", done.err)
+	}
+	a.Update(done)
+	if a.status == "Repaired" {
+		t.Fatal("a refused repair must not report Repaired")
+	}
+	if a.errMsg == "" {
+		t.Fatal("the refusal must be reported in the footer")
+	}
+	if recs := loadJournal(t); len(recs) != 0 {
+		t.Fatalf("refused repair journaled %+v", recs)
+	}
+	if reg, _ := registry.Load(); reg.FindByID(entry.ID).ExternalPath != w.recorded {
+		t.Fatalf("refused repair changed the registry: %+v", reg.FindByID(entry.ID))
+	}
+	if target, err := os.Readlink(f.source); err != nil || target != w.recorded {
+		t.Fatalf("refused repair changed the source link: %q %v", target, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(w.mountA, "extmover", "Assets")); err != nil || string(got) != f.payload {
+		t.Fatalf("payload changed: %q %v", got, err)
+	}
+}
+
+// TestTUIRepairRemountedConfirmJournalsFreshPathOnce drives the full
+// confirmed repair across a remount: the relink follows the fresh mount
+// point, the journal carries that fresh path, and it carries it in exactly
+// one record — appended only after the registry persisted.
+func TestTUIRepairRemountedConfirmJournalsFreshPathOnce(t *testing.T) {
+	f, w := newRemountFixture(t)
+	entry := f.register(t)
+	pointAtStaleVolume(t, entry, w)
+
+	mounted := w.mountA
+	useVolumeWorld(t, func() []disks.Volume { return w.volumeAt(mounted) })
+
+	a, _ := repairApp(t, f)
+	a.Update(openRepairPreview(t, a))
+	if a.screen != screenRepair {
+		t.Fatalf("screen = %v, want the repair preview", a.screen)
+	}
+	mounted = w.mountB // remount before the operator confirms
+
+	_, cmd := a.Update(enterKey())
+	if cmd == nil {
+		t.Fatal("enter on a confirmable preview must start the repair")
+	}
+	if !a.busy() {
+		t.Fatal("the confirmed repair must hold the busy guard until it completes")
+	}
+	done, ok := cmd().(repairDoneMsg)
+	if !ok {
+		t.Fatalf("confirm must complete the repair, got %T", cmd())
+	}
+	if done.err != nil {
+		t.Fatalf("repair: %v", done.err)
+	}
+	a.Update(done)
+	if a.status != "Repaired" {
+		t.Fatalf("status = %q, want Repaired", a.status)
+	}
+
+	fresh := filepath.Join(w.mountB, "extmover", "Assets")
+	recs := loadJournal(t)
+	if len(recs) != 1 {
+		t.Fatalf("remounted repair journaled %d records, want 1: %+v", len(recs), recs)
+	}
+	if recs[0].Event != journal.Repair || recs[0].EntryID != entry.ID ||
+		recs[0].Source != f.source || recs[0].ExternalPath != fresh {
+		t.Fatalf("repair record = %+v, want entry %s at the fresh path %q", recs[0], entry.ID, fresh)
+	}
+	if target, err := os.Readlink(f.source); err != nil || target != fresh {
+		t.Fatalf("relinked link = %q %v, want the fresh path %q", target, err, fresh)
 	}
 }
 

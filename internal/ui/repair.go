@@ -24,6 +24,14 @@ import (
 	"extmover/internal/status"
 )
 
+// listExternalVolumes is the volume world both the preview and the
+// in-transaction fresh guard consult — one seam, so a remount or unmount
+// between preview and confirm is classified at confirm time from the same
+// live list the preview used, never from the preview's snapshot. A package
+// var so tests can inject a synthetic volume list without touching
+// /Volumes; production always sees disks.ListExternal.
+var listExternalVolumes = disks.ListExternal
+
 type repairStep int
 
 const (
@@ -69,7 +77,7 @@ func repairPreviewCmd(entry *registry.Entry) tea.Cmd {
 		if cur == nil {
 			return startRepairMsg{entry: entry, err: fmt.Errorf("entry no longer in registry: %s", entry.Source)}
 		}
-		vols, _ := disks.ListExternal()
+		vols, _ := listExternalVolumes()
 		recs, _ := journal.Load()
 		return startRepairMsg{entry: cur, plan: status.BuildRepairPlanEntry(cur, vols, recs)}
 	}
@@ -195,7 +203,7 @@ func applyRepair(e *registry.Entry) (*registry.Entry, error) {
 		if cur == nil {
 			return fmt.Errorf("entry no longer in registry: %s", e.Source)
 		}
-		vols, _ := disks.ListExternal()
+		vols, _ := listExternalVolumes()
 		m := status.Evaluate(cur, vols)
 		state := status.RepairStateOf(cur, m)
 		if reason := status.RepairRefusal(state, m); reason != "" {
