@@ -238,9 +238,16 @@ func Scan(ctx context.Context, roots []string, opts Options) (Result, error) {
 	}
 
 	// Deduplicate root arguments so the same path is never reported twice.
+	// Blank and whitespace-only roots are refused first: they would resolve
+	// to the working directory and scan an unintended tree (the plan verb
+	// passes argv roots through verbatim), and an explicit "." stays
+	// honored.
 	seen := map[string]bool{}
 	cleaned := make([]string, 0, len(roots))
 	for _, r := range roots {
+		if strings.TrimSpace(r) == "" {
+			continue // blank root: Abs("") would silently scan the working directory
+		}
 		abs, err := filepath.Abs(r)
 		if err != nil {
 			abs = filepath.Clean(r)
