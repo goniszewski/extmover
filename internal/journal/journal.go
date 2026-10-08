@@ -154,7 +154,10 @@ func lockJournalFlock(lockPath string) (func(), error) {
 // Load reads every well-formed record, oldest first. A missing journal is
 // empty history, not an error. Lines that do not parse — for example a
 // final line truncated by a crash mid-append — are skipped rather than
-// fatal: one damaged line must not hide the rest of the history.
+// fatal: one damaged line must not hide the rest of the history. So is a
+// line that parses as JSON but is not a record: any JSON value decodes
+// into a zero Record without error, so a record is recognized by its
+// non-empty Event, which every Append-written line carries.
 func Load() ([]Record, error) {
 	return loadPath(Path())
 }
@@ -181,6 +184,12 @@ var loadPath = func(path string) ([]Record, error) {
 		}
 		var rec Record
 		if err := json.Unmarshal(line, &rec); err != nil {
+			continue
+		}
+		// Any JSON value unmarshals into a zero Record without error, so
+		// a record is a line that carries an event kind — every Append
+		// writes one.
+		if rec.Event == "" {
 			continue
 		}
 		recs = append(recs, rec)
