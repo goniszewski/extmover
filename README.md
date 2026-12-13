@@ -68,6 +68,8 @@ extmover repair <src>                   # re-link to current mount point
 extmover import [<root>...]             # scan roots for unregistered symlinks
 extmover disks [--json]                 # list mounted externals
 extmover doctor                         # validate all entries
+extmover recover [--json]               # inspect transaction records
+extmover recover --apply <id>           # reconcile one unambiguous transaction
 extmover service install|uninstall      # manage Finder Quick Action
 ```
 
@@ -80,7 +82,8 @@ of anything important. Quit any application that writes to the source.
 
 Move and restore copy into private staging and compare per-path SHA-256,
 file types and sizes, symlink targets, mode, owner/group, modification
-time and hard-link topology. They re-read the source before committing.
+time, readable extended attributes and hard-link topology. They re-read
+the source before committing.
 The original is retained after move in a sibling `.extmover-original-…`
 directory (reported by the CLI and registry); restore retains the
 external copy. The `--keep` flag remains accepted for compatibility.
@@ -88,10 +91,12 @@ This branch does not yet reclaim the source's disk space automatically.
 Directories left by a failed operation may contain partial or verified
 copies; inspect before retrying or removing them.
 
-On macOS this branch uses Apple's `ditto` for files and directories.
-Passing the manifest does not prove ACL, extended attribute, resource fork,
-Finder metadata, sparse allocation or signed-app compatibility. Those
-claims require native filesystem tests. A symlink is not a backup.
+On macOS this branch uses Apple's `ditto` for files and directories and
+limits new moves to APFS. It refuses protected paths, selected app-managed
+locations, relative links escaping the tree and conflicting destinations.
+The manifest checks readable xattr bytes, but does not prove ACL, resource
+fork, Finder metadata, sparse allocation or signed-app compatibility on
+native macOS. A symlink is not a backup.
 See [the safe-core plan](docs/safe-core.md) for what remains.
 
 The registry stores the source path, external path, disk UUID, disk name, size, and move timestamp. Disk UUID is used by `repair` to re-link correctly when a volume remounts under a different path (e.g. macOS appends "1" to avoid name collisions).
@@ -104,7 +109,19 @@ The registry stores the source path, external path, disk UUID, disk name, size, 
 ~/Library/Application Support/extmover/registry.json
 ```
 
-Writes are atomic (temp file + `os.Rename`).
+CLI and TUI move/restore operations serialize cooperating writers, sync
+staging and write an operation record before exchanging paths. Registry
+writes use a unique temp file, file sync, atomic rename and directory
+sync. Records are under `transactions/` alongside the registry. This is
+not a guarantee against drive/controller power loss.
+
+After interruption, close the app using the files and reconnect the
+expected volume at the original mount point. Run `extmover recover` to
+see the transaction ID and paths. `recover --apply ID` either reconciles
+a completed exchange or records that the original was not exchanged.
+It never deletes copies or resumes copying automatically. If evidence
+does not match, keep both copies and inspect the paths and journal before
+attempting manual repair. Do not edit the registry to bypass recovery.
 
 ---
 

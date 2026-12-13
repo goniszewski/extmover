@@ -80,3 +80,63 @@ ExtMover already has CLI/TUI, a readable local registry, and link import.
 The gap to close first is verified recovery. Differentiate next with
 auditable diagnostics, reproducible profiles and documented, testable
 guarantees instead of app updating, uninstall cleanup, or a backup engine.
+
+## Increment implemented on dot/extmover-improvements
+
+- Existing CLI/TUI entry points now share a managed move/restore
+  coordinator. No new dependency beyond promoting existing x/sys use.
+- Match SHA-256, path/key count, file type and size, literal symlink
+  targets, hard-link topology, mode, owner/group, modification time,
+  Darwin stat flags and readable xattr bytes. Refuse out-of-tree relative
+  links, in-tree relative cycles, and external hard-link relationships.
+  File flags and xattrs that deliberately change on copy may cause a
+  safe refusal. Application bundles and sandbox/system data are not
+  supported for new moves. New macOS moves only attempt APFS.
+- Atomic exclusive destination rename and path exchange on the same
+  filesystem; no deterministic names or overwrite of a competing
+  destination. All originals stay on disk. This intentionally does
+  **not** make space available until a future, explicitly qualified
+  cleanup. Keep-copy flags remain accepted. Compare file trees only
+  while applications are stopped; no snapshot or protection from
+  arbitrary processes concurrently replacing ancestors.
+- A global non-blocking writer lock protects this version's state
+  operations. Move/restore persist copying, verifying and committing
+  checkpoints, then sync directory entries, update the registry and
+  write completion. Recovery never discards data. It requires the
+  original volume mount and conservative inode/device matches. Device
+  numbers can change after reboot or remount, so the inspector may
+  require manual recovery even if the data is intact. No automatic
+  rollback after an ambiguous commit. Repair is guarded and serialized
+  but doesn't yet have independent journal phases.
+- Ctrl-C (CLI) and Esc (TUI) request cancellation before commit.
+  A cancellation during/after the exchange is recovered via the journal,
+  not by forcibly deleting or undoing files.
+- Finder uses the same CLI and stops on a failed move, rather than
+  reporting success for a partial selection.
+
+### Native qualification still required
+
+Run `make build` then `bash scripts/test-macos-volume.sh ./bin/extmover`
+on a Mac using a disposable image. This script tries one APFS round trip
+and checks named resource fork, an xattr, ACL, permission, symlink and
+hard-link behavior. A refused operation is a useful failure, not a pass.
+The script does not use a real drive or real user files.
+
+| Area | Current evidence | Remaining gate |
+| --- | --- | --- |
+| SHA-256 and source re-check | Synthetic portable tests | Native ditto on active, large and sparse files |
+| Symlink/hard-link/xattr | Linux fixture; native script prepared | APFS variants, relative/absolute and normalization cases |
+| Resource fork and FinderInfo | Readable xattrs compared by engine | Native resource fork and FinderInfo values, absent/discarded cases |
+| ACL, owner/group, flags, mtime | Basic stat comparison; ACL not asserted separately | Native ACL ordering, managed/user ownership and permission failures |
+| Sparse/compression behavior | Content only; conservative logical free-space check | Native allocation preservation or refusal |
+| Filesystems | APFS allowed for native moves; no parity claim | case-sensitive/insensitive, Unicode collisions, HFS+/exFAT refusal, readonly mounts |
+| Bundles | Explicitly not qualified for new moves | Signed bundle and app-update fixtures in a later milestone |
+| Recovery | Process-exit fixtures, corruption and idempotence | Unplug, remount, restart, real power-loss durability; review macOS sync behavior |
+| Backups | Copies retained; no coverage claim | Evaluate Time Machine exclusion in separate opt-in check |
+
+Remaining P0: run the native matrix; inject failures immediately before
+and after each registry/journal rename and actual disconnection; capture
+stronger volume and file identity across reboot; define explicit,
+separately approved cleanup and backup-coverage behavior. Consider
+configurable verification **only** after a safe default is validated.
+Do not start P1 or release this branch as production-ready.
