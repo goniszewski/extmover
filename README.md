@@ -75,9 +75,24 @@ extmover service install|uninstall      # manage Finder Quick Action
 
 ## How it works
 
-`move` copies the source to the external disk with `rsync -aH` (directories) or `ditto` (files), verifies the size matches within 1%, renames the original to a `.pre-symlink-backup`, creates the symlink, then removes the backup. Any failure between rename and symlink creation rolls back automatically.
+**Safety-core work in progress.** Use disposable test data, not your only copy
+of anything important. Quit any application that writes to the source.
 
-`restore` copies the external copy back via `rsync`, verifies size, swaps the symlink for the restored directory, and (unless `--keep`) removes the external copy.
+Move and restore copy into private staging and compare per-path SHA-256,
+file types and sizes, symlink targets, mode, owner/group, modification
+time and hard-link topology. They re-read the source before committing.
+The original is retained after move in a sibling `.extmover-original-…`
+directory (reported by the CLI and registry); restore retains the
+external copy. The `--keep` flag remains accepted for compatibility.
+This branch does not yet reclaim the source's disk space automatically.
+Directories left by a failed operation may contain partial or verified
+copies; inspect before retrying or removing them.
+
+On macOS this branch uses Apple's `ditto` for files and directories.
+Passing the manifest does not prove ACL, extended attribute, resource fork,
+Finder metadata, sparse allocation or signed-app compatibility. Those
+claims require native filesystem tests. A symlink is not a backup.
+See [the safe-core plan](docs/safe-core.md) for what remains.
 
 The registry stores the source path, external path, disk UUID, disk name, size, and move timestamp. Disk UUID is used by `repair` to re-link correctly when a volume remounts under a different path (e.g. macOS appends "1" to avoid name collisions).
 

@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -143,7 +146,10 @@ func cmdMove(args []string) {
 	dst := filepath.Join(vol.MountPoint, "extmover", filepath.Base(abs))
 	fmt.Printf("Moving %s → %s\n", abs, dst)
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	entry, err := mover.Move(mover.MoveOptions{
+		Context:     ctx,
 		Source:      abs,
 		Destination: dst,
 		DiskUUID:    vol.UUID,
@@ -156,7 +162,7 @@ func cmdMove(args []string) {
 	die(err)
 	reg.Add(entry)
 	die(registry.Save(reg))
-	fmt.Println("Done. Registry updated.")
+	fmt.Printf("Done. Registry updated. Original retained at %q.\n", entry.RecoveryPath)
 }
 
 func cmdRestore(args []string) {
@@ -176,14 +182,17 @@ func cmdRestore(args []string) {
 	if e == nil {
 		die(fmt.Errorf("no registry entry for %s", abs))
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	die(mover.Restore(mover.RestoreOptions{
+		Context:    ctx,
 		Entry:      e,
 		KeepCopy:   *keep,
 		ProgressFn: func(line string) { fmt.Println(line) },
 	}))
 	reg.Remove(e.ID)
 	die(registry.Save(reg))
-	fmt.Println("Restored.")
+	fmt.Printf("Restored. External copy retained at %q.\n", e.ExternalPath)
 }
 
 func cmdRepair(args []string) {

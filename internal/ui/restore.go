@@ -19,12 +19,11 @@ const (
 )
 
 type restoreModel struct {
-	entry    *registry.Entry
-	keepCopy bool
-	step     restoreStep
-	spinner  spinner.Model
-	logs     []string
-	err      string
+	entry   *registry.Entry
+	step    restoreStep
+	spinner spinner.Model
+	logs    []string
+	err     string
 }
 
 func newRestoreModel(entry *registry.Entry) restoreModel {
@@ -40,8 +39,6 @@ func (m restoreModel) update(msg tea.Msg) (restoreModel, tea.Cmd) {
 	case restoreStepConfirm:
 		if msg, ok := msg.(tea.KeyMsg); ok {
 			switch {
-			case key.Matches(msg, keys.Toggle):
-				m.keepCopy = !m.keepCopy
 			case key.Matches(msg, keys.Confirm):
 				m.step = restoreStepProgress
 				return m, tea.Batch(m.spinner.Tick, m.doRestore())
@@ -67,8 +64,7 @@ func (m restoreModel) doRestore() tea.Cmd {
 	entryID := m.entry.ID
 	return func() tea.Msg {
 		err := mover.Restore(mover.RestoreOptions{
-			Entry:    m.entry,
-			KeepCopy: m.keepCopy,
+			Entry: m.entry,
 			ProgressFn: func(line string) {
 				// fire-and-forget; main loop picks up via progressMsg if needed
 			},
@@ -90,12 +86,8 @@ func (m restoreModel) view() string {
 		b.WriteString("  " + styleKey.Render("External: ") + m.entry.ExternalPath + "\n")
 		b.WriteString("  " + styleKey.Render("Disk:     ") + m.entry.DiskName + "\n\n")
 
-		keepLabel := "no  (delete external copy)"
-		if m.keepCopy {
-			keepLabel = "yes (keep external copy)"
-		}
-		b.WriteString("  Keep external copy: " + styleAccent(keepLabel) + "\n")
-		b.WriteString("  " + styleHelp.Render("space to toggle • enter to restore • esc to cancel"))
+		b.WriteString("  The external copy will be retained.\n")
+		b.WriteString("  " + styleHelp.Render("enter to restore • esc to cancel"))
 
 	case restoreStepProgress:
 		b.WriteString("  " + m.spinner.View() + " Restoring…\n\n")

@@ -72,7 +72,7 @@ func (m *disksPanelModel) refresh() {
 		}
 		usedPct := 0
 		if v.TotalBytes > 0 {
-			usedPct = int((v.TotalBytes-v.FreeBytes)*100/v.TotalBytes)
+			usedPct = int((v.TotalBytes - v.FreeBytes) * 100 / v.TotalBytes)
 		}
 		rows[i] = table.Row{
 			v.Name,

@@ -148,7 +148,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.errMsg = err.Error()
 			}
 			a.list.setEntries(a.reg, a.vols)
-			a.status = fmt.Sprintf("Moved: %s", msg.entry.Source)
+			a.status = fmt.Sprintf("Moved; original retained at %s", msg.entry.RecoveryPath)
 		}
 		return a, nil
 
@@ -162,7 +162,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.errMsg = err.Error()
 			}
 			a.list.setEntries(a.reg, a.vols)
-			a.status = "Restored successfully"
+			a.status = "Restored; external copy retained"
 		}
 		return a, nil
 
@@ -294,4 +294,3 @@ func helpView() string {
   q        Quit
 `
 }
-

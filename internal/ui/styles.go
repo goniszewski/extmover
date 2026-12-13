@@ -39,8 +39,8 @@ var (
 	styleKey = lipgloss.NewStyle().Foreground(colorAccent)
 	styleVal = lipgloss.NewStyle().Foreground(colorText)
 
-	styleError    = lipgloss.NewStyle().Foreground(colorErr)
-	styleOK       = lipgloss.NewStyle().Foreground(colorOK)
+	styleError     = lipgloss.NewStyle().Foreground(colorErr)
+	styleOK        = lipgloss.NewStyle().Foreground(colorOK)
 	lipglossAccent = lipgloss.NewStyle().Foreground(colorAccent)
 )
 

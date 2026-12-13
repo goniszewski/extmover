@@ -13,6 +13,7 @@ import (
 const currentVersion = 1
 
 type Entry struct {
+	RecoveryPath string    `json:"recovery_path,omitempty"`
 	ID           string    `json:"id"`
 	Source       string    `json:"source"`
 	ExternalPath string    `json:"external_path"`
