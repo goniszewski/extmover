@@ -1,5 +1,5 @@
 // Package verify checks the contents and basic stat metadata of a copy.
-// It does not assert ACL, extended attribute, or sparse-block fidelity.
+// It does not assert ACL or sparse-block fidelity on macOS.
 package verify
 
 import (
@@ -8,20 +8,23 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
 
 type record struct {
-	Mode      fs.FileMode
-	Size      int64
-	Modified  time.Time
-	UID, GID  uint32
-	Digest    [sha256.Size]byte
-	Target    string
-	LinkGroup string
+	Mode            fs.FileMode
+	Size            int64
+	Modified        time.Time
+	UID, GID, Flags uint32
+	Digest          [sha256.Size]byte
+	Target          string
+	LinkGroup       string
+	Attributes      map[string][sha256.Size]byte
 }
 
 type Manifest struct {
@@ -60,7 +63,7 @@ func Read(ctx context.Context, root string, progress func(string)) (*Manifest, e
 		if !ok {
 			return fmt.Errorf("%q: platform stat unavailable", rel)
 		}
-		rec := record{Mode: fi.Mode(), Modified: fi.ModTime().UTC(), UID: st.Uid, GID: st.Gid}
+		rec := record{Mode: fi.Mode(), Modified: fi.ModTime().UTC(), UID: st.Uid, GID: st.Gid, Flags: flags(st)}
 		switch {
 		case fi.Mode().IsRegular():
 			rec.Size = fi.Size()
@@ -82,6 +85,10 @@ func Read(ctx context.Context, root string, progress func(string)) (*Manifest, e
 		default:
 			return fmt.Errorf("%q: unsupported file type %v", rel, fi.Mode().Type())
 		}
+		if err != nil {
+			return fmt.Errorf("%q: %w", rel, err)
+		}
+		rec.Attributes, err = attributes(ctx, path)
 		if err != nil {
 			return fmt.Errorf("%q: %w", rel, err)
 		}
@@ -113,12 +120,14 @@ func Compare(want, got *Manifest, sameTree bool) error {
 		switch {
 		case !ok:
 			return fmt.Errorf("missing path %q", path)
-		case a.Mode != b.Mode || a.UID != b.UID || a.GID != b.GID || !a.Modified.Equal(b.Modified):
-			return fmt.Errorf("mode, ownership or modification time differs at %q", path)
+		case a.Mode != b.Mode || a.UID != b.UID || a.GID != b.GID || a.Flags != b.Flags || !a.Modified.Equal(b.Modified):
+			return fmt.Errorf("mode, ownership, file flags or modification time differs at %q", path)
 		case a.Size != b.Size || a.Digest != b.Digest:
 			return fmt.Errorf("size or SHA-256 differs at %q", path)
 		case a.Target != b.Target:
 			return fmt.Errorf("symlink target differs at %q", path)
+		case !maps.Equal(a.Attributes, b.Attributes):
+			return fmt.Errorf("extended attributes differ at %q", path)
 		case a.LinkGroup != b.LinkGroup:
 			return fmt.Errorf("hard-link topology differs at %q", path)
 		case sameTree && !sameInfo(want.infos[path], got.infos[path]):
@@ -135,7 +144,8 @@ func Compare(want, got *Manifest, sameTree bool) error {
 
 func sameInfo(a, b fs.FileInfo) bool {
 	return b != nil && os.SameFile(a, b) && a.Mode() == b.Mode() &&
-		a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+		a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) &&
+		changed(a.Sys().(*syscall.Stat_t)).Equal(changed(b.Sys().(*syscall.Stat_t)))
 }
 
 func digest(ctx context.Context, path string, expected fs.FileInfo) ([sha256.Size]byte, error) {
@@ -171,3 +181,50 @@ func (r contextReader) Read(p []byte) (int, error) {
 	}
 	return r.r.Read(p)
 }
+
+// ValidateLinks checks relative links in a tree without accessing external
+// files. Relative links that escape the relocation root would acquire a
+// new meaning on another volume. A 40-link cap also rejects in-tree cycles.
+func (m *Manifest) ValidateLinks() error {
+	for _, path := range m.order {
+		if m.entries[path].Mode&fs.ModeSymlink == 0 {
+			continue
+		}
+		var stack []string
+		pending := splitRelative(path)
+		follows := 0
+		for len(pending) > 0 {
+			part := pending[0]
+			pending = pending[1:]
+			switch part {
+			case "", ".":
+				continue
+			case "..":
+				if len(stack) == 0 {
+					return fmt.Errorf("%q: relative symlink escapes the relocation tree", path)
+				}
+				stack = stack[:len(stack)-1]
+			default:
+				stack = append(stack, part)
+				r, ok := m.entries[strings.Join(stack, string(filepath.Separator))]
+				if !ok || r.Mode&fs.ModeSymlink == 0 {
+					continue
+				}
+				if filepath.IsAbs(r.Target) {
+					// Absolute link semantics are unchanged by relocation.
+					pending = nil
+					continue
+				}
+				follows++
+				if follows > 40 {
+					return fmt.Errorf("%q: symlink cycle or chain exceeds 40 hops", path)
+				}
+				stack = stack[:len(stack)-1]
+				pending = append(splitRelative(r.Target), pending...)
+			}
+		}
+	}
+	return nil
+}
+
+func splitRelative(s string) []string { return strings.Split(s, string(filepath.Separator)) }

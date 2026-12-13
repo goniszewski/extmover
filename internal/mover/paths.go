@@ -52,7 +52,7 @@ func within(root, path string) bool {
 }
 
 func validatePaths(a, b string) error {
-	if a == b || within(a, b) || within(b, a) {
+	if a == b || within(a, b) || within(b, a) || ancestorIdentity(a, b) || ancestorIdentity(b, a) {
 		return fmt.Errorf("operation paths overlap: %q and %q", a, b)
 	}
 	for _, p := range []string{a, b} {
@@ -60,6 +60,47 @@ func validatePaths(a, b string) error {
 			if within(protected, p) {
 				return fmt.Errorf("protected location %q: choose a user-owned path", p)
 			}
+		}
+	}
+	return nil
+}
+
+// Detect case-folding and path aliases even when the textual paths differ.
+func ancestorIdentity(root, child string) bool {
+	fi, err := os.Lstat(root)
+	if err != nil {
+		return false
+	}
+	for {
+		if candidate, err := os.Lstat(child); err == nil && os.SameFile(fi, candidate) {
+			return true
+		}
+		next := filepath.Dir(child)
+		if next == child {
+			return false
+		}
+		child = next
+	}
+}
+
+func movePolicy(source string) error {
+	home, err := os.UserHomeDir()
+	if err == nil {
+		for _, name := range []string{"Containers", "Group Containers"} {
+			base := filepath.Join(home, "Library", name)
+			if within(base, source) || within(source, base) {
+				return fmt.Errorf("sandbox container data at %q is not qualified for relocation", source)
+			}
+		}
+	}
+	for _, base := range []string{"/Applications", "/Library"} {
+		if within(base, source) || within(source, base) {
+			return fmt.Errorf("application and system-managed locations are not qualified for new moves: %q", source)
+		}
+	}
+	for _, component := range strings.Split(source, string(filepath.Separator)) {
+		if strings.HasSuffix(strings.ToLower(component), ".app") {
+			return fmt.Errorf("application bundles are not qualified for new moves: %q", source)
 		}
 	}
 	return nil
@@ -84,6 +125,10 @@ func sameNode(path string, expected fs.FileInfo) error {
 }
 
 func expectedLink(path, expected string) (fs.FileInfo, error) {
+	return expectedLinkAt(path, path, expected)
+}
+
+func expectedLinkAt(path, originalLocation, expected string) (fs.FileInfo, error) {
 	link, err := os.Lstat(path)
 	if err != nil {
 		return nil, fmt.Errorf("inspect managed link: %w", err)
@@ -96,7 +141,7 @@ func expectedLink(path, expected string) (fs.FileInfo, error) {
 		return nil, fmt.Errorf("read managed link: %w", err)
 	}
 	if !filepath.IsAbs(target) {
-		target = filepath.Join(filepath.Dir(path), target)
+		target = filepath.Join(filepath.Dir(originalLocation), target)
 	}
 	if filepath.Clean(target) != expected {
 		return nil, fmt.Errorf("%q points to %q, not registered target %q; inspect before retrying", path, target, expected)

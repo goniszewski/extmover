@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/key"
@@ -109,23 +110,36 @@ func (m importModel) update(msg tea.Msg, reg *registry.Registry) (importModel, t
 					m.checked[m.cursor] = !m.checked[m.cursor]
 				}
 			case key.Matches(msg, keys.Confirm):
-				count := 0
+				selected := make([]scanner.Candidate, 0)
 				for i, c := range m.candidates {
-					if !m.checked[i] {
-						continue
+					if m.checked[i] {
+						selected = append(selected, c)
 					}
-					e := &registry.Entry{
-						Source:       c.Source,
-						ExternalPath: c.ExternalPath,
-						DiskUUID:     c.DiskUUID,
-						DiskName:     c.DiskName,
-						Imported:     true,
-					}
-					reg.Add(e)
-					count++
 				}
 				return m, func() tea.Msg {
-					return importCompleteMsg{count: count}
+					count := 0
+					_, err := registry.Update(func(latest *registry.Registry) error {
+						for _, c := range selected {
+							if latest.FindBySource(c.Source) != nil {
+								continue
+							}
+							target, err := os.Readlink(c.Source)
+							if err != nil {
+								return fmt.Errorf("candidate %q changed since scanning; retry import", c.Source)
+							}
+							if !filepath.IsAbs(target) {
+								target = filepath.Join(filepath.Dir(c.Source), target)
+							}
+							if filepath.Clean(target) != c.ExternalPath {
+								return fmt.Errorf("candidate %q changed target since scanning; retry import", c.Source)
+							}
+							latest.Add(&registry.Entry{Source: c.Source, ExternalPath: c.ExternalPath,
+								DiskUUID: c.DiskUUID, DiskName: c.DiskName, Imported: true})
+							count++
+						}
+						return nil
+					})
+					return importCompleteMsg{count: count, err: err}
 				}
 			}
 		}

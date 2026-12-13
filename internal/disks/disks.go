@@ -15,6 +15,7 @@ import (
 type Volume struct {
 	UUID       string
 	Name       string
+	Filesystem string
 	MountPoint string
 	FreeBytes  int64
 	TotalBytes int64
@@ -42,13 +43,14 @@ func ListExternal() ([]Volume, error) {
 		}
 		uuid := info["VolumeUUID"]
 		name := info["VolumeName"]
-		if uuid == "" {
+		if uuid == "" || info["MountPoint"] != mp {
 			continue // skip non-standard mounts
 		}
 		free, total := statfsSpace(mp)
 		vols = append(vols, Volume{
 			UUID:       uuid,
 			Name:       name,
+			Filesystem: info["FilesystemType"],
 			MountPoint: mp,
 			FreeBytes:  free,
 			TotalBytes: total,
@@ -113,7 +115,7 @@ func parsePlistDict(data []byte) (map[string]string, error) {
 			break
 		}
 		if err != nil {
-			return result, nil // partial result is fine for our use
+			return nil, fmt.Errorf("decode diskutil plist: %w", err)
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
@@ -159,7 +161,7 @@ func statfsSpace(path string) (free, total int64) {
 	if err := syscall.Statfs(path, &st); err != nil {
 		return 0, 0
 	}
-	free = int64(st.Bfree) * int64(st.Bsize)
+	free = int64(st.Bavail) * int64(st.Bsize)
 	total = int64(st.Blocks) * int64(st.Bsize)
 	return
 }

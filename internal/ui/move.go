@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,19 +39,23 @@ func (d diskItem) Description() string {
 func (d diskItem) FilterValue() string { return d.vol.Name }
 
 type moveModel struct {
-	step     moveStep
-	srcInput textinput.Model
-	diskList list.Model
-	vols     []disks.Volume
-	selVol   *disks.Volume
-	srcPath  string
-	dstPath  string
-	progress progress.Model
-	spinner  spinner.Model
-	logs     []string
-	err      string
-	width    int
-	height   int
+	parent         context.Context
+	ctx            context.Context
+	cancel         context.CancelFunc
+	reportProgress func(string)
+	step           moveStep
+	srcInput       textinput.Model
+	diskList       list.Model
+	vols           []disks.Volume
+	selVol         *disks.Volume
+	srcPath        string
+	dstPath        string
+	progress       progress.Model
+	spinner        spinner.Model
+	logs           []string
+	err            string
+	width          int
+	height         int
 }
 
 func newMoveModel(vols []disks.Volume, reg *registry.Registry) moveModel {
@@ -156,6 +161,10 @@ func (m moveModel) update(msg tea.Msg) (moveModel, tea.Cmd) {
 	case moveStepConfirm:
 		if msg, ok := msg.(tea.KeyMsg); ok && key.Matches(msg, keys.Confirm) {
 			m.step = moveStepProgress
+			if m.parent == nil {
+				m.parent = context.Background()
+			}
+			m.ctx, m.cancel = context.WithCancel(m.parent)
 			m.logs = nil
 			return m, tea.Batch(m.spinner.Tick, m.doMove())
 		}
@@ -178,15 +187,13 @@ func (m moveModel) update(msg tea.Msg) (moveModel, tea.Cmd) {
 
 func (m moveModel) doMove() tea.Cmd {
 	return func() tea.Msg {
-		var lines []string
-		entry, err := mover.Move(mover.MoveOptions{
+		entry, err := mover.MoveManaged(mover.MoveOptions{
+			Context:     m.ctx,
+			ProgressFn:  m.reportProgress,
 			Source:      m.srcPath,
 			Destination: m.dstPath,
 			DiskUUID:    m.selVol.UUID,
 			DiskName:    m.selVol.Name,
-			ProgressFn: func(line string) {
-				lines = append(lines, line)
-			},
 		})
 		return moveCompleteMsg{entry: entry, err: err}
 	}
@@ -212,10 +219,11 @@ func (m moveModel) view() string {
 		b.WriteString("  " + styleKey.Render("Source:      ") + m.srcPath + "\n")
 		b.WriteString("  " + styleKey.Render("Destination: ") + m.dstPath + "\n")
 		b.WriteString("  " + styleKey.Render("Disk:        ") + m.selVol.Name + "\n")
+		b.WriteString("\n  Original retained for recovery; this does not reclaim internal space.\n")
 		b.WriteString("\n  " + styleHelp.Render("enter to move • esc to cancel"))
 
 	case moveStepProgress:
-		b.WriteString("  " + m.spinner.View() + " Moving…\n\n")
+		b.WriteString("  " + m.spinner.View() + " Moving… (esc to cancel)\n\n")
 		for _, l := range m.logs {
 			b.WriteString("  " + styleHelp.Render(l) + "\n")
 		}

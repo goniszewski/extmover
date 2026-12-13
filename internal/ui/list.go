@@ -266,7 +266,7 @@ func doRepair(e *registry.Entry) error {
 			break
 		}
 	}
-	return mover.Repair(e, mountPoint)
+	return mover.RepairManaged(e, mountPoint)
 }
 
 func shortenVolPath(p string) string {

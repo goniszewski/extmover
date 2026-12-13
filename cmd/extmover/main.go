@@ -39,6 +39,8 @@ func main() {
 		cmdImport(os.Args[2:])
 	case "disks":
 		cmdDisks(os.Args[2:])
+	case "recover":
+		cmdRecover(os.Args[2:])
 	case "doctor":
 		cmdDoctor(os.Args[2:])
 	case "service":
@@ -54,7 +56,10 @@ func main() {
 
 func runTUI() {
 	app := ui.NewApp()
-	p := tea.NewProgram(app, tea.WithAltScreen(), tea.WithMouseCellMotion())
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	p := tea.NewProgram(app, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithContext(ctx))
+	app.Connect(ctx, p.Send)
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -98,9 +103,9 @@ func cmdList(args []string) {
 func cmdMove(args []string) {
 	fs := flag.NewFlagSet("move", flag.ExitOnError)
 	toDisk := fs.String("to", "", "disk name or UUID")
-	fs.Parse(args)
+	fs.Parse(sourceLast(args))
 
-	if fs.NArg() < 1 {
+	if fs.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "usage: extmover move <source> [--to <disk>]")
 		os.Exit(1)
 	}
@@ -129,7 +134,8 @@ func cmdMove(args []string) {
 		}
 	} else {
 		// use default or first
-		reg, _ := registry.Load()
+		reg, err := registry.Load()
+		die(err)
 		if reg.DefaultDiskUUID != "" {
 			for _, v := range vols {
 				if v.UUID == reg.DefaultDiskUUID {
@@ -148,7 +154,7 @@ func cmdMove(args []string) {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	entry, err := mover.Move(mover.MoveOptions{
+	entry, err := mover.MoveManaged(mover.MoveOptions{
 		Context:     ctx,
 		Source:      abs,
 		Destination: dst,
@@ -158,18 +164,14 @@ func cmdMove(args []string) {
 	})
 	die(err)
 
-	reg, err := registry.Load()
-	die(err)
-	reg.Add(entry)
-	die(registry.Save(reg))
 	fmt.Printf("Done. Registry updated. Original retained at %q.\n", entry.RecoveryPath)
 }
 
 func cmdRestore(args []string) {
 	fs := flag.NewFlagSet("restore", flag.ExitOnError)
 	keep := fs.Bool("keep", false, "keep external copy after restore")
-	fs.Parse(args)
-	if fs.NArg() < 1 {
+	fs.Parse(sourceLast(args))
+	if fs.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "usage: extmover restore <source> [--keep]")
 		os.Exit(1)
 	}
@@ -178,20 +180,18 @@ func cmdRestore(args []string) {
 
 	reg, err := registry.Load()
 	die(err)
-	e := reg.FindBySource(abs)
+	e := mover.FindManaged(reg, abs)
 	if e == nil {
 		die(fmt.Errorf("no registry entry for %s", abs))
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	die(mover.Restore(mover.RestoreOptions{
+	die(mover.RestoreManaged(mover.RestoreOptions{
 		Context:    ctx,
 		Entry:      e,
 		KeepCopy:   *keep,
 		ProgressFn: func(line string) { fmt.Println(line) },
 	}))
-	reg.Remove(e.ID)
-	die(registry.Save(reg))
 	fmt.Printf("Restored. External copy retained at %q.\n", e.ExternalPath)
 }
 
@@ -203,7 +203,7 @@ func cmdRepair(args []string) {
 	abs, _ := filepath.Abs(expandHome(args[0]))
 	reg, err := registry.Load()
 	die(err)
-	e := reg.FindBySource(abs)
+	e := mover.FindManaged(reg, abs)
 	if e == nil {
 		die(fmt.Errorf("no registry entry for %s", abs))
 	}
@@ -216,8 +216,7 @@ func cmdRepair(args []string) {
 			break
 		}
 	}
-	die(mover.Repair(e, mountPoint))
-	die(registry.Save(reg))
+	die(mover.RepairManaged(e, mountPoint))
 	fmt.Println("Repaired.")
 }
 
@@ -236,18 +235,30 @@ func cmdImport(args []string) {
 		fmt.Println("No unregistered external symlinks found.")
 		return
 	}
-	for _, c := range candidates {
-		reg.Add(&registry.Entry{
-			Source:       c.Source,
-			ExternalPath: c.ExternalPath,
-			DiskUUID:     c.DiskUUID,
-			DiskName:     c.DiskName,
-			Imported:     true,
-		})
-		fmt.Printf("Imported: %s\n", c.Source)
-	}
-	die(registry.Save(reg))
-	fmt.Printf("Imported %d entries.\n", len(candidates))
+	added := 0
+	_, err = registry.Update(func(latest *registry.Registry) error {
+		for _, c := range candidates {
+			if latest.FindBySource(c.Source) != nil {
+				continue
+			}
+			target, err := os.Readlink(c.Source)
+			if err != nil {
+				return fmt.Errorf("candidate %q changed since scanning; retry import", c.Source)
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(c.Source), target)
+			}
+			if filepath.Clean(target) != c.ExternalPath {
+				return fmt.Errorf("candidate %q changed target since scanning; retry import", c.Source)
+			}
+			latest.Add(&registry.Entry{Source: c.Source, ExternalPath: c.ExternalPath,
+				DiskUUID: c.DiskUUID, DiskName: c.DiskName, Imported: true})
+			added++
+		}
+		return nil
+	})
+	die(err)
+	fmt.Printf("Imported %d entries.\n", added)
 }
 
 func cmdDisks(args []string) {
@@ -271,6 +282,41 @@ func cmdDisks(args []string) {
 	w.Flush()
 }
 
+func cmdRecover(args []string) {
+	switch {
+	case len(args) == 2 && args[0] == "--apply":
+		phase, err := mover.Recover(args[1])
+		die(err)
+		fmt.Printf("%s: %s. No recovery copies were deleted.\n", args[1], phase)
+	case len(args) == 0 || (len(args) == 1 && args[0] == "--json"):
+		txs, err := mover.Transactions()
+		die(err)
+		if len(args) == 1 {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			die(enc.Encode(txs))
+		} else if len(txs) == 0 {
+			fmt.Println("No recorded transactions.")
+		} else {
+			for _, t := range txs {
+				fmt.Printf("%s %s %s: %q -> %q\n", t.ID, t.Kind, t.Phase, t.Entry.Source, t.Entry.ExternalPath)
+				fmt.Printf("  staging: %q; original backup: %q\n", t.Staged, t.Entry.RecoveryPath)
+			}
+		}
+	default:
+		die(fmt.Errorf("usage: extmover recover [--json | --apply transaction-id]"))
+	}
+}
+
+// Go's flag parser stops at the first positional argument. Keep the
+// documented path-first form working alongside flags-first and --.
+func sourceLast(args []string) []string {
+	if len(args) > 1 && !strings.HasPrefix(args[0], "-") {
+		return append(append([]string{}, args[1:]...), args[0])
+	}
+	return args
+}
+
 func cmdDoctor(args []string) {
 	reg, err := registry.Load()
 	die(err)
@@ -279,16 +325,28 @@ func cmdDoctor(args []string) {
 	fmt.Fprintln(w, "STATUS\tSOURCE\tEXTERNAL")
 	for _, e := range reg.Entries {
 		fi, err := os.Lstat(e.Source)
-		symOK := err == nil && fi.Mode()&os.ModeSymlink != 0
+		isLink := err == nil && fi.Mode()&os.ModeSymlink != 0
+		targetMatches := false
+		if isLink {
+			target, err := os.Readlink(e.Source)
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(e.Source), target)
+			}
+			targetMatches = err == nil && filepath.Clean(target) == filepath.Clean(e.ExternalPath)
+		}
 		_, extErr := os.Stat(e.ExternalPath)
 		extOK := extErr == nil
 
 		status := "OK"
 		switch {
-		case !symOK && !extOK:
+		case !isLink && fi != nil:
+			status = "SOURCE-REPLACED"
+		case !isLink && !extOK:
 			status = "BROKEN"
-		case !symOK:
+		case !isLink:
 			status = "BROKEN-SYMLINK"
+		case !targetMatches:
+			status = "UNEXPECTED-TARGET"
 		case !extOK:
 			diskMounted := false
 			for _, v := range vols {
@@ -374,9 +432,12 @@ func installFinderService() error {
                 <dict>
                     <key>COMMAND_STRING</key>
                     <string>for f in "$@"; do
-    %s move "$f"
+    if ! %s move -- "$f"; then
+        osascript -e 'display notification "Move stopped. Open extmover recover in Terminal." with title "extmover"'
+        exit 1
+    fi
 done
-osascript -e 'display notification "Move complete" with title "extmover"'</string>
+osascript -e 'display notification "Move complete. Originals retained." with title "extmover"'</string>
                     <key>CheckedForUserDefaultShell</key><true/>
                     <key>inputMethod</key><integer>1</integer>
                     <key>shell</key><string>/bin/zsh</string>
@@ -403,7 +464,7 @@ osascript -e 'display notification "Move complete" with title "extmover"'</strin
         <dict><key>default</key><string>Move to External</string></dict>
     </dict>
 </dict>
-</plist>`, binary)
+</plist>`, xmlText(shellQuote(binary)))
 
 	if err := os.WriteFile(filepath.Join(contents, "Info.plist"), []byte(infoPlist), 0o644); err != nil {
 		return err
@@ -414,6 +475,12 @@ osascript -e 'display notification "Move complete" with title "extmover"'</strin
 	fmt.Printf("Installed: %s\n", wf)
 	fmt.Println("Reload Finder to activate: killall Finder")
 	return nil
+}
+
+func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
+
+func xmlText(s string) string {
+	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s)
 }
 
 func uninstallFinderService() error {
@@ -438,6 +505,7 @@ Usage:
   extmover import [<root>...] scan for existing symlinks
   extmover disks [--json]     list external disks
   extmover doctor             verify all entries
+  extmover recover [--json | --apply ID]  inspect or reconcile transactions
   extmover service install|uninstall  manage Finder Quick Action
 `)
 }

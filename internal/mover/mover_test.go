@@ -3,6 +3,7 @@ package mover
 import (
 	"context"
 	"errors"
+	"extmover/internal/registry"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -167,4 +168,33 @@ func TestOverlapThroughSymlinkParent(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "overlap") {
 		t.Fatalf("expected overlap, got %v", err)
 	}
+}
+
+func TestRepairAfterRemountKeepsReplacementFiles(t *testing.T) {
+	root := t.TempDir()
+	src, volume := filepath.Join(root, "link"), filepath.Join(root, "new-volume")
+	if err := os.Mkdir(volume, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dst, old := filepath.Join(volume, "copy"), "/Volumes/ExtMover-fixture-old/copy"
+	file(t, dst, "external sample")
+	e := &registry.Entry{Source: src, ExternalPath: old}
+	file(t, src, "replacement data")
+	if err := Repair(e, volume); err == nil {
+		t.Fatal("repair overwrote a real file")
+	}
+	contents(t, src, "replacement data")
+	if err := os.Remove(src); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(old, src); err != nil {
+		t.Fatal(err)
+	}
+	if err := Repair(e, volume); err != nil {
+		t.Fatal(err)
+	}
+	if link, err := os.Readlink(src); err != nil || link != dst || e.ExternalPath != dst {
+		t.Fatalf("want remounted volume path: %q, registry %q, %v", link, e.ExternalPath, err)
+	}
+	contents(t, src, "external sample")
 }

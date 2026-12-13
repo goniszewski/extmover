@@ -26,7 +26,11 @@ func Scan(roots []string, vols []disks.Volume, reg *registry.Registry) ([]Candid
 
 	var candidates []Candidate
 	for _, root := range roots {
-		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		root, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return nil // skip unreadable dirs
 			}

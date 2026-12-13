@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"context"
 	"fmt"
+	"time"
 
 	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
@@ -64,6 +66,8 @@ type App struct {
 	status  string
 	errMsg  string
 	loading bool
+	ctx     context.Context
+	send    func(tea.Msg)
 
 	list    listModel
 	moveW   moveModel
@@ -77,6 +81,25 @@ func NewApp() *App {
 		screen:  screenList,
 		loading: true,
 		list:    newListModel(),
+	}
+}
+
+// Connect gives in-flight commands a cancellable lifetime and a progress sink.
+func (a *App) Connect(ctx context.Context, send func(tea.Msg)) {
+	a.ctx, a.send = ctx, send
+}
+
+func (a *App) progressSink() func(string) {
+	send := a.send
+	if send == nil {
+		return nil
+	}
+	var last time.Time
+	return func(line string) {
+		if time.Since(last) >= 80*time.Millisecond {
+			last = time.Now()
+			send(progressMsg{line: line})
+		}
 	}
 }
 
@@ -139,29 +162,27 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case moveCompleteMsg:
+		if a.moveW.cancel != nil {
+			a.moveW.cancel()
+		}
 		a.screen = screenList
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
 		} else if msg.entry != nil {
-			a.reg.Add(msg.entry)
-			if err := registry.Save(a.reg); err != nil {
-				a.errMsg = err.Error()
-			}
-			a.list.setEntries(a.reg, a.vols)
+			a.reloadRegistry()
 			a.status = fmt.Sprintf("Moved; original retained at %s", msg.entry.RecoveryPath)
 		}
 		return a, nil
 
 	case restoreCompleteMsg:
+		if a.restore.cancel != nil {
+			a.restore.cancel()
+		}
 		a.screen = screenList
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
 		} else {
-			a.reg.Remove(msg.entryID)
-			if err := registry.Save(a.reg); err != nil {
-				a.errMsg = err.Error()
-			}
-			a.list.setEntries(a.reg, a.vols)
+			a.reloadRegistry()
 			a.status = "Restored; external copy retained"
 		}
 		return a, nil
@@ -171,9 +192,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
 		} else {
-			if err := registry.Save(a.reg); err != nil {
-				a.errMsg = err.Error()
-			}
+			a.reloadRegistry()
 			a.list.setEntries(a.reg, a.vols)
 			a.status = fmt.Sprintf("Imported %d entries", msg.count)
 		}
@@ -181,6 +200,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case startRestoreMsg:
 		a.restore = newRestoreModel(msg.entry)
+		a.restore.parent, a.restore.progress = a.ctx, a.progressSink()
 		a.screen = screenRestore
 		a.errMsg = ""
 		a.status = ""
@@ -190,9 +210,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
 		} else {
-			if err := registry.Save(a.reg); err != nil {
-				a.errMsg = err.Error()
-			}
+			a.reloadRegistry()
 			a.status = "Repaired"
 		}
 		return a, nil
@@ -204,6 +222,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var extraCmd tea.Cmd
 		if msg.s == screenMove {
 			a.moveW = newMoveModel(a.vols, a.reg)
+			a.moveW.parent, a.moveW.reportProgress = a.ctx, a.progressSink()
 			a.moveW.resize(a.width, a.height-4)
 		}
 		if msg.s == screenImport {
@@ -222,6 +241,14 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, tea.Quit
 		}
 		if key.Matches(msg, keys.Back) && a.screen != screenList {
+			if a.screen == screenMove && a.moveW.step == moveStepProgress && a.moveW.cancel != nil {
+				a.moveW.cancel()
+				return a, nil
+			}
+			if a.screen == screenRestore && a.restore.step == restoreStepProgress && a.restore.cancel != nil {
+				a.restore.cancel()
+				return a, nil
+			}
 			a.screen = screenList
 			a.errMsg = ""
 			return a, nil
@@ -293,4 +320,14 @@ func helpView() string {
   ?        This help screen
   q        Quit
 `
+}
+
+func (a *App) reloadRegistry() {
+	r, err := registry.Load()
+	if err != nil {
+		a.errMsg = err.Error()
+		return
+	}
+	a.reg = r
+	a.list.setEntries(r, a.vols)
 }

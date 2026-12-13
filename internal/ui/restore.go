@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/key"
@@ -19,11 +20,15 @@ const (
 )
 
 type restoreModel struct {
-	entry   *registry.Entry
-	step    restoreStep
-	spinner spinner.Model
-	logs    []string
-	err     string
+	parent   context.Context
+	ctx      context.Context
+	cancel   context.CancelFunc
+	progress func(string)
+	entry    *registry.Entry
+	step     restoreStep
+	spinner  spinner.Model
+	logs     []string
+	err      string
 }
 
 func newRestoreModel(entry *registry.Entry) restoreModel {
@@ -41,6 +46,10 @@ func (m restoreModel) update(msg tea.Msg) (restoreModel, tea.Cmd) {
 			switch {
 			case key.Matches(msg, keys.Confirm):
 				m.step = restoreStepProgress
+				if m.parent == nil {
+					m.parent = context.Background()
+				}
+				m.ctx, m.cancel = context.WithCancel(m.parent)
 				return m, tea.Batch(m.spinner.Tick, m.doRestore())
 			}
 		}
@@ -63,11 +72,10 @@ func (m restoreModel) update(msg tea.Msg) (restoreModel, tea.Cmd) {
 func (m restoreModel) doRestore() tea.Cmd {
 	entryID := m.entry.ID
 	return func() tea.Msg {
-		err := mover.Restore(mover.RestoreOptions{
-			Entry: m.entry,
-			ProgressFn: func(line string) {
-				// fire-and-forget; main loop picks up via progressMsg if needed
-			},
+		err := mover.RestoreManaged(mover.RestoreOptions{
+			Entry:      m.entry,
+			Context:    m.ctx,
+			ProgressFn: m.progress,
 		})
 		return restoreCompleteMsg{entryID: entryID, err: err}
 	}
@@ -90,7 +98,7 @@ func (m restoreModel) view() string {
 		b.WriteString("  " + styleHelp.Render("enter to restore • esc to cancel"))
 
 	case restoreStepProgress:
-		b.WriteString("  " + m.spinner.View() + " Restoring…\n\n")
+		b.WriteString("  " + m.spinner.View() + " Restoring… (esc to cancel)\n\n")
 		for _, l := range m.logs {
 			b.WriteString("  " + styleHelp.Render(l) + "\n")
 		}

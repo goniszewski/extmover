@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 
 	"extmover/internal/disks"
 	"extmover/internal/registry"
+	"extmover/internal/state"
 	"extmover/internal/verify"
 )
 
@@ -21,6 +23,8 @@ var (
 	ErrExternalMissing = errors.New("external copy not found")
 	ErrAlreadySymlink  = errors.New("source is already a symlink")
 )
+
+type checkpoint func(phase string, entry *registry.Entry, staged string, original fs.FileInfo) error
 
 type copier func(context.Context, string, string, bool, func(string)) error
 
@@ -32,6 +36,7 @@ type MoveOptions struct {
 	ProgressFn  func(line string)
 	Context     context.Context
 	copy        copier
+	checkpoint  checkpoint
 }
 
 type RestoreOptions struct {
@@ -40,6 +45,7 @@ type RestoreOptions struct {
 	ProgressFn func(line string)
 	Context    context.Context
 	copy       copier
+	checkpoint checkpoint
 }
 
 func Move(o MoveOptions) (*registry.Entry, error) {
@@ -55,6 +61,9 @@ func Move(o MoveOptions) (*registry.Entry, error) {
 	if err := validatePaths(src, dst); err != nil {
 		return nil, err
 	}
+	if err := movePolicy(src); err != nil {
+		return nil, err
+	}
 	fi, err := os.Lstat(src)
 	if err != nil {
 		return nil, fmt.Errorf("inspect source: %w", err)
@@ -68,8 +77,8 @@ func Move(o MoveOptions) (*registry.Entry, error) {
 	if err := verifyVolume(o.DiskUUID, dst); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return nil, fmt.Errorf("create destination parent: %w", err)
+	if err := prepareDestination(o.DiskUUID, dst); err != nil {
+		return nil, err
 	}
 	stage, err := os.MkdirTemp(filepath.Dir(dst), ".extmover-stage-")
 	if err != nil {
@@ -78,7 +87,13 @@ func Move(o MoveOptions) (*registry.Entry, error) {
 	// Once a copy may contain user bytes, leave it on errors rather than
 	// run recursive cleanup on a path whose volume may have changed.
 	staged := filepath.Join(stage, "data")
-	manifest, err := verifiedCopy(ctx, src, staged, fi.IsDir(), o.copy, o.ProgressFn)
+	entry := &registry.Entry{Source: src, ExternalPath: dst, DiskUUID: o.DiskUUID, DiskName: o.DiskName}
+	if err := record(o.checkpoint, "copying", entry, staged, fi); err != nil {
+		return nil, err
+	}
+	manifest, err := verifiedCopy(ctx, src, staged, fi.IsDir(), o.copy, o.ProgressFn, func() error {
+		return record(o.checkpoint, "verifying", entry, staged, fi)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("%w; original left in place, inspect staging at %q", err, stage)
 	}
@@ -87,6 +102,7 @@ func Move(o MoveOptions) (*registry.Entry, error) {
 		return nil, fmt.Errorf("reserve original backup: %w; verified copy at %q", err, staged)
 	}
 	backup := filepath.Join(backupDir, "data")
+	entry.RecoveryPath, entry.SizeBytes = backup, manifest.Bytes
 	if err := os.Symlink(dst, backup); err != nil {
 		return nil, fmt.Errorf("prepare replacement link: %w", err)
 	}
@@ -99,6 +115,9 @@ func Move(o MoveOptions) (*registry.Entry, error) {
 	if err := sameNode(src, fi); err != nil {
 		return nil, err
 	}
+	if err := record(o.checkpoint, "committing", entry, staged, fi); err != nil {
+		return nil, err
+	}
 	if err := renameExclusive(staged, dst); err != nil {
 		return nil, fmt.Errorf("publish verified copy without overwriting: %w; staging at %q", err, stage)
 	}
@@ -106,10 +125,7 @@ func Move(o MoveOptions) (*registry.Entry, error) {
 		return nil, fmt.Errorf("original and destination retained; replace source with link: %w", err)
 	}
 	_ = os.Remove(stage) // only removes an empty directory
-	return &registry.Entry{
-		Source: src, ExternalPath: dst, DiskUUID: o.DiskUUID, DiskName: o.DiskName,
-		SizeBytes: manifest.Bytes, RecoveryPath: backup,
-	}, nil
+	return entry, nil
 }
 
 func Restore(o RestoreOptions) error {
@@ -151,7 +167,12 @@ func Restore(o RestoreOptions) error {
 		return fmt.Errorf("create restore staging directory: %w", err)
 	}
 	staged := filepath.Join(stage, "data")
-	if _, err := verifiedCopy(ctx, dst, staged, ext.IsDir(), o.copy, o.ProgressFn); err != nil {
+	if err := record(o.checkpoint, "copying", e, staged, link); err != nil {
+		return err
+	}
+	if _, err := verifiedCopy(ctx, dst, staged, ext.IsDir(), o.copy, o.ProgressFn, func() error {
+		return record(o.checkpoint, "verifying", e, staged, link)
+	}); err != nil {
 		return fmt.Errorf("%w; external copy and source link unchanged, inspect staging at %q", err, stage)
 	}
 	if err := ctx.Err(); err != nil {
@@ -161,6 +182,9 @@ func Restore(o RestoreOptions) error {
 		return err
 	}
 	if err := sameNode(src, link); err != nil {
+		return err
+	}
+	if err := record(o.checkpoint, "committing", e, staged, link); err != nil {
 		return err
 	}
 	if err := exchange(staged, src); err != nil {
@@ -190,7 +214,10 @@ func Repair(e *registry.Entry, currentMountPoint string) error {
 	if err != nil || rel == "." || !within(oldRoot, e.ExternalPath) {
 		return ErrExternalMissing
 	}
-	next := filepath.Join(currentMountPoint, rel)
+	next, err := canonicalPath(filepath.Join(currentMountPoint, rel))
+	if err != nil {
+		return err
+	}
 	fi, err := os.Lstat(next)
 	if errors.Is(err, os.ErrNotExist) {
 		return ErrExternalMissing
@@ -229,13 +256,16 @@ func Repair(e *registry.Entry, currentMountPoint string) error {
 	return nil
 }
 
-func verifiedCopy(ctx context.Context, src, dst string, dir bool, copy copier, progress func(string)) (*verify.Manifest, error) {
+func verifiedCopy(ctx context.Context, src, dst string, dir bool, copy copier, progress func(string), checking func() error) (*verify.Manifest, error) {
 	if copy == nil {
 		copy = copyPath
 	}
 	before, err := verify.Read(ctx, src, progress)
 	if err != nil {
 		return nil, fmt.Errorf("read source manifest: %w", err)
+	}
+	if err := before.ValidateLinks(); err != nil {
+		return nil, err
 	}
 	if err := checkSpace(filepath.Dir(dst), before.Bytes); err != nil {
 		return nil, err
@@ -245,6 +275,12 @@ func verifiedCopy(ctx context.Context, src, dst string, dir bool, copy copier, p
 	}
 	if err := copy(ctx, src, dst, dir, progress); err != nil {
 		return nil, fmt.Errorf("copy failed: %w", err)
+	}
+	if err := checking(); err != nil {
+		return nil, err
+	}
+	if err := state.SyncTree(ctx, dst); err != nil {
+		return nil, fmt.Errorf("sync staged data: %w", err)
 	}
 	afterCopy, err := verify.Read(ctx, dst, progress)
 	if err != nil {
@@ -261,6 +297,13 @@ func verifiedCopy(ctx context.Context, src, dst string, dir bool, copy copier, p
 		return nil, fmt.Errorf("source changed during transfer; close applications and retry: %w", err)
 	}
 	return afterCopy, ctx.Err()
+}
+
+func record(hook checkpoint, phase string, entry *registry.Entry, staged string, original fs.FileInfo) error {
+	if hook == nil {
+		return nil
+	}
+	return hook(phase, entry, staged, original)
 }
 
 func operationContext(ctx context.Context) context.Context {
@@ -313,10 +356,36 @@ func verifyVolume(uuid, dst string) error {
 		return nil // interface callers supply UUID; direct tests use disposable local paths
 	}
 	v, err := disks.FindByUUID(uuid)
-	if err != nil || !within(v.MountPoint, dst) {
+	if err != nil || v.MountPoint == dst || !within(v.MountPoint, dst) {
 		return fmt.Errorf("%w: expected %q at %q; reconnect the drive or run repair", ErrDiskOffline, uuid, dst)
 	}
 	return nil
+}
+
+func prepareDestination(uuid, dst string) error {
+	parent := filepath.Dir(dst)
+	if uuid == "" {
+		return os.MkdirAll(parent, 0o755)
+	}
+	v, err := disks.FindByUUID(uuid)
+	if err != nil {
+		return ErrDiskOffline
+	}
+	if v.Filesystem != "apfs" {
+		return fmt.Errorf("filesystem %q is not qualified for new moves; choose an APFS volume", v.Filesystem)
+	}
+	if parent == v.MountPoint {
+		return nil
+	}
+	if !within(v.MountPoint, parent) {
+		return ErrDiskOffline
+	}
+	// Deliberately do not mkdir -p on a volume path: after a disconnect
+	// that could recreate a missing mount directory on the internal disk.
+	if err := os.Mkdir(parent, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("create destination directory: %w", err)
+	}
+	return verifyVolume(uuid, dst)
 }
 
 // volumeRoot returns the /Volumes/<name> prefix of a path, or "".

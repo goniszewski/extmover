@@ -95,8 +95,15 @@ func (m disksPanelModel) update(msg tea.Msg, app *App) (disksPanelModel, tea.Cmd
 			// set selected disk as default
 			idx := m.table.Cursor()
 			if idx < len(m.vols) && app.reg != nil {
-				app.reg.DefaultDiskUUID = m.vols[idx].UUID
-				registry.Save(app.reg)
+				_, err := registry.Update(func(latest *registry.Registry) error {
+					latest.DefaultDiskUUID = m.vols[idx].UUID
+					return nil
+				})
+				if err != nil {
+					app.errMsg = err.Error()
+				} else {
+					app.reloadRegistry()
+				}
 			}
 			return m, nil
 		}

@@ -2,12 +2,15 @@ package registry
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/oklog/ulid/v2"
+
+	"extmover/internal/state"
 )
 
 const currentVersion = 1
@@ -41,41 +44,55 @@ func Path() string {
 }
 
 func Load() (*Registry, error) {
-	if err := os.MkdirAll(Dir(), 0o755); err != nil {
-		return nil, fmt.Errorf("create registry dir: %w", err)
-	}
-	data, err := os.ReadFile(Path())
-	if os.IsNotExist(err) {
+	r, err := loadFromPath(Path())
+	if errors.Is(err, os.ErrNotExist) {
 		return &Registry{Version: currentVersion, Entries: []*Entry{}}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read registry: %w", err)
+		return nil, fmt.Errorf("read registry %q: %w", Path(), err)
 	}
-	var r Registry
-	if err := json.Unmarshal(data, &r); err != nil {
-		return nil, fmt.Errorf("parse registry: %w", err)
-	}
-	if r.Entries == nil {
-		r.Entries = []*Entry{}
-	}
-	return &r, nil
+	return r, nil
 }
 
+// Save writes a fresh snapshot; the caller must hold the state writer lock.
 func Save(r *Registry) error {
-	if err := os.MkdirAll(Dir(), 0o755); err != nil {
-		return fmt.Errorf("create registry dir: %w", err)
+	if err := validate(r); err != nil {
+		return err
 	}
-	data, err := marshalRegistry(r)
+	if err := state.WriteJSON(Path(), r); err != nil {
+		return fmt.Errorf("persist registry: %w", err)
+	}
+	return nil
+}
+
+// Update serializes read-modify-write updates from non-transfer commands.
+func Update(change func(*Registry) error) (*Registry, error) {
+	unlock, err := state.Lock(Dir())
 	if err != nil {
-		return fmt.Errorf("marshal registry: %w", err)
+		return nil, err
 	}
-	tmp := Path() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return fmt.Errorf("write temp: %w", err)
+	defer unlock()
+	r, err := Load()
+	if err != nil {
+		return nil, err
 	}
-	if err := os.Rename(tmp, Path()); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("replace registry: %w", err)
+	if err := change(r); err != nil {
+		return nil, err
+	}
+	return r, Save(r)
+}
+
+func validate(r *Registry) error {
+	if r.Version != currentVersion {
+		return fmt.Errorf("unsupported registry version %d; preserve the file and inspect it before proceeding", r.Version)
+	}
+	ids, paths := map[string]bool{}, map[string]bool{}
+	for _, e := range r.Entries {
+		if e == nil || e.ID == "" || !filepath.IsAbs(e.Source) || !filepath.IsAbs(e.ExternalPath) ||
+			ids[e.ID] || paths[filepath.Clean(e.Source)] {
+			return errors.New("invalid or duplicate registry entry; preserve the file and inspect it before proceeding")
+		}
+		ids[e.ID], paths[filepath.Clean(e.Source)] = true, true
 	}
 	return nil
 }
@@ -126,6 +143,9 @@ func loadFromPath(path string) (*Registry, error) {
 	}
 	if r.Entries == nil {
 		r.Entries = []*Entry{}
+	}
+	if err := validate(&r); err != nil {
+		return nil, err
 	}
 	return &r, nil
 }
