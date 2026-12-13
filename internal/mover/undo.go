@@ -49,7 +49,7 @@ var seamCommit = registry.Mutate
 // refuses rather than race it.
 func operationMarkers(e *registry.Entry) []string {
 	return []string{
-		e.Source + ".pre-symlink-backup",
+		e.Source + MoveBackupSuffix,
 		e.Source + ".restore-tmp",
 		e.Source + undoTempSuffix,
 	}

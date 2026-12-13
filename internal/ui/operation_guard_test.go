@@ -179,7 +179,7 @@ func TestLateMoveCompletionDoesNotHijackScreen(t *testing.T) {
 	a := runningMoveApp()
 	a.screen = screenHelp
 
-	a.Update(moveCompleteMsg{entry: movedEntry()})
+	a.Update(moveCompleteMsg{entry: seedCommittedMove(t, movedEntry())})
 
 	if a.screen != screenHelp {
 		t.Fatalf("a late move completion must not hijack the screen, got screen %v", a.screen)
@@ -189,7 +189,7 @@ func TestLateMoveCompletionDoesNotHijackScreen(t *testing.T) {
 		t.Fatal(err)
 	}
 	if reg.FindByID("E-move") == nil {
-		t.Fatalf("the late completion must still register the entry: %+v", reg.Entries)
+		t.Fatalf("the late completion must not lose the registered entry: %+v", reg.Entries)
 	}
 }
 

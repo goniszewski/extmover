@@ -290,7 +290,19 @@ No command ever rewrites or removes an existing line, so history outlives the re
 
 ## How it works
 
-`move` first runs the shared preflight (source readable, not already a symlink, destination free, external volume identity, free capacity) and refuses inadmissible moves before writing anything. It then copies the source to the external disk with `rsync -aH --extended-attributes` (directories) or `ditto` (files), then verifies the copy against a manifest of the original — relative paths, node kinds, SHA-256 content, logical sizes, permission modes, symlink targets, and macOS extended attributes — before anything destructive happens. Only if the manifests match is the original renamed to a `.pre-symlink-backup`, replaced with a symlink, and the backup removed. Any mismatch keeps the original byte-for-byte intact, discards only the destination copy, and reports the differences per path (bounded to the first 10, never file content).
+`move` first runs the shared preflight (source readable, not already a symlink, destination free, external volume identity, free capacity) and refuses inadmissible moves before writing anything. It then copies the source to the external disk with `rsync -aH --extended-attributes` (directories) or `ditto` (files), then verifies the copy against a manifest of the original — relative paths, node kinds, SHA-256 content, logical sizes, permission modes, symlink targets, and macOS extended attributes — before anything destructive happens. After verification, ExtMover publishes the staged destination without
+overwriting any existing path, moves the original into a private
+`<source>.pre-symlink-backup/original`, and installs the link. It reclaims
+the original's space only after the integrity manifest, copy, link, and
+registry are synced and a fresh check still matches both copies and the
+link. A staging mismatch leaves the original in place. A failed
+late write, changed file, or missing volume retains the recovery copy
+rather than removing it; the CLI/TUI report its path. Keep both copies
+if this happens and inspect them before manual recovery. For a registered move, `repair --plan` reports the marker. Do not retry
+into an existing destination or remove the recovery directory just to
+clear the warning. Close applications using the source before moving
+it; these checks are not filesystem snapshots, nor a guarantee against
+power loss or simultaneous writes.
 
 `extmover undo` answers the question after a wrong move: *take me back*. It
 always targets the single latest move in the registry (no path argument) and

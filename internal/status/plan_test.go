@@ -539,3 +539,24 @@ func TestBuildRepairPlanEntryMatchesBulkPlan(t *testing.T) {
 		}
 	}
 }
+
+func TestRepairPlanShowsRetainedMoveOriginal(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "source")
+	dst := filepath.Join(root, "volume", "copy")
+	marker := src + ".pre-symlink-backup"
+	mustWrite(t, dst, "live data")
+	mustWrite(t, filepath.Join(marker, "original"), "retained data")
+	mustSymlink(t, dst, src)
+	e := &registry.Entry{Source: src, ExternalPath: dst, DiskUUID: "fixture"}
+	p := BuildRepairPlanEntry(e, []disks.Volume{{UUID: e.DiskUUID, MountPoint: filepath.Dir(dst)}}, nil)
+	for _, action := range p.Actions {
+		if action.Action == ActionRestoreSource && action.Available {
+			t.Fatal("repair plan unexpectedly offered restore over a pending original")
+		}
+	}
+	if len(p.Residue) != 1 || p.Residue[0].Kind != ResidueMoveBackup ||
+		p.Residue[0].Path != marker || p.Residue[0].Bytes != int64(len("retained data")) {
+		t.Fatalf("recovery marker missing from plan: %+v", p.Residue)
+	}
+}

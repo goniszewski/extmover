@@ -66,6 +66,7 @@ const (
 
 // Residue kinds reported for evidence of an interrupted operation.
 const (
+	ResidueMoveBackup        = "move-backup"         // interrupted move or deferred reclaim
 	ResidueRepairTmp         = "repair-tmp"          // leftover <source>.repair-tmp
 	ResidueRestoreTmp        = "restore-tmp"         // leftover <source>.restore-tmp
 	ResidueStaleRegistryLink = "registry-stale-link" // interrupted-repair crash window
@@ -305,6 +306,8 @@ func forgetAction(e *registry.Entry) RepairAction {
 func residue(e *registry.Entry, m Entry) []RepairResidue {
 	var out []RepairResidue
 	for _, tmp := range []struct{ kind, suffix, note string }{
+		{ResidueMoveBackup, mover.MoveBackupSuffix,
+			"possible original retained by an interrupted move or deferred cleanup; inspect both copies before removing anything"},
 		{ResidueRepairTmp, mover.RepairTmpSuffix,
 			"left by an interrupted repair; the next repair removes it before relinking"},
 		{ResidueRestoreTmp, mover.RestoreTmpSuffix,

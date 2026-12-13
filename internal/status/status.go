@@ -33,6 +33,7 @@ import (
 
 	"extmover/internal/contract"
 	"extmover/internal/disks"
+	"extmover/internal/mover"
 	"extmover/internal/registry"
 )
 
@@ -194,6 +195,10 @@ func Evaluate(e *registry.Entry, vols []disks.Volume) Entry {
 	}
 
 	m.RestoreSafe = m.SourceKind == "symlink" && extReachable
+	if _, err := os.Lstat(e.Source + mover.MoveBackupSuffix); !os.IsNotExist(err) {
+		m.RestoreSafe = false
+		m.warn("pending move recovery: inspect " + e.Source + mover.MoveBackupSuffix)
+	}
 	m.RepairSafe = (m.SourceKind == "missing" || m.SourceKind == "symlink") && (extReachable || m.DiskMounted)
 	return m
 }

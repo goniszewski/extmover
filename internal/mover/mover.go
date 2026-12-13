@@ -96,73 +96,113 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 
 	dst := opts.Destination
 
+	if err := sameDestinationVolume(dst, opts.DiskUUID); err != nil {
+		return nil, err
+	}
+
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return nil, fmt.Errorf("create destination parent: %w", err)
 	}
 
-	// Snapshot the original tree before copying, so the copy is verified
-	// against exactly what was there: relative paths, kinds, SHA-256
-	// content, logical sizes, permission modes, symlink targets, and
-	// extended attributes where supported.
+	marker := src + MoveBackupSuffix
+	if err := os.Mkdir(marker, 0o700); err != nil {
+		return nil, fmt.Errorf("reserve recovery path %q (an existing path is never replaced): %w", marker, err)
+	}
+	markerInfo, err := os.Lstat(marker)
+	if err != nil {
+		return nil, err
+	}
+	defer removeEmptyMoveMarker(marker, markerInfo)
+
+	backup := filepath.Join(marker, "original")
+	stage, err := os.MkdirTemp(filepath.Dir(dst), ".extmover-copy-")
+	if err != nil {
+		return nil, fmt.Errorf("create private destination staging: %w", err)
+	}
+	stageInfo, err := os.Lstat(stage)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if stillSame(stage, stageInfo) == nil {
+			_ = os.RemoveAll(stage)
+		}
+	}()
+	staged := filepath.Join(stage, "copy")
+
 	srcManifest, err := buildManifest(src)
 	if err != nil {
 		return nil, fmt.Errorf("manifest source: %w", err)
 	}
-
-	// copy
-	if err := copyPath(src, dst, fi.IsDir(), opts.ProgressFn); err != nil {
-		os.RemoveAll(dst)
+	if err := copyPath(src, staged, fi.IsDir(), opts.ProgressFn); err != nil {
 		return nil, fmt.Errorf("copy: %w", err)
 	}
-
-	dstManifest, err := buildManifest(dst)
+	if err := syncMoveTree(staged); err != nil {
+		return nil, fmt.Errorf("sync external copy: %w", err)
+	}
+	dstManifest, err := buildManifest(staged)
 	if err != nil {
-		os.RemoveAll(dst)
 		return nil, fmt.Errorf("manifest copy: %w", err)
 	}
 	if diffs := compareManifests(srcManifest, dstManifest); len(diffs) > 0 {
-		// The original is never renamed or removed on a fidelity mismatch.
-		os.RemoveAll(dst)
 		return nil, newFidelityError("move", dst, diffs)
 	}
-
-	backup := src + ".pre-symlink-backup"
-	if err := os.Rename(src, backup); err != nil {
-		os.RemoveAll(dst)
-		return nil, fmt.Errorf("rename source to backup: %w", err)
+	stagedInfo, err := os.Lstat(staged)
+	if err != nil {
+		return nil, err
 	}
-
-	if err := os.Symlink(dst, src); err != nil {
-		// rollback
-		os.Rename(backup, src)
-		os.RemoveAll(dst)
-		return nil, fmt.Errorf("create symlink: %w", err)
-	}
-
-	if err := os.RemoveAll(backup); err != nil {
-		// non-fatal: symlink is set up, backup is just disk waste
-		fmt.Fprintf(os.Stderr, "warning: could not remove backup %s: %v\n", backup, err)
-	}
-
-	// The copy just proved identical to the source, so its manifest is the
-	// truth of what was moved. Persisting it lets `verify` re-check the copy
-	// for as long as the entry lives. The entry ID is issued here so the
-	// manifest file is named after it; registry.Add keeps a preset ID.
-	// A failed save is a warning, never a move failure — the data is safe
-	// and registered either way; verify will report the entry as having no
-	// manifest.
 	entry := &registry.Entry{
-		Source:       src,
-		ExternalPath: dst,
-		DiskUUID:     opts.DiskUUID,
-		DiskName:     opts.DiskName,
-		SizeBytes:    plan.LogicalBytes,
+		ID: ulid.Make().String(), Source: src, ExternalPath: dst,
+		DiskUUID: opts.DiskUUID, DiskName: opts.DiskName, SizeBytes: plan.LogicalBytes,
 	}
-	entry.ID = ulid.Make().String()
 	if err := persistManifest(entry.ID, src, dst, dstManifest); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not save integrity manifest (verify will report no manifest for this entry): %v\n", err)
+		return nil, fmt.Errorf("persist integrity manifest before moving: %w", err)
+	}
+	if err := checkMoveNodes(src, dst, fi, marker, markerInfo, stage, stageInfo, entry.DiskUUID); err != nil {
+		return nil, err
+	}
+	if err := moveExclusive(staged, dst); err != nil {
+		return nil, fmt.Errorf("destination not installed (existing data never overwritten): %w", err)
+	}
+	if err := syncManifestDir(filepath.Dir(dst)); err != nil {
+		return nil, fmt.Errorf("source unchanged, verified copy left at %q: syncing destination name: %w", dst, err)
+	}
+	if err := stillSame(src, fi); err != nil {
+		return nil, fmt.Errorf("verified copy left at %q: %w", dst, err)
+	}
+	if err := moveExclusive(src, backup); err != nil {
+		return nil, fmt.Errorf("verified destination retained at %q; stage original: %w", dst, err)
+	}
+	if err := os.Symlink(dst, src); err != nil {
+		if undoErr := moveExclusive(backup, src); undoErr != nil {
+			return nil, fmt.Errorf("create link: %w; rollback refused: %v; original at %q, verified copy at %q", err, undoErr, backup, dst)
+		}
+		return nil, fmt.Errorf("create link: %w; original restored, verified copy retained at %q", err, dst)
 	}
 
+	// Do not attempt to roll back a possibly visible registry update on a
+	// failed sync. Preserve both copies and report their exact locations.
+	retained := func(err error) error {
+		return fmt.Errorf("%w; original retained at %q, verified copy at %q", err, backup, dst)
+	}
+	for _, dir := range []string{marker, filepath.Dir(src)} {
+		if err := syncManifestDir(dir); err != nil {
+			return nil, retained(fmt.Errorf("sync local move: %w", err))
+		}
+	}
+	_, err = moveRegister(func(r *registry.Registry) error {
+		if !r.AddIfNew(entry) {
+			return fmt.Errorf("source %q already registered; no existing entry was replaced", src)
+		}
+		return nil
+	}, func() {
+		if err := reclaimMovedOriginal(entry, backup, fi, stagedInfo, markerInfo, dstManifest); err != nil {
+			entry.ReclaimWarning = fmt.Sprintf("cleanup incomplete: %v; inspect recovery path %q and external copy %q", err, backup, dst)
+		}
+	})
+	if err != nil {
+		return nil, retained(fmt.Errorf("register verified move: %w", err))
+	}
 	return entry, nil
 }
 
@@ -235,6 +275,9 @@ func Restore(opts RestoreOptions) error {
 	}
 
 	src := e.Source
+	if _, err := os.Lstat(src + MoveBackupSuffix); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("pending move recovery at %q; inspect its original before restoring", src+MoveBackupSuffix)
+	}
 
 	fi, err := os.Lstat(src)
 	if err != nil {

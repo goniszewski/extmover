@@ -43,15 +43,18 @@ func (e *PathSubstitutionError) Error() string {
 func (e *PathSubstitutionError) Is(target error) bool { return target == ErrPathSubstituted }
 
 type Entry struct {
-	ID           string    `json:"id"`
-	Source       string    `json:"source"`
-	ExternalPath string    `json:"external_path"`
-	DiskUUID     string    `json:"disk_uuid"`
-	DiskName     string    `json:"disk_name"`
-	SizeBytes    int64     `json:"size_bytes"`
-	MovedAt      time.Time `json:"moved_at"`
-	Imported     bool      `json:"imported"`
-	Notes        string    `json:"notes,omitempty"`
+	// ReclaimWarning describes a committed move that retained its original.
+	// Pending original locations are also discoverable via the backup marker.
+	ReclaimWarning string    `json:"-"`
+	ID             string    `json:"id"`
+	Source         string    `json:"source"`
+	ExternalPath   string    `json:"external_path"`
+	DiskUUID       string    `json:"disk_uuid"`
+	DiskName       string    `json:"disk_name"`
+	SizeBytes      int64     `json:"size_bytes"`
+	MovedAt        time.Time `json:"moved_at"`
+	Imported       bool      `json:"imported"`
+	Notes          string    `json:"notes,omitempty"`
 }
 
 type Registry struct {
@@ -107,6 +110,13 @@ func Mutate(fn func(*Registry) error) (*Registry, error) {
 	return mutatePath(Path(), fn)
 }
 
+// MutateAfterSave runs after only when the replacement registry was synced,
+// while cooperating registry writers are still excluded. after is for
+// post-commit work and cannot turn a committed registry update into a rollback.
+func MutateAfterSave(fn func(*Registry) error, after func()) (*Registry, error) {
+	return mutateWithAfter(Path(), fn, after)
+}
+
 // MutatePath is Mutate against an explicit registry path instead of the
 // user's registry, with the same lock/reload/persist guarantees. Production
 // commands use Mutate; tests and tools that must not touch the real
@@ -118,6 +128,10 @@ func MutatePath(regPath string, fn func(*Registry) error) (*Registry, error) {
 // mutatePath is Mutate against an explicit registry path; tests use it to
 // exercise transactions on temporary files.
 func mutatePath(regPath string, fn func(*Registry) error) (*Registry, error) {
+	return mutateWithAfter(regPath, fn, nil)
+}
+
+func mutateWithAfter(regPath string, fn func(*Registry) error, after func()) (*Registry, error) {
 	dir := filepath.Dir(regPath)
 	// Refuse substitutions before anything is created or read: a symlinked
 	// parent or entry would otherwise redirect the lock, the reload, and the
@@ -160,6 +174,9 @@ func mutatePath(regPath string, fn func(*Registry) error) (*Registry, error) {
 	}
 	if err := saveAtomic(regPath, reg, validated); err != nil {
 		return nil, err
+	}
+	if after != nil {
+		after()
 	}
 	return reg, nil
 }

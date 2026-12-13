@@ -133,13 +133,14 @@ type statusPayload struct {
 // failure (unknown disk, no disks mounted); Admissible mirrors whether the
 // move may proceed / did proceed.
 type movePayload struct {
-	DryRun      bool          `json:"dry_run"`
-	Admissible  bool          `json:"admissible"`
-	Error       string        `json:"error,omitempty"`
-	Source      string        `json:"source,omitempty"`
-	Destination string        `json:"destination,omitempty"`
-	Disk        *disks.Volume `json:"disk,omitempty"`
-	Plan        *mover.Plan   `json:"plan,omitempty"`
+	DryRun         bool          `json:"dry_run"`
+	Admissible     bool          `json:"admissible"`
+	Error          string        `json:"error,omitempty"`
+	Source         string        `json:"source,omitempty"`
+	Destination    string        `json:"destination,omitempty"`
+	Disk           *disks.Volume `json:"disk,omitempty"`
+	Plan           *mover.Plan   `json:"plan,omitempty"`
+	ReclaimWarning string        `json:"reclaim_warning,omitempty"`
 }
 
 // undoPayload is the "undo" command's part of the v1 JSON contract. It
@@ -324,14 +325,6 @@ func runMove(w io.Writer, args []string) int {
 		return moveError(w, &mf, err)
 	}
 
-	_, err = registry.Mutate(func(r *registry.Registry) error {
-		r.AddIfNew(entry)
-		return nil
-	})
-	if err != nil {
-		return moveError(w, &mf, err)
-	}
-
 	journalEvent(journal.Record{
 		Event:        journal.Move,
 		EntryID:      entry.ID,
@@ -342,16 +335,20 @@ func runMove(w io.Writer, args []string) int {
 	if mf.asJSON {
 		v := vol
 		if err := contract.Write(w, "move", movePayload{
-			DryRun:      false,
-			Admissible:  true,
-			Source:      entry.Source,
-			Destination: entry.ExternalPath,
-			Disk:        &v,
+			DryRun:         false,
+			Admissible:     true,
+			Source:         entry.Source,
+			Destination:    entry.ExternalPath,
+			ReclaimWarning: entry.ReclaimWarning,
+			Disk:           &v,
 		}); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			return 1
 		}
 		return 0
+	}
+	if entry.ReclaimWarning != "" {
+		fmt.Fprintln(os.Stderr, "warning:", entry.ReclaimWarning)
 	}
 	fmt.Fprintln(w, "Done. Registry updated.")
 	return 0
