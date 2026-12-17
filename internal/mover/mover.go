@@ -288,90 +288,194 @@ func devOf(fi os.FileInfo) (uint64, bool) {
 	return uint64(st.Dev), true
 }
 
+// Test seams for volume changes and a stopped restore. No production caller
+// can override these through configuration or CLI flags.
+var restoreVolumeCheck = sameDestinationVolume
+var restorePublish = moveExclusive
+
 func Restore(opts RestoreOptions) error {
 	e := opts.Entry
-
-	// Defence in depth for entries that are already registered: restoring a
-	// mount point would copy the whole volume home and then RemoveAll the
-	// volume itself. Nothing is written on refusal.
 	if isMountPointPath(e.ExternalPath) {
 		return fmt.Errorf("refusing to restore: external path %s is a volume root, not a tracked external copy", e.ExternalPath)
 	}
 
-	src := e.Source
-	if _, err := os.Lstat(src + MoveBackupSuffix); !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("pending move recovery at %q; inspect its original before restoring", src+MoveBackupSuffix)
+	src, ext := e.Source, e.ExternalPath
+	marker := src + RestoreTmpSuffix
+	// A fixed, exclusively created directory is both a per-source
+	// reservation and a discoverable location after interruption. Never
+	// copy into, or remove, staging left by another operation.
+	checkOtherOperations := func() error {
+		for _, path := range []string{src + MoveBackupSuffix, src + undoTempSuffix} {
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("pending move recovery or reverse operation at %q; run repair --plan before restoring", path)
+			}
+		}
+		moves, _ := InspectPendingMoves(nil)
+		for _, p := range moves {
+			if p.Source == src {
+				return fmt.Errorf("pending move %s; run repair --plan before restoring", p.ID)
+			}
+		}
+		return nil
+	}
+	if err := checkOtherOperations(); err != nil {
+		return err
+	}
+	if err := restoreVolumeCheck(ext, e.DiskUUID); err != nil {
+		return fmt.Errorf("restore: %w", err)
 	}
 
 	fi, err := os.Lstat(src)
 	if err != nil {
 		return fmt.Errorf("stat source symlink: %w", err)
 	}
-	if fi.Mode()&os.ModeSymlink == 0 {
-		return fmt.Errorf("%s is not a symlink", src)
+	target, err := os.Readlink(src)
+	lexicalTarget := target
+	if !filepath.IsAbs(lexicalTarget) {
+		lexicalTarget = filepath.Join(filepath.Dir(src), lexicalTarget)
+	}
+	if err != nil || filepath.Clean(lexicalTarget) != filepath.Clean(ext) {
+		return fmt.Errorf("restore refused: %q is not the recorded symlink to %q", src, ext)
 	}
 
-	if _, err := os.Stat(e.ExternalPath); err != nil {
-		return ErrDiskOffline
-	}
-
-	extFi, err := os.Stat(e.ExternalPath)
+	extFi, err := os.Lstat(ext)
 	if err != nil {
-		return fmt.Errorf("stat external: %w", err)
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrDiskOffline
+		}
+		return fmt.Errorf("inspect external copy: %w", err)
+	}
+	if !extFi.IsDir() && !extFi.Mode().IsRegular() {
+		return fmt.Errorf("restore refused: external path %q is not a real file or directory", ext)
+	}
+	checkExternal := func() error {
+		if err := restoreVolumeCheck(ext, e.DiskUUID); err != nil {
+			return err
+		}
+		return stillSame(ext, extFi)
 	}
 
-	// Verify the restored copy against a manifest of the external original
-	// before any destructive step: the symlink at src stays in place until
-	// the copy is proven equivalent.
-	extManifest, err := buildManifest(e.ExternalPath)
+	if err := os.Mkdir(marker, 0o700); err != nil {
+		return fmt.Errorf("reserve restore staging %q (existing data never replaced): %w", marker, err)
+	}
+	markerInfo, err := os.Lstat(marker)
+	if err != nil {
+		return fmt.Errorf("inspect restore staging: %w", err)
+	}
+	tmp, oldLink := filepath.Join(marker, "copy"), filepath.Join(marker, "link")
+	cleanup := true
+	defer func() {
+		if cleanup && stillSame(marker, markerInfo) == nil {
+			_ = os.RemoveAll(marker)
+		}
+	}()
+
+	extManifest, err := buildManifest(ext)
 	if err != nil {
 		return fmt.Errorf("manifest external: %w", err)
 	}
-
-	// Refuse drift from the manifest persisted at move time before anything
-	// is written: restoring would delete the external copy and promote
-	// these bytes to the sole copy. Entries without a stored manifest keep
-	// today's behaviour behind one warning.
 	if err := storedManifestGate("restore", e, extManifest); err != nil {
 		return err
 	}
-
-	tmp := src + ".restore-tmp"
-	if err := copyPath(e.ExternalPath, tmp, extFi.IsDir(), opts.ProgressFn); err != nil {
-		os.RemoveAll(tmp)
+	if err := copyPath(ext, tmp, extFi.IsDir(), opts.ProgressFn); err != nil {
 		return fmt.Errorf("copy back: %w", err)
 	}
-
 	tmpManifest, err := buildManifest(tmp)
 	if err != nil {
-		os.RemoveAll(tmp)
 		return fmt.Errorf("manifest restore copy: %w", err)
 	}
 	if diffs := compareManifests(extManifest, tmpManifest); len(diffs) > 0 {
-		os.RemoveAll(tmp)
 		return newFidelityError("restore", tmp, diffs)
 	}
-
-	if err := os.Remove(src); err != nil {
-		os.RemoveAll(tmp)
-		return fmt.Errorf("remove symlink: %w", err)
+	if err := syncMoveTree(tmp); err != nil {
+		return fmt.Errorf("sync restore copy: %w", err)
+	}
+	stagedInfo, err := os.Lstat(tmp)
+	if err != nil {
+		return fmt.Errorf("inspect staged restore: %w", err)
 	}
 
-	if err := os.Rename(tmp, src); err != nil {
-		// Try to re-create symlink so we don't leave things broken
-		if symErr := os.Symlink(e.ExternalPath, src); symErr != nil {
-			os.RemoveAll(tmp)
-			return fmt.Errorf("rename restored copy: %w (and restoring symlink failed: %v)", err, symErr)
+	if err := checkOtherOperations(); err != nil {
+		return err
+	}
+	for _, check := range []func() error{
+		checkExternal,
+		func() error { return stillSame(src, fi) },
+		func() error { return stillSame(marker, markerInfo) },
+	} {
+		if err := check(); err != nil {
+			return fmt.Errorf("restore refused before publication: %w", err)
 		}
-		os.RemoveAll(tmp)
-		return fmt.Errorf("rename restored copy: %w", err)
+	}
+	current, err := buildManifest(ext)
+	if err != nil {
+		return fmt.Errorf("recheck external before restoring: %w", err)
+	}
+	if diffs := compareManifests(extManifest, current); len(diffs) > 0 {
+		return newFidelityError("restore", ext, diffs)
+	}
+	if err := checkExternal(); err != nil {
+		return fmt.Errorf("restore refused before publication: %w", err)
+	}
+	if err := stillSame(src, fi); err != nil {
+		return fmt.Errorf("restore refused before publication: %w", err)
+	}
+	if err := stillSame(tmp, stagedInfo); err != nil {
+		return fmt.Errorf("restore refused before publication: %w", err)
 	}
 
+	if err := moveExclusive(src, oldLink); err != nil {
+		return fmt.Errorf("stage old symlink: %w", err)
+	}
+	cleanup = false // A failed rollback must not discard the staged link.
+	if err := restorePublish(tmp, src); err != nil {
+		if rollbackErr := moveExclusive(oldLink, src); rollbackErr != nil {
+			return fmt.Errorf("publish restored copy: %w; rollback refused: %v; inspect staging %q and external %q", err, rollbackErr, marker, ext)
+		}
+		cleanup = true
+		return fmt.Errorf("publish restored copy: %w; original link preserved", err)
+	}
+	retained := func(err error) error {
+		return fmt.Errorf("restored copy at %q, external data not removed; inspect %q: %w", src, marker, err)
+	}
+	if err := syncManifestDir(filepath.Dir(src)); err != nil {
+		return retained(err)
+	}
+	if err := syncManifestDir(marker); err != nil {
+		return retained(err)
+	}
 	if !opts.KeepCopy {
-		if err := os.RemoveAll(e.ExternalPath); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not remove external copy %s: %v\n", e.ExternalPath, err)
+		if err := stillSame(src, stagedInfo); err != nil {
+			return retained(err)
+		}
+		installed, err := buildManifest(src)
+		if err != nil {
+			return retained(err)
+		}
+		if diffs := compareManifests(extManifest, installed); len(diffs) > 0 {
+			return retained(newFidelityError("restore cleanup", src, diffs))
+		}
+		if err := checkExternal(); err != nil {
+			return retained(err)
+		}
+		current, err := buildManifest(ext)
+		if err != nil {
+			return retained(err)
+		}
+		if diffs := compareManifests(extManifest, current); len(diffs) > 0 {
+			return retained(newFidelityError("restore cleanup", ext, diffs))
+		}
+		if err := checkExternal(); err != nil {
+			return retained(err)
+		}
+		if err := stillSame(src, stagedInfo); err != nil {
+			return retained(err)
+		}
+		if err := os.RemoveAll(ext); err != nil {
+			return fmt.Errorf("restored copy at %q; external cleanup incomplete at %q, inspect %q: %w", src, ext, marker, err)
 		}
 	}
+	cleanup = true
 	return nil
 }
 
@@ -391,6 +495,9 @@ func Restore(opts RestoreOptions) error {
 func Repair(e *registry.Entry, currentMountPoint string) error {
 	if _, err := os.Lstat(e.Source + MoveBackupSuffix); !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("pending move recovery at %q; run repair --plan before changing the link", e.Source+MoveBackupSuffix)
+	}
+	if _, err := os.Lstat(e.Source + RestoreTmpSuffix); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("pending restore recovery at %q; run repair --plan before changing the link", e.Source+RestoreTmpSuffix)
 	}
 	hadSymlink := false
 	fi, err := os.Lstat(e.Source)

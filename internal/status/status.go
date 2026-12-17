@@ -218,6 +218,10 @@ func Evaluate(e *registry.Entry, vols []disks.Volume) Entry {
 
 	m.RestoreSafe = m.SourceKind == "symlink" && extReachable
 	m.RepairSafe = (m.SourceKind == "missing" || m.SourceKind == "symlink") && (extReachable || m.DiskMounted)
+	if _, err := os.Lstat(e.Source + mover.RestoreTmpSuffix); !os.IsNotExist(err) {
+		m.RestoreSafe, m.RepairSafe = false, false
+		m.warn("pending restore recovery: inspect " + e.Source + mover.RestoreTmpSuffix)
+	}
 	m.MoveRecovery = InspectMoveMarker(e.Source)
 	if m.MoveRecovery != nil {
 		m.RestoreSafe, m.RepairSafe = false, false

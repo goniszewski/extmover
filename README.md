@@ -219,6 +219,16 @@ moves points to `repair --plan` for their paths. The existing
 link-health `status`, repair `state`, summary counts and `doctor` exit
 code are unchanged; `ok` alone does not mean reclamation finished.
 
+If restore stops, inspect the path listed as `restore-tmp` in
+`repair --plan`. A new restore reserves that directory before copying. It
+can hold `copy` (which may be partial) and `link` (the archived source
+symlink); the source itself can be a symlink, missing, or restored,
+depending on the point of interruption. Do not retry over that directory
+or delete an external copy based on its presence. Restore refuses an
+unverified volume at the recorded `/Volumes` mount and rechecks the
+installed copy before removing the external one. These guards do not
+establish power-loss durability or transactional restore of the registry.
+
 Every entry maps to exactly one repair-center state, derived from the same classifier as `status`:
 
 | state | means | actions offered |

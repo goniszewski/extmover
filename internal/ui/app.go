@@ -115,7 +115,7 @@ func (a *App) busy() bool {
 func (a *App) Init() tea.Cmd {
 	return tea.Batch(
 		func() tea.Msg {
-			r, err := registry.Load()
+			r, err := registry.LoadReadOnly()
 			return regLoadedMsg{reg: r, err: err}
 		},
 		func() tea.Msg {
@@ -187,7 +187,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if msg.entry == nil {
 			a.errMsg = "move finished but produced no entry — not recorded"
 		} else {
-			reg, err := registry.Load()
+			reg, err := registry.LoadReadOnly()
 			if err != nil {
 				a.errMsg = err.Error()
 			} else {
@@ -307,7 +307,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			// doRepair persisted the repair in its own transaction; refresh
 			// the in-memory copy from disk.
-			if r, err := registry.Load(); err == nil {
+			if r, err := registry.LoadReadOnly(); err == nil {
 				a.reg = r
 				a.list.setEntries(a.reg, a.vols)
 			}

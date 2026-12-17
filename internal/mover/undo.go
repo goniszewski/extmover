@@ -50,7 +50,7 @@ var seamCommit = registry.Mutate
 func operationMarkers(e *registry.Entry) []string {
 	return []string{
 		e.Source + MoveBackupSuffix,
-		e.Source + ".restore-tmp",
+		e.Source + RestoreTmpSuffix,
 		e.Source + undoTempSuffix,
 	}
 }

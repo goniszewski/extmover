@@ -323,7 +323,7 @@ func residue(e *registry.Entry, m Entry) []RepairResidue {
 		{ResidueRepairTmp, mover.RepairTmpSuffix,
 			"left by an interrupted repair; the next repair removes it before relinking"},
 		{ResidueRestoreTmp, mover.RestoreTmpSuffix,
-			"left by an interrupted restore; the tracked symlink at the source is untouched"},
+			"restore staging; inspect the source, external copy, and staged copy or link before changing anything"},
 	} {
 		path := e.Source + tmp.suffix
 		if _, err := os.Lstat(path); err != nil {
