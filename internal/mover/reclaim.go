@@ -18,6 +18,9 @@ const MoveBackupSuffix = ".pre-symlink-backup"
 // Keep a seam for an injected registry write/flush failure.
 var moveRegister = registry.MutateAfterSave
 
+// The link seam lets the subprocess test stop after the original rename.
+var installMoveLink = os.Symlink
+
 func stillSame(path string, expected fs.FileInfo) error {
 	fi, err := os.Lstat(path)
 	if err != nil {

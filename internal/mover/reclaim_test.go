@@ -59,6 +59,9 @@ func TestReclaimOnlyAfterDurableRegistryCommit(t *testing.T) {
 		t.Fatalf("verified move did not reclaim: %+v %v", e, err)
 	}
 	requireNotExist(t, src+MoveBackupSuffix, "completed recovery marker")
+	if m, w := InspectPendingMoves(nil); len(m) != 0 || len(w) != 0 {
+		t.Fatalf("completed move left pending records: %+v %v", m, w)
+	}
 	if target := linkTarget(t, src); target != dst {
 		t.Fatalf("wrong source link: %q", target)
 	}
@@ -105,6 +108,9 @@ func TestMoveRetainsOriginalOnLateDestinationDrift(t *testing.T) {
 	assertOriginalRetained(t, src)
 	if err := Restore(RestoreOptions{Entry: e}); err == nil || !strings.Contains(err.Error(), "pending move recovery") {
 		t.Fatalf("restore ignored pending original: %v", err)
+	}
+	if err := Repair(e, ""); err == nil || !strings.Contains(err.Error(), "pending move recovery") {
+		t.Fatalf("repair ignored pending original: %v", err)
 	}
 }
 

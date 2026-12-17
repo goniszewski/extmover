@@ -59,6 +59,13 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 		return nil, fmt.Errorf("resolve source: %w", err)
 	}
 
+	if opts.Destination != "" {
+		opts.Destination, err = filepath.Abs(opts.Destination)
+		if err != nil {
+			return nil, fmt.Errorf("resolve destination: %w", err)
+		}
+	}
+
 	// The shared preflight decides admissibility for every entry point
 	// (CLI, TUI, Finder service): exactly these checks also back
 	// `move --dry-run --json`, so a GUI and the engine cannot disagree
@@ -158,10 +165,19 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 	if err := persistManifest(entry.ID, src, dst, dstManifest); err != nil {
 		return nil, fmt.Errorf("persist integrity manifest before moving: %w", err)
 	}
+	intent := PendingMove{Version: pendingMoveVersion, ID: entry.ID, Source: src,
+		Original: backup, ExternalPath: dst, StagedPath: staged, DiskUUID: entry.DiskUUID}
+	if err := persistPendingMove(intent); err != nil {
+		return nil, fmt.Errorf("source unchanged; save pending-move record: %w", err)
+	}
 	if err := checkMoveNodes(src, dst, fi, marker, markerInfo, stage, stageInfo, entry.DiskUUID); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("source unchanged; inspect pending move %s: %w", entry.ID, err)
 	}
 	if err := moveExclusive(staged, dst); err != nil {
+		// Exclusive publish did not happen. Nothing needs recovery.
+		if clearErr := retirePendingMove(entry.ID); clearErr != nil {
+			return nil, fmt.Errorf("destination not installed: %w; pending record not retired: %v", err, clearErr)
+		}
 		return nil, fmt.Errorf("destination not installed (existing data never overwritten): %w", err)
 	}
 	if err := syncManifestDir(filepath.Dir(dst)); err != nil {
@@ -173,7 +189,7 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 	if err := moveExclusive(src, backup); err != nil {
 		return nil, fmt.Errorf("verified destination retained at %q; stage original: %w", dst, err)
 	}
-	if err := os.Symlink(dst, src); err != nil {
+	if err := installMoveLink(dst, src); err != nil {
 		if undoErr := moveExclusive(backup, src); undoErr != nil {
 			return nil, fmt.Errorf("create link: %w; rollback refused: %v; original at %q, verified copy at %q", err, undoErr, backup, dst)
 		}
@@ -198,6 +214,14 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 	}, func() {
 		if err := reclaimMovedOriginal(entry, backup, fi, stagedInfo, markerInfo, dstManifest); err != nil {
 			entry.ReclaimWarning = fmt.Sprintf("cleanup incomplete: %v; inspect recovery path %q and external copy %q", err, backup, dst)
+			return
+		}
+		if err := syncManifestDir(marker); err != nil {
+			entry.ReclaimWarning = fmt.Sprintf("original removed, but cleanup could not be synced; inspect pending move %s: %v", entry.ID, err)
+			return
+		}
+		if err := retirePendingMove(entry.ID); err != nil {
+			entry.ReclaimWarning = fmt.Sprintf("original reclaimed, but recovery record retirement failed for %s: %v", entry.ID, err)
 		}
 	})
 	if err != nil {
@@ -365,6 +389,9 @@ func Restore(opts RestoreOptions) error {
 // (the crash window of an interrupted repair), immediately: the completion
 // is then registry-only and writes nothing to the filesystem.
 func Repair(e *registry.Entry, currentMountPoint string) error {
+	if _, err := os.Lstat(e.Source + MoveBackupSuffix); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("pending move recovery at %q; run repair --plan before changing the link", e.Source+MoveBackupSuffix)
+	}
 	hadSymlink := false
 	fi, err := os.Lstat(e.Source)
 	switch {

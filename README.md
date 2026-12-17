@@ -182,7 +182,18 @@ Statuses map deterministically to fixture states:
 
 ### `repair --plan` and `repair <src>` (repair center)
 
-`extmover repair --plan [<src>] [--json]` is the repair center's read model. For every tracked entry (or one filtered source) it reports the repair-center state, the bounded actions it offers with exact paths and byte counts, residue of interrupted operations, and the entry's most recent journal event. Like `status`, it is read-only — the registry, journal, manifests and tracked trees are never written — and always exits 0. The `--json` form is a `repair` envelope with `dry_run: true` and an `entries` array; each entry carries `state`, the underlying `status`, the recorded and live paths (`source`, `external_path`, `link_target`), `actions`, `residue`, `last_event` and `warnings`.
+`extmover repair --plan [<src>] [--json]` is the repair center's read model. For every tracked entry (or one filtered source) it reports the repair-center state, the bounded actions it offers with exact paths and byte counts, residue of interrupted operations, and the entry's most recent journal event. Like `status`, it is read-only — the registry, history, pending records and tracked trees are never written. If the registry or history is unreadable, it still shows pending moves, but exits non-zero. The `--json` form is a `repair` envelope with `dry_run: true` and an `entries` array; each entry carries `state`, the underlying `status`, the recorded and live paths (`source`, `external_path`, `link_target`), `actions`, `residue`, `last_event` and `warnings`.
+
+If a process stops during a verified move, run `extmover repair --plan --json`.
+The optional `pending_moves` array is separate from registered relocations:
+it shows the recorded source, original, staging and destination paths and
+expected volume UUID even when the registry was never written. A valid
+record means the move was prepared, not that any path was published or
+verified on restart. If the expected disk is offline or mounted elsewhere,
+the old destination path is not checked. An unreadable record is reported
+under `pending_move_warnings` without hiding other moves. Pending records
+offer inspection only; keep both copies and confirm which volume and files
+are present before manual recovery.
 
 Every entry maps to exactly one repair-center state, derived from the same classifier as `status`:
 
@@ -290,16 +301,17 @@ No command ever rewrites or removes an existing line, so history outlives the re
 
 ## How it works
 
-`move` first runs the shared preflight (source readable, not already a symlink, destination free, external volume identity, free capacity) and refuses inadmissible moves before writing anything. It then copies the source to the external disk with `rsync -aH --extended-attributes` (directories) or `ditto` (files), then verifies the copy against a manifest of the original — relative paths, node kinds, SHA-256 content, logical sizes, permission modes, symlink targets, and macOS extended attributes — before anything destructive happens. After verification, ExtMover publishes the staged destination without
-overwriting any existing path, moves the original into a private
+`move` first runs the shared preflight (source readable, not already a symlink, destination free, external volume identity, free capacity) and refuses inadmissible moves before writing anything. It then copies the source to the external disk with `rsync -aH --extended-attributes` (directories) or `ditto` (files), then verifies the copy against a manifest of the original — relative paths, node kinds, SHA-256 content, logical sizes, permission modes, symlink targets, and macOS extended attributes — before anything destructive happens. After verification, ExtMover syncs a pending-move record, then publishes
+the staged destination without overwriting any existing path, moves the original into a private
 `<source>.pre-symlink-backup/original`, and installs the link. It reclaims
 the original's space only after the integrity manifest, copy, link, and
 registry are synced and a fresh check still matches both copies and the
 link. A staging mismatch leaves the original in place. A failed
 late write, changed file, or missing volume retains the recovery copy
 rather than removing it; the CLI/TUI report its path. Keep both copies
-if this happens and inspect them before manual recovery. For a registered move, `repair --plan` reports the marker. Do not retry
-into an existing destination or remove the recovery directory just to
+if this happens and inspect them before manual recovery. Pending records are
+retired after successful, synced cleanup; `repair --plan` reports retained
+records whether or not a registry entry exists. Do not retry into an existing destination or remove the recovery directory just to
 clear the warning. Close applications using the source before moving
 it; these checks are not filesystem snapshots, nor a guarantee against
 power loss or simultaneous writes.

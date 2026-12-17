@@ -99,6 +99,15 @@ func Load() (*Registry, error) {
 	return &r, nil
 }
 
+// LoadReadOnly loads the registry without creating its parent directory.
+func LoadReadOnly() (*Registry, error) {
+	r, err := loadFromPath(Path())
+	if errors.Is(err, os.ErrNotExist) {
+		return &Registry{Version: currentVersion, Entries: []*Entry{}}, nil
+	}
+	return r, err
+}
+
 // Mutate runs fn against a freshly reloaded registry while holding an
 // exclusive advisory lock, then persists the result atomically. Mutators in
 // concurrent processes (CLI, TUI, Finder service) serialize on the lock and

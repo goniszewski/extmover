@@ -12,6 +12,7 @@ import (
 	"extmover/internal/contract"
 	"extmover/internal/disks"
 	"extmover/internal/journal"
+	"extmover/internal/mover"
 	"extmover/internal/registry"
 	"extmover/internal/status"
 )
@@ -605,4 +606,91 @@ func reflectActions(got, want []string) bool {
 
 func reflectPaths(got, want []string) bool {
 	return reflectActions(got, want)
+}
+
+func TestRepairPlanShowsPendingMoveWithoutRegistry(t *testing.T) {
+	pinClock(t)
+	inTempHome(t)
+	pinVolumes(t, nil)
+	root := t.TempDir()
+	src := filepath.Join(root, "unregistered-source")
+	dst := filepath.Join(root, "volume", "copy")
+	original := filepath.Join(src+".pre-symlink-backup", "original")
+	stage := filepath.Join(filepath.Dir(dst), ".extmover-copy-fixture", "copy")
+	dir := filepath.Join(registry.Dir(), "pending-moves")
+	const id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := mover.PendingMove{Version: 1, ID: id, Source: src, Original: original,
+		ExternalPath: dst, StagedPath: stage, DiskUUID: "fixture-uuid"}
+	record, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordPath := filepath.Join(dir, id+".json")
+	if err := os.WriteFile(recordPath, record, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bad.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, original, "preserved")
+	writeTestFile(t, dst, "preserved")
+
+	var prior string
+	for i := 0; i < 2; i++ {
+		var buf bytes.Buffer
+		if code := runRepair(&buf, []string{"--plan", src, "--json"}); code != 0 {
+			t.Fatalf("exit %d: %s", code, &buf)
+		}
+		var payload repairPlanPayload
+		if err := json.Unmarshal(buf.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if len(payload.Entries) != 0 || len(payload.PendingMoves) != 1 || len(payload.PendingMoveWarnings) != 1 ||
+			payload.PendingMoves[0].PendingMove != p || payload.PendingMoves[0].OriginalState != "present_unverified" ||
+			payload.PendingMoves[0].DestinationState != "not_checked" {
+			t.Fatalf("pending move lost or overclaimed: %s", &buf)
+		}
+		if i != 0 && buf.String() != prior {
+			t.Fatalf("unchanged state produced a different plan: %s", &buf)
+		}
+		prior = buf.String()
+		b, err := os.ReadFile(recordPath)
+		if err != nil || !bytes.Equal(b, record) {
+			t.Fatalf("intent changed: %q %v", b, err)
+		}
+		for _, path := range []string{original, dst} {
+			b, err := os.ReadFile(path)
+			if err != nil || string(b) != "preserved" {
+				t.Fatalf("copy changed: %s %q %v", path, b, err)
+			}
+		}
+		if _, err := os.Stat(registry.Path()); !os.IsNotExist(err) {
+			t.Fatalf("unexpected registry write: %v", err)
+		}
+	}
+	var text bytes.Buffer
+	if code := runRepair(&text, []string{"--plan"}); code != 0 || !strings.Contains(text.String(), original) ||
+		!strings.Contains(text.String(), "fixture-uuid") || !strings.Contains(text.String(), "inspect only") {
+		t.Fatalf("pending move missing from text: %d %s", code, &text)
+	}
+
+	// Registry corruption must not hide independent recovery records; keep
+	// the non-zero exit so automation does not mistake this for full health.
+	if err := os.WriteFile(registry.Path(), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var corrupt bytes.Buffer
+	captureStderr(t, func() {
+		if code := runRepair(&corrupt, []string{"--plan", "--json"}); code != 1 {
+			t.Errorf("corrupt registry returned %d", code)
+		}
+	})
+	var payload repairPlanPayload
+	if err := json.Unmarshal(corrupt.Bytes(), &payload); err != nil ||
+		len(payload.PendingMoves) != 1 || payload.PendingMoves[0].Original != original {
+		t.Fatalf("pending path lost on corrupt registry: %s (%v)", &corrupt, err)
+	}
 }
