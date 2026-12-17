@@ -960,3 +960,17 @@ func TestMoveActualRefusedCollisionLeavesNoTrace(t *testing.T) {
 		t.Fatalf("refused move registered entries: %+v", reg.Entries)
 	}
 }
+
+func TestListInspectionDoesNotCreateRegistry(t *testing.T) {
+	inTempHome(t)
+	pinVolumes(t, nil)
+	for _, args := range [][]string{nil, {"--json"}} {
+		var out bytes.Buffer
+		if code := runList(&out, args); code != 0 {
+			t.Fatalf("list exit %d: %s", code, &out)
+		}
+		if _, err := os.Lstat(registry.Dir()); !os.IsNotExist(err) {
+			t.Fatalf("list created state: %v", err)
+		}
+	}
+}

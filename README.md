@@ -191,7 +191,10 @@ expected volume UUID even when the registry was never written. A valid
 record means the move was prepared, not that any path was published or
 verified on restart. If the expected disk is offline or mounted elsewhere,
 the old destination path is not checked. An unreadable record is reported
-under `pending_move_warnings` without hiding other moves. Pending records
+under `pending_move_warnings` without hiding other moves. The same optional
+arrays appear in `list --json` and `status --json`, including for moves not
+yet in the registry. `list --json` leaves the registry entry format intact
+and adds `move_recovery` only to affected rows. Pending records
 offer inspection only; keep both copies and confirm which volume and files
 are present before manual recovery.
 
@@ -199,7 +202,20 @@ A registered row with a move-backup marker shows **Recovery needed** in
 the CLI and **RECOVERY** in the terminal list. When the saved original is
 present, the repair preview identifies it alongside the external copy. The
 optional JSON `move_recovery` object records the marker and, when observed,
-the original path on `status` and `repair --plan` entries. The existing
+the original path on `list`, `status` and `repair --plan` entries.
+A `recovery_state` describes what can be observed right now:
+
+- `original_retained`: the original is visible in the backup directory.
+- `possible_rollback`: a real source and the expected external path exist,
+  with no registry row or retained original observed. An interrupted move
+  before the link was installed can look the same.
+- `possible_journal_residue`: a matching registered move and its expected
+  link and external path are visible, with no retained original observed.
+- `inspect`: the observations do not support a more specific description.
+
+These are snapshots, not proof of completion or content equality. Do not
+delete a copy or journal based on a report. A TUI warning for unregistered
+moves points to `repair --plan` for their paths. The existing
 link-health `status`, repair `state`, summary counts and `doctor` exit
 code are unchanged; `ok` alone does not mean reclamation finished.
 

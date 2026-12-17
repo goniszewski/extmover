@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -179,5 +180,34 @@ func TestRepairPreviewShowsRecoverySeparatelyFromLinkHealth(t *testing.T) {
 		!strings.Contains(got, "original") || !strings.Contains(got, "healthy") ||
 		!strings.Contains(got, e.ExternalPath) || strings.Contains(got, "enter to relink") {
 		t.Fatalf("repair preview lost status, paths or mutation guard: %s", got)
+	}
+}
+
+func TestUnregisteredPendingMoveIsVisibleInEmptyList(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	id := "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	s := filepath.Join(t.TempDir(), "source")
+	dir := filepath.Join(registry.Dir(), "pending-moves")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	intent := mover.PendingMove{Version: 1, ID: id, Source: s,
+		Original:     filepath.Join(s+mover.MoveBackupSuffix, "original"),
+		ExternalPath: filepath.Join(filepath.Dir(s), "external"),
+		StagedPath:   filepath.Join(filepath.Dir(s), ".extmover-copy-fixture", "copy")}
+	data, err := json.Marshal(intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, id+".json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := newListModel()
+	m.setEntries(&registry.Registry{}, nil)
+	if view := m.view(); !strings.Contains(view, "pending moves") || !strings.Contains(view, "repair --plan") || strings.Contains(view, "Press m") {
+		t.Fatalf("missing read-only guidance: %s", view)
+	}
+	if _, err := os.Lstat(registry.Path()); !os.IsNotExist(err) {
+		t.Fatalf("list created registry: %v", err)
 	}
 }

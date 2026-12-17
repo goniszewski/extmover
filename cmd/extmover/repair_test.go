@@ -638,6 +638,19 @@ func TestRepairPlanShowsPendingMoveWithoutRegistry(t *testing.T) {
 	writeTestFile(t, original, "preserved")
 	writeTestFile(t, dst, "preserved")
 
+	// Inventory must surface an intent even when there is no registry row,
+	// without creating one or changing the output schema for clean entries.
+	var list bytes.Buffer
+	if code := runList(&list, []string{"--json"}); code != 0 {
+		t.Fatalf("list exit %d: %s", code, &list)
+	}
+	var inventory listPayload
+	if err := json.Unmarshal(list.Bytes(), &inventory); err != nil || len(inventory.Entries) != 0 ||
+		len(inventory.Pending) != 1 || inventory.Pending[0].State != status.RecoveryOriginalRetained ||
+		len(inventory.Warnings) != 1 {
+		t.Fatalf("pending move not exposed by list: %s (%v)", &list, err)
+	}
+
 	var prior string
 	for i := 0; i < 2; i++ {
 		var buf bytes.Buffer
@@ -724,6 +737,15 @@ func TestRegisteredRecoveryIsVisibleWithoutChangingLinkHealth(t *testing.T) {
 			if strings.Contains(out, shown) != pending {
 				t.Errorf("%s recovery label pending=%v: %s", name, pending, out)
 			}
+		}
+		var listJSON bytes.Buffer
+		if runList(&listJSON, []string{"--json"}) != 0 {
+			t.Fatal("list --json failed")
+		}
+		var inventory listPayload
+		if err := json.Unmarshal(listJSON.Bytes(), &inventory); err != nil || len(inventory.Entries) != 1 ||
+			(inventory.Entries[0].MoveRecovery != nil) != pending {
+			t.Fatalf("bad inventory: %s (%v)", &listJSON, err)
 		}
 		var stat statusPayload
 		var plan repairPlanPayload

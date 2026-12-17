@@ -69,7 +69,7 @@ func (m *repairModel) resize(w, _ int) {
 // disk right now. Nothing is written.
 func repairPreviewCmd(entry *registry.Entry) tea.Cmd {
 	return func() tea.Msg {
-		reg, err := registry.Load()
+		reg, err := registry.LoadReadOnly()
 		if err != nil {
 			return startRepairMsg{entry: entry, err: err}
 		}
@@ -163,7 +163,9 @@ func (m repairModel) view() string {
 		b.WriteString("\n  " + styleHelp.Render("enter to relink • esc to cancel"))
 	default:
 		reason := "nothing to relink for this state"
-		if ok && a.Reason != "" {
+		if p.MoveRecovery != nil {
+			reason = "inspect the pending move before changing the link"
+		} else if ok && a.Reason != "" {
 			reason = a.Reason
 		}
 		b.WriteString("  Recreate-link is not offered: " + reason + "\n")

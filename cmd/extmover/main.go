@@ -104,7 +104,13 @@ func runTUI() {
 // listPayload is the "list" command's part of the v1 JSON contract. The
 // entry objects keep the registry's snake_case keys unchanged.
 type listPayload struct {
-	Entries []*registry.Entry `json:"entries"`
+	Entries []listEntry `json:"entries"`
+	status.RecoveryReport
+}
+
+type listEntry struct {
+	*registry.Entry
+	MoveRecovery *status.MoveRecovery `json:"move_recovery,omitempty"`
 }
 
 // disksPayload is the "disks" command's part of the v1 JSON contract.
@@ -124,6 +130,7 @@ type versionPayload struct {
 // statusPayload is the "status" command's part of the v1 JSON contract: the
 // shared live read model (internal/status) plus per-status counts.
 type statusPayload struct {
+	status.RecoveryReport
 	Entries []status.Entry `json:"entries"`
 	Summary status.Summary `json:"summary"`
 }
@@ -161,7 +168,7 @@ type undoPayload struct {
 }
 
 func cmdList(args []string) {
-	runList(os.Stdout, args)
+	os.Exit(runList(os.Stdout, args))
 }
 
 // cliStatusLabel maps the shared classifier's five states to the labels the
@@ -191,27 +198,57 @@ func cliRecoveryLabel(base string, recovery *status.MoveRecovery) string {
 	return base
 }
 
-func runList(w io.Writer, args []string) {
-	fs := flag.NewFlagSet("list", flag.ExitOnError)
+func runList(w io.Writer, args []string) int {
+	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "output JSON")
-	fs.Parse(args)
-
-	reg, err := registry.Load()
-	die(err)
-
-	if *asJSON {
-		die(contract.Write(w, "list", listPayload{Entries: reg.Entries}))
-		return
+	if err := fs.Parse(args); err != nil {
+		return 1
 	}
 
+	reg, err := registry.LoadReadOnly()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error reading registry:", err)
+	}
 	vols, _ := listExternal()
-	entries, _ := status.EvaluateAll(reg, vols)
-	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "SOURCE\tDISK\tSIZE\tSTATUS")
-	for _, e := range entries {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.Source, e.DiskName, humanBytes(e.RecordedSizeBytes), cliRecoveryLabel(cliStatusLabel(e.Status), e.MoveRecovery))
+	recovery := status.InspectRecovery(reg, vols)
+	if *asJSON {
+		payload := listPayload{Entries: []listEntry{}, RecoveryReport: recovery}
+		if reg != nil {
+			for _, e := range reg.Entries {
+				payload.Entries = append(payload.Entries, listEntry{
+					Entry: e, MoveRecovery: recovery.ForSource(e.Source, status.InspectMoveMarker(e.Source)),
+				})
+			}
+		}
+		if writeErr := contract.Write(w, "list", payload); writeErr != nil {
+			fmt.Fprintln(os.Stderr, "error:", writeErr)
+			return 1
+		}
+	} else {
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "SOURCE\tDISK\tSIZE\tSTATUS")
+		if reg != nil {
+			entries, _ := status.EvaluateAllWithRecovery(reg, vols, recovery)
+			for _, e := range entries {
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.Source, e.DiskName, humanBytes(e.RecordedSizeBytes), cliRecoveryLabel(cliStatusLabel(e.Status), e.MoveRecovery))
+			}
+		}
+		tw.Flush()
+		writePendingSummary(w, recovery)
 	}
-	tw.Flush()
+	if err != nil {
+		return 1
+	}
+	return 0
+}
+
+func writePendingSummary(w io.Writer, recovery status.RecoveryReport) {
+	for _, p := range recovery.Pending {
+		fmt.Fprintf(w, "%s: %q (run repair --plan for paths)\n", status.RecoveryLabel(p.State), p.Source)
+	}
+	for _, warning := range recovery.Warnings {
+		fmt.Fprintf(w, "  ! %s\n", warning)
+	}
 }
 
 // runStatus prints the shared live read model for every registry entry and
@@ -227,16 +264,17 @@ func runStatus(w io.Writer, args []string) int {
 		return 1
 	}
 
-	reg, err := registry.Load()
+	reg, err := registry.LoadReadOnly()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
 	}
 	vols, _ := listExternal()
-	entries, summary := status.EvaluateAll(reg, vols)
+	recovery := status.InspectRecovery(reg, vols)
+	entries, summary := status.EvaluateAllWithRecovery(reg, vols, recovery)
 
 	if *asJSON {
-		if err := contract.Write(w, "status", statusPayload{Entries: entries, Summary: summary}); err != nil {
+		if err := contract.Write(w, "status", statusPayload{Entries: entries, Summary: summary, RecoveryReport: recovery}); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			return 1
 		}
@@ -256,6 +294,7 @@ func runStatus(w io.Writer, args []string) int {
 		}
 	}
 	tw.Flush()
+	writePendingSummary(w, recovery)
 	return 0
 }
 
@@ -1480,10 +1519,10 @@ func runRestore(w io.Writer, args []string) int {
 // source). Additive fields on a "repair" envelope; dry_run marks it as the
 // read-only form of the command.
 type repairPlanPayload struct {
-	DryRun              bool                          `json:"dry_run"`
-	Entries             []status.RepairPlanEntry      `json:"entries"`
-	PendingMoves        []mover.PendingMoveInspection `json:"pending_moves,omitempty"`
-	PendingMoveWarnings []string                      `json:"pending_move_warnings,omitempty"`
+	DryRun              bool                     `json:"dry_run"`
+	Entries             []status.RepairPlanEntry `json:"entries"`
+	PendingMoves        []status.PendingRecovery `json:"pending_moves,omitempty"`
+	PendingMoveWarnings []string                 `json:"pending_move_warnings,omitempty"`
 }
 
 // repairFlags carries the parsed `repair` command line.
@@ -1522,8 +1561,9 @@ func runRepair(w io.Writer, args []string) int {
 // and like status it is a read model that exits 0.
 func runRepairPlan(w io.Writer, rf repairFlags) int {
 	vols, _ := listExternal()
-	pending, warnings := mover.InspectPendingMoves(vols)
 	reg, err := registry.LoadReadOnly()
+	recovery := status.InspectRecovery(reg, vols)
+	pending, warnings := recovery.Pending, recovery.Warnings
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error reading registry:", err)
 	}
@@ -1536,7 +1576,7 @@ func runRepairPlan(w io.Writer, rf repairFlags) int {
 	invalidState := err != nil || journalErr != nil
 	plan := []status.RepairPlanEntry{}
 	if reg != nil && !invalidState {
-		plan = status.BuildRepairPlan(reg, vols, recs)
+		plan = status.BuildRepairPlanWithRecovery(reg, vols, recs, recovery)
 	}
 	if rf.source != "" {
 		abs, err := filepath.Abs(expandHome(rf.source))
@@ -1545,22 +1585,10 @@ func runRepairPlan(w io.Writer, rf repairFlags) int {
 			return 1
 		}
 		plan = slices.DeleteFunc(plan, func(p status.RepairPlanEntry) bool { return p.Source != abs })
-		pending = slices.DeleteFunc(pending, func(p mover.PendingMoveInspection) bool { return p.Source != abs })
+		pending = slices.DeleteFunc(pending, func(p status.PendingRecovery) bool { return p.Source != abs })
 		if !invalidState && len(plan) == 0 && len(pending) == 0 && len(warnings) == 0 {
 			fmt.Fprintln(os.Stderr, "error:", fmt.Errorf("no registry entry for %s and no pending move", abs))
 			return 1
-		}
-	}
-	// Do not recommend mutation while the same source has an unresolved
-	// move, even if a separate registry row looks healthy.
-	for i := range plan {
-		for _, p := range pending {
-			if p.Source == plan[i].Source {
-				plan[i].Actions = slices.DeleteFunc(plan[i].Actions, func(a status.RepairAction) bool {
-					return a.Action == status.ActionRecreateLink || a.Action == status.ActionRestoreSource
-				})
-				break
-			}
 		}
 	}
 	if rf.asJSON {
@@ -1573,7 +1601,7 @@ func runRepairPlan(w io.Writer, rf repairFlags) int {
 	} else {
 		writeRepairPlanText(w, plan)
 		for _, p := range pending {
-			fmt.Fprintf(w, "Pending move %s (inspect only; do not delete either copy):\n", p.ID)
+			fmt.Fprintf(w, "Pending move %s: %s (inspect only; do not delete either copy):\n", p.ID, status.RecoveryLabel(p.State))
 			fmt.Fprintf(w, "  source: %q\n  original: %q (%s)\n  destination: %q (%s)\n  staging: %q\n",
 				p.Source, p.Original, p.OriginalState, p.ExternalPath, p.DestinationState, p.StagedPath)
 			fmt.Fprintf(w, "  expected volume UUID: %q (%s)\n", p.DiskUUID, p.VolumeState)
@@ -1906,13 +1934,14 @@ func cmdDoctor(args []string) {
 // exits 1 when any entry is not ok (offline counts as needing attention:
 // the external copy cannot be verified until its disk mounts).
 func runDoctor(w io.Writer, args []string) int {
-	reg, err := registry.Load()
+	reg, err := registry.LoadReadOnly()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
 	}
 	vols, _ := listExternal()
-	entries, _ := status.EvaluateAll(reg, vols)
+	recovery := status.InspectRecovery(reg, vols)
+	entries, _ := status.EvaluateAllWithRecovery(reg, vols, recovery)
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "STATUS\tSOURCE\tEXTERNAL")
 	problems := 0
@@ -1923,6 +1952,7 @@ func runDoctor(w io.Writer, args []string) int {
 		fmt.Fprintf(tw, "%s\t%s\t%s\n", cliRecoveryLabel(cliStatusLabel(e.Status), e.MoveRecovery), e.Source, e.ExternalPath)
 	}
 	tw.Flush()
+	writePendingSummary(w, recovery)
 	if problems > 0 {
 		fmt.Fprintf(os.Stderr, "doctor: %d entries need attention\n", problems)
 		return 1

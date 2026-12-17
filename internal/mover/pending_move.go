@@ -156,6 +156,33 @@ func pendingPathState(path string) string {
 	}
 }
 
+// pendingOriginalState checks the backup relative to an open real marker.
+func pendingOriginalState(path string) string {
+	fd, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return "missing"
+	}
+	if err != nil {
+		return "unreadable"
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	switch err := unix.Fstatat(fd, filepath.Base(path), &st, unix.AT_SYMLINK_NOFOLLOW); {
+	case errors.Is(err, os.ErrNotExist):
+		return "missing"
+	case err != nil:
+		return "unreadable"
+	}
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFDIR, unix.S_IFREG:
+		return "present_unverified"
+	case unix.S_IFLNK:
+		return "symlink_unverified"
+	default:
+		return "unreadable"
+	}
+}
+
 // InspectPendingMoves lists records without creating state or touching the
 // contents of any copy. A bad record is reported without hiding good records.
 func InspectPendingMoves(vols []disks.Volume) (moves []PendingMoveInspection, warnings []string) {
@@ -187,7 +214,7 @@ func InspectPendingMoves(vols []disks.Volume) (moves []PendingMoveInspection, wa
 			continue
 		}
 		m := PendingMoveInspection{PendingMove: p, VolumeState: "unknown",
-			OriginalState: pendingPathState(p.Original), DestinationState: "not_checked"}
+			OriginalState: pendingOriginalState(p.Original), DestinationState: "not_checked"}
 		if p.DiskUUID != "" {
 			m.VolumeState = "not_observed"
 			for _, vol := range vols {

@@ -31,6 +31,7 @@ type listModel struct {
 	filtering bool
 	rows      []entryRow
 	allRows   []entryRow
+	recovery  status.RecoveryReport
 }
 
 func newListModel() listModel {
@@ -87,9 +88,11 @@ func (m *listModel) resize(w, h int) {
 }
 
 func (m *listModel) setEntries(reg *registry.Registry, vols []disks.Volume) {
+	m.recovery = status.InspectRecovery(reg, vols)
 	m.allRows = make([]entryRow, 0, len(reg.Entries))
 	for _, e := range reg.Entries {
 		live := status.Evaluate(e, vols)
+		live.MoveRecovery = m.recovery.ForSource(e.Source, live.MoveRecovery)
 		m.allRows = append(m.allRows, entryRow{entry: e, status: entryStatus(live), recovery: live.MoveRecovery})
 	}
 	m.applyFilter()
@@ -275,13 +278,22 @@ func (m listModel) view() string {
 	if m.filtering {
 		count = "  filter: " + m.filter.View()
 	}
+	message := ""
+	if len(m.recovery.Pending) > 0 {
+		message += fmt.Sprintf("  %s\n", styleWarn.Render(fmt.Sprintf("%d pending moves · run repair --plan for paths", len(m.recovery.Pending))))
+	}
+	if len(m.recovery.Warnings) > 0 {
+		message += "  " + styleWarn.Render("Some pending move records could not be read · run repair --plan") + "\n"
+	}
 	if len(m.allRows) == 0 {
+		if message != "" {
+			return count + "\n" + message
+		}
 		return count + "\n\n  No entries yet. Press m to move a file to external disk.\n"
 	}
-	message := ""
 	if i := m.table.Cursor(); !m.filtering && i >= 0 && i < len(m.rows) {
 		if r := m.rows[i].recovery; r != nil {
-			message = "  " + styleWarn.Render(r.Label()) + " · f for paths\n"
+			message += "  " + styleWarn.Render(r.Label()) + " · f for paths\n"
 		}
 	}
 	return count + "\n" + message + m.table.View()

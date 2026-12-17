@@ -157,9 +157,13 @@ func RepairStateOf(e *registry.Entry, m Entry) RepairState {
 // model. It is read-only: nothing is written, and the journal records are
 // only read to cite each entry's most recent event.
 func BuildRepairPlan(reg *registry.Registry, vols []disks.Volume, recs []journal.Record) []RepairPlanEntry {
+	return BuildRepairPlanWithRecovery(reg, vols, recs, InspectRecovery(reg, vols))
+}
+
+func BuildRepairPlanWithRecovery(reg *registry.Registry, vols []disks.Volume, recs []journal.Record, recovery RecoveryReport) []RepairPlanEntry {
 	entries := make([]RepairPlanEntry, 0, len(reg.Entries))
 	for _, e := range reg.Entries {
-		entries = append(entries, buildRepairPlanEntry(e, vols, recs))
+		entries = append(entries, buildRepairPlanEntry(e, vols, recs, recovery))
 	}
 	return entries
 }
@@ -168,7 +172,7 @@ func BuildRepairPlan(reg *registry.Registry, vols []disks.Volume, recs []journal
 // BuildRepairPlan reports per entry, for callers that preview a single
 // selected entry. Read-only like BuildRepairPlan.
 func BuildRepairPlanEntry(e *registry.Entry, vols []disks.Volume, recs []journal.Record) RepairPlanEntry {
-	return buildRepairPlanEntry(e, vols, recs)
+	return buildRepairPlanEntry(e, vols, recs, InspectRecovery(&registry.Registry{Entries: []*registry.Entry{e}}, vols))
 }
 
 // RepairRefusal names why recreate-link must not run against this live
@@ -193,8 +197,11 @@ func RepairRefusal(state RepairState, m Entry) string {
 	return ""
 }
 
-func buildRepairPlanEntry(e *registry.Entry, vols []disks.Volume, recs []journal.Record) RepairPlanEntry {
+func buildRepairPlanEntry(e *registry.Entry, vols []disks.Volume, recs []journal.Record, recovery RecoveryReport) RepairPlanEntry {
 	m := Evaluate(e, vols)
+	if r := recovery.ForSource(e.Source, m.MoveRecovery); r != nil {
+		m.MoveRecovery, m.RepairSafe, m.RestoreSafe = r, false, false
+	}
 	state := RepairStateOf(e, m)
 
 	p := RepairPlanEntry{

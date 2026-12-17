@@ -50,15 +50,16 @@ const (
 
 // MoveRecovery describes a retained move marker independently of link health.
 type MoveRecovery struct {
+	State        string `json:"recovery_state,omitempty"`
 	MarkerPath   string `json:"marker_path"`
 	OriginalPath string `json:"original_path,omitempty"`
 }
 
 func (r MoveRecovery) Label() string {
 	if r.OriginalPath != "" {
-		return "Recovery needed: original retained"
+		return RecoveryLabel(RecoveryOriginalRetained)
 	}
-	return "Recovery needed: inspect move backup"
+	return RecoveryLabel(r.State)
 }
 
 // Entry is one registry entry's read model: the recorded registry fields
@@ -112,10 +113,17 @@ type Summary struct {
 // EvaluateAll classifies every entry in reg against the live external volume
 // list and returns the read model with per-status counts.
 func EvaluateAll(reg *registry.Registry, vols []disks.Volume) ([]Entry, Summary) {
+	return EvaluateAllWithRecovery(reg, vols, InspectRecovery(reg, vols))
+}
+
+func EvaluateAllWithRecovery(reg *registry.Registry, vols []disks.Volume, recovery RecoveryReport) ([]Entry, Summary) {
 	entries := make([]Entry, 0, len(reg.Entries))
 	var s Summary
 	for _, e := range reg.Entries {
 		m := Evaluate(e, vols)
+		if r := recovery.ForSource(e.Source, m.MoveRecovery); r != nil {
+			m.MoveRecovery, m.RepairSafe, m.RestoreSafe = r, false, false
+		}
 		entries = append(entries, m)
 		s.Total++
 		switch m.Status {
@@ -210,22 +218,30 @@ func Evaluate(e *registry.Entry, vols []disks.Volume) Entry {
 
 	m.RestoreSafe = m.SourceKind == "symlink" && extReachable
 	m.RepairSafe = (m.SourceKind == "missing" || m.SourceKind == "symlink") && (extReachable || m.DiskMounted)
-	marker := e.Source + mover.MoveBackupSuffix
-	if info, err := os.Lstat(marker); !os.IsNotExist(err) {
-		m.RestoreSafe = false
-		m.RepairSafe = false
-		m.MoveRecovery = &MoveRecovery{MarkerPath: marker}
-		// An empty or unreadable marker does not establish that the
-		// original is still there. Do not follow a symlink marker.
-		if err == nil && info.IsDir() {
-			original := filepath.Join(marker, "original")
-			if fi, err := os.Lstat(original); err == nil && (fi.IsDir() || fi.Mode().IsRegular()) {
-				m.MoveRecovery.OriginalPath = original
-			}
-		}
-		m.warn("pending move recovery: inspect " + marker)
+	m.MoveRecovery = InspectMoveMarker(e.Source)
+	if m.MoveRecovery != nil {
+		m.RestoreSafe, m.RepairSafe = false, false
+		m.warn("pending move recovery: inspect " + m.MoveRecovery.MarkerPath)
 	}
 	return m
+}
+
+// InspectMoveMarker is independent of volume and link checks, so inventory
+// commands need not walk or resolve the registered destination.
+func InspectMoveMarker(source string) *MoveRecovery {
+	marker := source + mover.MoveBackupSuffix
+	info, err := os.Lstat(marker)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	r := &MoveRecovery{MarkerPath: marker, State: RecoveryInspect}
+	if err == nil && info.IsDir() {
+		original := filepath.Join(marker, "original")
+		if realSource(original) {
+			r.OriginalPath, r.State = original, RecoveryOriginalRetained
+		}
+	}
+	return r
 }
 
 func (m *Entry) warn(s string) {
