@@ -195,6 +195,14 @@ under `pending_move_warnings` without hiding other moves. Pending records
 offer inspection only; keep both copies and confirm which volume and files
 are present before manual recovery.
 
+A registered row with a move-backup marker shows **Recovery needed** in
+the CLI and **RECOVERY** in the terminal list. When the saved original is
+present, the repair preview identifies it alongside the external copy. The
+optional JSON `move_recovery` object records the marker and, when observed,
+the original path on `status` and `repair --plan` entries. The existing
+link-health `status`, repair `state`, summary counts and `doctor` exit
+code are unchanged; `ok` alone does not mean reclamation finished.
+
 Every entry maps to exactly one repair-center state, derived from the same classifier as `status`:
 
 | state | means | actions offered |

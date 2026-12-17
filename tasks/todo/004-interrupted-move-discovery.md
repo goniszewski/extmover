@@ -100,3 +100,22 @@ still matched. A successful move retires the record after reclaim. The
 Apple Silicon CLI and mover test executable cross-compiled; neither was
 run on macOS. The three APFS interruption cuts, native round trip and
 physical-drive tests remain open.
+
+## Native baseline and status follow-up
+
+Robert's local validation passed on the exact draft head `2a2c283` (tree
+`9cd04822`), M4, macOS 27.0.1 (26A434), Go 1.27.3. On the disposable
+APFS image, native ditto/openrsync completed move, verify and undo, preserving
+bytes, file mode, a symlink and an xattr. All three native SIGKILL cuts also
+preserved both copies and exposed pending recovery. Owners/group, timestamps,
+ACLs, resource forks, sparse files and physical failure modes were not
+qualified by that run.
+
+For a new status candidate, retest the after-registry cut and the normal
+reclaim control on a new disposable image or unique test directory. Inspect
+both with the freshly built CLI. The interrupted registered row must show
+Recovery needed and both copy paths in the human repair view, while JSON
+retains `status: ok` and `state: healthy` and adds `move_recovery`.
+The TUI list should show RECOVERY, with the original and destination in the
+repair preview (`f`). A normal verified move must show no recovery marker,
+badge or JSON object. No auto-cleanup is authorized by the recovery view.

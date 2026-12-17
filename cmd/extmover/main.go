@@ -184,6 +184,13 @@ func cliStatusLabel(s status.Status) string {
 	}
 }
 
+func cliRecoveryLabel(base string, recovery *status.MoveRecovery) string {
+	if recovery != nil {
+		return recovery.Label() + " (link: " + base + ")"
+	}
+	return base
+}
+
 func runList(w io.Writer, args []string) {
 	fs := flag.NewFlagSet("list", flag.ExitOnError)
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -202,7 +209,7 @@ func runList(w io.Writer, args []string) {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "SOURCE\tDISK\tSIZE\tSTATUS")
 	for _, e := range entries {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.Source, e.DiskName, humanBytes(e.RecordedSizeBytes), cliStatusLabel(e.Status))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.Source, e.DiskName, humanBytes(e.RecordedSizeBytes), cliRecoveryLabel(cliStatusLabel(e.Status), e.MoveRecovery))
 	}
 	tw.Flush()
 }
@@ -243,7 +250,7 @@ func runStatus(w io.Writer, args []string) int {
 		if e.DiskMounted {
 			mounted = "yes"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.Status, e.Source, e.DiskName, mounted)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", cliRecoveryLabel(string(e.Status), e.MoveRecovery), e.Source, e.DiskName, mounted)
 		for _, warning := range e.Warnings {
 			fmt.Fprintf(tw, "  ! %s\n", warning)
 		}
@@ -1594,7 +1601,10 @@ func writeRepairPlanText(w io.Writer, entries []status.RepairPlanEntry) {
 	}
 	fmt.Fprintln(w, "Repair plan (read-only, nothing written):")
 	for _, p := range entries {
-		fmt.Fprintf(w, "%s  %s\n", p.State, p.Source)
+		fmt.Fprintf(w, "%s  %s\n", cliRecoveryLabel(string(p.State), p.MoveRecovery), p.Source)
+		if p.MoveRecovery != nil && p.MoveRecovery.OriginalPath != "" {
+			fmt.Fprintf(w, "  original: %q\n  external: %q\n", p.MoveRecovery.OriginalPath, p.ExternalPath)
+		}
 		fmt.Fprintf(w, "  status %s, disk %s, mounted: %v\n", p.Status, displayDiskName(p), p.DiskMounted)
 		for _, a := range p.Actions {
 			switch a.Action {
@@ -1910,7 +1920,7 @@ func runDoctor(w io.Writer, args []string) int {
 		if e.Status != status.StatusOK {
 			problems++
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", cliStatusLabel(e.Status), e.Source, e.ExternalPath)
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", cliRecoveryLabel(cliStatusLabel(e.Status), e.MoveRecovery), e.Source, e.ExternalPath)
 	}
 	tw.Flush()
 	if problems > 0 {

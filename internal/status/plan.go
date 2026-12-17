@@ -117,10 +117,11 @@ type RepairPlanEntry struct {
 	DiskName     string      `json:"disk_name"`
 	DiskMounted  bool        `json:"disk_mounted"`
 
-	Actions   []RepairAction  `json:"actions"`
-	Residue   []RepairResidue `json:"residue,omitempty"`
-	LastEvent *LastEvent      `json:"last_event,omitempty"`
-	Warnings  []string        `json:"warnings,omitempty"`
+	Actions      []RepairAction  `json:"actions"`
+	Residue      []RepairResidue `json:"residue,omitempty"`
+	LastEvent    *LastEvent      `json:"last_event,omitempty"`
+	MoveRecovery *MoveRecovery   `json:"move_recovery,omitempty"`
+	Warnings     []string        `json:"warnings,omitempty"`
 }
 
 // RepairStateOf maps a live status read model to the repair-center state.
@@ -208,6 +209,7 @@ func buildRepairPlanEntry(e *registry.Entry, vols []disks.Volume, recs []journal
 		DiskMounted:  m.DiskMounted,
 		Residue:      residue(e, m),
 		LastEvent:    lastEvent(e, recs),
+		MoveRecovery: m.MoveRecovery,
 		Warnings:     m.Warnings,
 	}
 
@@ -237,6 +239,9 @@ func buildRepairPlanEntry(e *registry.Entry, vols []disks.Volume, recs []journal
 // mover.Repair itself require.
 func recreateLinkAction(e *registry.Entry, m Entry, state RepairState) (RepairAction, bool) {
 	a := RepairAction{Action: ActionRecreateLink}
+	if m.MoveRecovery != nil {
+		return a, false // Inspect the retained original before any relink.
+	}
 	switch state {
 	case RepairLinkBroken, RepairDestMissing:
 	default:

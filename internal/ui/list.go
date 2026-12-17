@@ -20,8 +20,9 @@ import (
 )
 
 type entryRow struct {
-	entry  *registry.Entry
-	status string
+	entry    *registry.Entry
+	status   string
+	recovery *status.MoveRecovery
 }
 
 type listModel struct {
@@ -88,8 +89,8 @@ func (m *listModel) resize(w, h int) {
 func (m *listModel) setEntries(reg *registry.Registry, vols []disks.Volume) {
 	m.allRows = make([]entryRow, 0, len(reg.Entries))
 	for _, e := range reg.Entries {
-		status := entryStatus(e, vols)
-		m.allRows = append(m.allRows, entryRow{entry: e, status: status})
+		live := status.Evaluate(e, vols)
+		m.allRows = append(m.allRows, entryRow{entry: e, status: entryStatus(live), recovery: live.MoveRecovery})
 	}
 	m.applyFilter()
 }
@@ -97,9 +98,11 @@ func (m *listModel) setEntries(reg *registry.Registry, vols []disks.Volume) {
 // entryStatus maps the shared classifier's verdict to the TUI's Status
 // column. Every label fits the column's 8 cells and has a styleStatus
 // entry (see tuiStatusLabel), so a state can never render unstyled.
-func entryStatus(e *registry.Entry, vols []disks.Volume) string {
-	m := status.Evaluate(e, vols)
-	if m.Status == status.StatusOK && e.Imported {
+func entryStatus(m status.Entry) string {
+	if m.MoveRecovery != nil {
+		return "RECOVERY"
+	}
+	if m.Status == status.StatusOK && m.Imported {
 		return "IMPORT"
 	}
 	return tuiStatusLabel(m.Status)
@@ -275,7 +278,13 @@ func (m listModel) view() string {
 	if len(m.allRows) == 0 {
 		return count + "\n\n  No entries yet. Press m to move a file to external disk.\n"
 	}
-	return count + "\n" + m.table.View()
+	message := ""
+	if i := m.table.Cursor(); !m.filtering && i >= 0 && i < len(m.rows) {
+		if r := m.rows[i].recovery; r != nil {
+			message = "  " + styleWarn.Render(r.Label()) + " · f for paths\n"
+		}
+	}
+	return count + "\n" + message + m.table.View()
 }
 
 // ---- helpers ----

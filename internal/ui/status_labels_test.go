@@ -3,11 +3,13 @@ package ui
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/charmbracelet/lipgloss"
 
 	"extmover/internal/disks"
+	"extmover/internal/mover"
 	"extmover/internal/registry"
 	"extmover/internal/status"
 )
@@ -142,5 +144,40 @@ func TestTUIStatusLabelsStyledAndBounded(t *testing.T) {
 				t.Errorf("broken label %q for %q must use the error colour, got %v", label, s, style.GetForeground())
 			}
 		}
+	}
+}
+
+func TestRepairPreviewShowsRecoverySeparatelyFromLinkHealth(t *testing.T) {
+	root := t.TempDir()
+	e := uiLabelEntry(t, root, "fixture", sourceCorrectLink, true)
+	reg := &registry.Registry{Entries: []*registry.Entry{e}}
+	m := newListModel()
+	m.setEntries(reg, nil)
+	if m.allRows[0].status != "OK" || strings.Contains(m.view(), "Recovery needed") {
+		t.Fatalf("normal move incorrectly warns: %s", m.view())
+	}
+	marker := e.Source + mover.MoveBackupSuffix
+	if err := os.Mkdir(marker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m.setEntries(reg, nil)
+	if !strings.Contains(m.view(), "Recovery needed: inspect move backup") || strings.Contains(m.view(), "original retained") {
+		t.Fatalf("empty marker incorrectly claims an original: %s", m.view())
+	}
+	original := filepath.Join(marker, "original")
+	if err := os.WriteFile(original, []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m.setEntries(reg, nil)
+	if m.allRows[0].status != "RECOVERY" || !strings.Contains(m.view(), "Recovery needed: original retained") {
+		t.Fatalf("registered pending move not visible: %s", m.view())
+	}
+	plan := status.BuildRepairPlanEntry(e, nil, nil)
+	r := newRepairModel(e, plan)
+	r.width = 240
+	if got := r.view(); !strings.Contains(got, "Recovery needed: original retained") ||
+		!strings.Contains(got, "original") || !strings.Contains(got, "healthy") ||
+		!strings.Contains(got, e.ExternalPath) || strings.Contains(got, "enter to relink") {
+		t.Fatalf("repair preview lost status, paths or mutation guard: %s", got)
 	}
 }

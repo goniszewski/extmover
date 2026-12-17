@@ -694,3 +694,56 @@ func TestRepairPlanShowsPendingMoveWithoutRegistry(t *testing.T) {
 		t.Fatalf("pending path lost on corrupt registry: %s (%v)", &corrupt, err)
 	}
 }
+
+func TestRegisteredRecoveryIsVisibleWithoutChangingLinkHealth(t *testing.T) {
+	inTempHome(t)
+	root := t.TempDir()
+	src, dst := filepath.Join(root, "source"), filepath.Join(root, "external")
+	original := filepath.Join(src+mover.MoveBackupSuffix, "original")
+	writeTestFile(t, dst, "fixture")
+	if err := os.Symlink(dst, src); err != nil {
+		t.Fatal(err)
+	}
+	writeRegistryFixture(t, []*registry.Entry{{ID: "healthy-link", Source: src, ExternalPath: dst}})
+	pinVolumes(t, nil)
+	shown := "Recovery needed: original retained"
+	for _, pending := range []bool{false, true} {
+		if pending {
+			writeTestFile(t, original, "fixture")
+		}
+		var statusText, statusJSON, planText, planJSON, list, doctor bytes.Buffer
+		runList(&list, nil)
+		// doctor keeps its historical link-health exit code; the text
+		// distinguishes recovery without breaking existing automation.
+		if runStatus(&statusText, nil) != 0 || runStatus(&statusJSON, []string{"--json"}) != 0 ||
+			runRepair(&planText, []string{"--plan"}) != 0 ||
+			runRepair(&planJSON, []string{"--plan", "--json"}) != 0 || runDoctor(&doctor, nil) != 0 {
+			t.Fatal("unexpected CLI exit")
+		}
+		for name, out := range map[string]string{"list": list.String(), "doctor": doctor.String(), "status": statusText.String(), "repair": planText.String()} {
+			if strings.Contains(out, shown) != pending {
+				t.Errorf("%s recovery label pending=%v: %s", name, pending, out)
+			}
+		}
+		var stat statusPayload
+		var plan repairPlanPayload
+		if err := json.Unmarshal(statusJSON.Bytes(), &stat); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(planJSON.Bytes(), &plan); err != nil {
+			t.Fatal(err)
+		}
+		if len(stat.Entries) != 1 || stat.Entries[0].Status != status.StatusOK || stat.Summary.OK != 1 ||
+			len(plan.Entries) != 1 || plan.Entries[0].Status != status.StatusOK || plan.Entries[0].State != status.RepairHealthy {
+			t.Fatalf("changed link-health contract: %s / %s", &statusJSON, &planJSON)
+		}
+		for _, recovery := range []*status.MoveRecovery{stat.Entries[0].MoveRecovery, plan.Entries[0].MoveRecovery} {
+			if (recovery != nil) != pending || recovery != nil && recovery.OriginalPath != original {
+				t.Fatalf("bad recovery field pending=%v: %+v", pending, recovery)
+			}
+		}
+		if pending && (!strings.Contains(planText.String(), original) || !strings.Contains(planText.String(), dst)) {
+			t.Fatalf("missing copy paths: %s", &planText)
+		}
+	}
+}
