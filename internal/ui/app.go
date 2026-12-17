@@ -187,15 +187,15 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if msg.entry == nil {
 			a.errMsg = "move finished but produced no entry — not recorded"
 		} else {
-			reg, err := registry.Mutate(func(r *registry.Registry) error {
-				r.AddIfNew(msg.entry)
-				return nil
-			})
+			reg, err := registry.Load()
 			if err != nil {
 				a.errMsg = err.Error()
 			} else {
 				a.reg = reg
 				a.status = fmt.Sprintf("Moved: %s", msg.entry.Source)
+				if msg.entry.ReclaimWarning != "" {
+					a.status = "Moved; " + msg.entry.ReclaimWarning
+				}
 				// The move is complete and registered; journal it. A journal
 				// failure never fails the move (reported on stderr only).
 				journal.Event(journal.Record{

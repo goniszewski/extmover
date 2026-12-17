@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"extmover/internal/registry"
@@ -288,16 +289,14 @@ func TestMovePersistsManifestReadableByVerify(t *testing.T) {
 	}
 }
 
-// TestMoveManifestFailureIsOnlyAWarning pins the policy that an unwritable
-// manifest never fails an otherwise good move: the data is moved and
-// registered; verify just has nothing to compare against.
-func TestMoveManifestFailureIsOnlyAWarning(t *testing.T) {
+// A failed integrity baseline cannot leave the original deleted or
+// a verified-but-untracked destination published.
+func TestMoveManifestFailureLeavesOriginalInPlace(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	// Registry dir unwritable -> persistManifest fails.
-	if err := os.MkdirAll(ManifestsDir(), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(ManifestsDir()), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	denyWrites(t, ManifestsDir())
+	writeFile(t, ManifestsDir(), "not a directory")
 
 	root := t.TempDir()
 	src := filepath.Join(root, "source", "item")
@@ -305,12 +304,14 @@ func TestMoveManifestFailureIsOnlyAWarning(t *testing.T) {
 	dst := filepath.Join(root, "TestDisk", "extmover", "item")
 
 	entry, err := Move(MoveOptions{Source: src, Destination: dst, DiskUUID: "V-1", DiskName: "TestDisk"})
-	if err != nil {
-		t.Fatalf("Move must succeed despite manifest failure: %v", err)
+	if entry != nil || err == nil || !strings.Contains(err.Error(), "persist integrity manifest") {
+		t.Fatalf("want integrity baseline failure, got %+v %v", entry, err)
 	}
-	if _, err := VerifyEntry(entry); !errors.Is(err, ErrNoStoredManifest) {
-		t.Fatalf("entry without manifest must be unverifiable, got %v", err)
+	if b, err := os.ReadFile(filepath.Join(src, "doc.txt")); err != nil || string(b) != "hello world" {
+		t.Fatalf("original fixture changed: %q, %v", b, err)
 	}
+	requireNotExist(t, dst, "destination")
+	requireNotExist(t, src+MoveBackupSuffix, "recovery marker")
 }
 
 func TestWriteBaselineManifestRecordsCurrentState(t *testing.T) {

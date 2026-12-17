@@ -59,6 +59,18 @@ func newTestApp() *App {
 	return a
 }
 
+// A successful mover now persists the entry before reporting completion.
+func seedCommittedMove(t *testing.T, e *registry.Entry) *registry.Entry {
+	t.Helper()
+	if _, err := registry.Mutate(func(r *registry.Registry) error {
+		r.AddIfNew(e)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
 func TestTUIMoveJournalsExactlyOnce(t *testing.T) {
 	inTempHome(t)
 	a := newTestApp()
@@ -70,7 +82,7 @@ func TestTUIMoveJournalsExactlyOnce(t *testing.T) {
 		DiskUUID:     "V-1",
 		DiskName:     "ext",
 	}
-	a.Update(moveCompleteMsg{entry: entry})
+	a.Update(moveCompleteMsg{entry: seedCommittedMove(t, entry)})
 
 	recs := loadJournal(t)
 	if len(recs) != 1 {
@@ -255,13 +267,13 @@ func TestTUIJournalFailureNeverFailsTheOperation(t *testing.T) {
 	t.Cleanup(restore)
 
 	stderr := captureStderr(t, func() {
-		a.Update(moveCompleteMsg{entry: &registry.Entry{
+		a.Update(moveCompleteMsg{entry: seedCommittedMove(t, &registry.Entry{
 			ID:           "E-move",
 			Source:       "/Users/demo/Projects/Big",
 			ExternalPath: "/Volumes/ext/extmover/Big",
 			DiskUUID:     "V-1",
 			DiskName:     "ext",
-		}})
+		})})
 	})
 
 	if !strings.Contains(stderr, "journal write failed") {

@@ -127,6 +127,12 @@ func (m repairModel) view() string {
 
 	var b strings.Builder
 	b.WriteString(styleTitle.Render("Repair — read-only preview (nothing written yet)") + "\n\n")
+	if p.MoveRecovery != nil {
+		b.WriteString("  " + styleWarn.Render(p.MoveRecovery.Label()) + "\n")
+		if p.MoveRecovery.OriginalPath != "" {
+			b.WriteString("  " + styleKey.Render("Original: ") + truncateTail(p.MoveRecovery.OriginalPath, budget) + "\n")
+		}
+	}
 	b.WriteString("  " + styleKey.Render("State:    ") + string(p.State) + "\n")
 	b.WriteString("  " + styleKey.Render("Source:   ") + truncateTail(p.Source, budget) + "\n")
 	b.WriteString("  " + styleKey.Render("External: ") + truncateTail(p.ExternalPath, budget) + "\n")

@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"text/tabwriter"
 
@@ -133,13 +134,14 @@ type statusPayload struct {
 // failure (unknown disk, no disks mounted); Admissible mirrors whether the
 // move may proceed / did proceed.
 type movePayload struct {
-	DryRun      bool          `json:"dry_run"`
-	Admissible  bool          `json:"admissible"`
-	Error       string        `json:"error,omitempty"`
-	Source      string        `json:"source,omitempty"`
-	Destination string        `json:"destination,omitempty"`
-	Disk        *disks.Volume `json:"disk,omitempty"`
-	Plan        *mover.Plan   `json:"plan,omitempty"`
+	DryRun         bool          `json:"dry_run"`
+	Admissible     bool          `json:"admissible"`
+	Error          string        `json:"error,omitempty"`
+	Source         string        `json:"source,omitempty"`
+	Destination    string        `json:"destination,omitempty"`
+	Disk           *disks.Volume `json:"disk,omitempty"`
+	Plan           *mover.Plan   `json:"plan,omitempty"`
+	ReclaimWarning string        `json:"reclaim_warning,omitempty"`
 }
 
 // undoPayload is the "undo" command's part of the v1 JSON contract. It
@@ -182,6 +184,13 @@ func cliStatusLabel(s status.Status) string {
 	}
 }
 
+func cliRecoveryLabel(base string, recovery *status.MoveRecovery) string {
+	if recovery != nil {
+		return recovery.Label() + " (link: " + base + ")"
+	}
+	return base
+}
+
 func runList(w io.Writer, args []string) {
 	fs := flag.NewFlagSet("list", flag.ExitOnError)
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -200,7 +209,7 @@ func runList(w io.Writer, args []string) {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "SOURCE\tDISK\tSIZE\tSTATUS")
 	for _, e := range entries {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.Source, e.DiskName, humanBytes(e.RecordedSizeBytes), cliStatusLabel(e.Status))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.Source, e.DiskName, humanBytes(e.RecordedSizeBytes), cliRecoveryLabel(cliStatusLabel(e.Status), e.MoveRecovery))
 	}
 	tw.Flush()
 }
@@ -241,7 +250,7 @@ func runStatus(w io.Writer, args []string) int {
 		if e.DiskMounted {
 			mounted = "yes"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.Status, e.Source, e.DiskName, mounted)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", cliRecoveryLabel(string(e.Status), e.MoveRecovery), e.Source, e.DiskName, mounted)
 		for _, warning := range e.Warnings {
 			fmt.Fprintf(tw, "  ! %s\n", warning)
 		}
@@ -324,14 +333,6 @@ func runMove(w io.Writer, args []string) int {
 		return moveError(w, &mf, err)
 	}
 
-	_, err = registry.Mutate(func(r *registry.Registry) error {
-		r.AddIfNew(entry)
-		return nil
-	})
-	if err != nil {
-		return moveError(w, &mf, err)
-	}
-
 	journalEvent(journal.Record{
 		Event:        journal.Move,
 		EntryID:      entry.ID,
@@ -342,16 +343,20 @@ func runMove(w io.Writer, args []string) int {
 	if mf.asJSON {
 		v := vol
 		if err := contract.Write(w, "move", movePayload{
-			DryRun:      false,
-			Admissible:  true,
-			Source:      entry.Source,
-			Destination: entry.ExternalPath,
-			Disk:        &v,
+			DryRun:         false,
+			Admissible:     true,
+			Source:         entry.Source,
+			Destination:    entry.ExternalPath,
+			ReclaimWarning: entry.ReclaimWarning,
+			Disk:           &v,
 		}); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			return 1
 		}
 		return 0
+	}
+	if entry.ReclaimWarning != "" {
+		fmt.Fprintln(os.Stderr, "warning:", entry.ReclaimWarning)
 	}
 	fmt.Fprintln(w, "Done. Registry updated.")
 	return 0
@@ -1475,8 +1480,10 @@ func runRestore(w io.Writer, args []string) int {
 // source). Additive fields on a "repair" envelope; dry_run marks it as the
 // read-only form of the command.
 type repairPlanPayload struct {
-	DryRun  bool                     `json:"dry_run"`
-	Entries []status.RepairPlanEntry `json:"entries"`
+	DryRun              bool                          `json:"dry_run"`
+	Entries             []status.RepairPlanEntry      `json:"entries"`
+	PendingMoves        []mover.PendingMoveInspection `json:"pending_moves,omitempty"`
+	PendingMoveWarnings []string                      `json:"pending_move_warnings,omitempty"`
 }
 
 // repairFlags carries the parsed `repair` command line.
@@ -1514,47 +1521,73 @@ func runRepair(w io.Writer, args []string) int {
 // the registry, journal, manifests and tracked trees are only ever read,
 // and like status it is a read model that exits 0.
 func runRepairPlan(w io.Writer, rf repairFlags) int {
-	reg, err := registry.Load()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
-		return 1
-	}
 	vols, _ := listExternal()
-	recs, err := journal.Load()
+	pending, warnings := mover.InspectPendingMoves(vols)
+	reg, err := registry.LoadReadOnly()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
-		return 1
+		fmt.Fprintln(os.Stderr, "error reading registry:", err)
 	}
-
-	plan := status.BuildRepairPlan(reg, vols, recs)
+	recs, journalErr := journal.Load()
+	if journalErr != nil {
+		fmt.Fprintln(os.Stderr, "error reading history:", journalErr)
+	}
+	// Pending intent is independent of the registry/history, so neither
+	// being unreadable is allowed to hide an interrupted move.
+	invalidState := err != nil || journalErr != nil
+	plan := []status.RepairPlanEntry{}
+	if reg != nil && !invalidState {
+		plan = status.BuildRepairPlan(reg, vols, recs)
+	}
 	if rf.source != "" {
 		abs, err := filepath.Abs(expandHome(rf.source))
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			return 1
 		}
-		var match *status.RepairPlanEntry
-		for i := range plan {
-			if plan[i].Source == abs {
-				match = &plan[i]
+		plan = slices.DeleteFunc(plan, func(p status.RepairPlanEntry) bool { return p.Source != abs })
+		pending = slices.DeleteFunc(pending, func(p mover.PendingMoveInspection) bool { return p.Source != abs })
+		if !invalidState && len(plan) == 0 && len(pending) == 0 && len(warnings) == 0 {
+			fmt.Fprintln(os.Stderr, "error:", fmt.Errorf("no registry entry for %s and no pending move", abs))
+			return 1
+		}
+	}
+	// Do not recommend mutation while the same source has an unresolved
+	// move, even if a separate registry row looks healthy.
+	for i := range plan {
+		for _, p := range pending {
+			if p.Source == plan[i].Source {
+				plan[i].Actions = slices.DeleteFunc(plan[i].Actions, func(a status.RepairAction) bool {
+					return a.Action == status.ActionRecreateLink || a.Action == status.ActionRestoreSource
+				})
 				break
 			}
 		}
-		if match == nil {
-			fmt.Fprintln(os.Stderr, "error:", fmt.Errorf("no registry entry for %s", abs))
-			return 1
-		}
-		plan = []status.RepairPlanEntry{*match}
 	}
-
 	if rf.asJSON {
-		if err := contract.Write(w, "repair", repairPlanPayload{DryRun: true, Entries: plan}); err != nil {
+		if err := contract.Write(w, "repair", repairPlanPayload{
+			DryRun: true, Entries: plan, PendingMoves: pending, PendingMoveWarnings: warnings,
+		}); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			return 1
 		}
-		return 0
+	} else {
+		writeRepairPlanText(w, plan)
+		for _, p := range pending {
+			fmt.Fprintf(w, "Pending move %s (inspect only; do not delete either copy):\n", p.ID)
+			fmt.Fprintf(w, "  source: %q\n  original: %q (%s)\n  destination: %q (%s)\n  staging: %q\n",
+				p.Source, p.Original, p.OriginalState, p.ExternalPath, p.DestinationState, p.StagedPath)
+			fmt.Fprintf(w, "  expected volume UUID: %q (%s)\n", p.DiskUUID, p.VolumeState)
+			if p.CurrentMount != "" {
+				fmt.Fprintf(w, "  current mount: %q\n", p.CurrentMount)
+			}
+		}
+		for _, warning := range warnings {
+			fmt.Fprintf(w, "  ! %s\n", warning)
+		}
 	}
-	writeRepairPlanText(w, plan)
+	if invalidState {
+		return 1
+	}
 	return 0
 }
 
@@ -1568,7 +1601,10 @@ func writeRepairPlanText(w io.Writer, entries []status.RepairPlanEntry) {
 	}
 	fmt.Fprintln(w, "Repair plan (read-only, nothing written):")
 	for _, p := range entries {
-		fmt.Fprintf(w, "%s  %s\n", p.State, p.Source)
+		fmt.Fprintf(w, "%s  %s\n", cliRecoveryLabel(string(p.State), p.MoveRecovery), p.Source)
+		if p.MoveRecovery != nil && p.MoveRecovery.OriginalPath != "" {
+			fmt.Fprintf(w, "  original: %q\n  external: %q\n", p.MoveRecovery.OriginalPath, p.ExternalPath)
+		}
 		fmt.Fprintf(w, "  status %s, disk %s, mounted: %v\n", p.Status, displayDiskName(p), p.DiskMounted)
 		for _, a := range p.Actions {
 			switch a.Action {
@@ -1884,7 +1920,7 @@ func runDoctor(w io.Writer, args []string) int {
 		if e.Status != status.StatusOK {
 			problems++
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", cliStatusLabel(e.Status), e.Source, e.ExternalPath)
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", cliRecoveryLabel(cliStatusLabel(e.Status), e.MoveRecovery), e.Source, e.ExternalPath)
 	}
 	tw.Flush()
 	if problems > 0 {

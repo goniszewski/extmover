@@ -21,6 +21,7 @@ var (
 	// external copy is merely unverifiable), error for the three broken
 	// states, muted for an imported entry.
 	styleStatus = map[string]lipgloss.Style{
+		"RECOVERY": lipgloss.NewStyle().Foreground(colorWarn),
 		"OK":       lipgloss.NewStyle().Foreground(colorOK).Bold(true),
 		"OFFLINE":  lipgloss.NewStyle().Foreground(colorWarn).Bold(true),
 		"BAD LINK": lipgloss.NewStyle().Foreground(colorErr).Bold(true),

@@ -66,6 +66,7 @@ const (
 
 // Residue kinds reported for evidence of an interrupted operation.
 const (
+	ResidueMoveBackup        = "move-backup"         // interrupted move or deferred reclaim
 	ResidueRepairTmp         = "repair-tmp"          // leftover <source>.repair-tmp
 	ResidueRestoreTmp        = "restore-tmp"         // leftover <source>.restore-tmp
 	ResidueStaleRegistryLink = "registry-stale-link" // interrupted-repair crash window
@@ -116,10 +117,11 @@ type RepairPlanEntry struct {
 	DiskName     string      `json:"disk_name"`
 	DiskMounted  bool        `json:"disk_mounted"`
 
-	Actions   []RepairAction  `json:"actions"`
-	Residue   []RepairResidue `json:"residue,omitempty"`
-	LastEvent *LastEvent      `json:"last_event,omitempty"`
-	Warnings  []string        `json:"warnings,omitempty"`
+	Actions      []RepairAction  `json:"actions"`
+	Residue      []RepairResidue `json:"residue,omitempty"`
+	LastEvent    *LastEvent      `json:"last_event,omitempty"`
+	MoveRecovery *MoveRecovery   `json:"move_recovery,omitempty"`
+	Warnings     []string        `json:"warnings,omitempty"`
 }
 
 // RepairStateOf maps a live status read model to the repair-center state.
@@ -207,6 +209,7 @@ func buildRepairPlanEntry(e *registry.Entry, vols []disks.Volume, recs []journal
 		DiskMounted:  m.DiskMounted,
 		Residue:      residue(e, m),
 		LastEvent:    lastEvent(e, recs),
+		MoveRecovery: m.MoveRecovery,
 		Warnings:     m.Warnings,
 	}
 
@@ -236,6 +239,9 @@ func buildRepairPlanEntry(e *registry.Entry, vols []disks.Volume, recs []journal
 // mover.Repair itself require.
 func recreateLinkAction(e *registry.Entry, m Entry, state RepairState) (RepairAction, bool) {
 	a := RepairAction{Action: ActionRecreateLink}
+	if m.MoveRecovery != nil {
+		return a, false // Inspect the retained original before any relink.
+	}
 	switch state {
 	case RepairLinkBroken, RepairDestMissing:
 	default:
@@ -305,6 +311,8 @@ func forgetAction(e *registry.Entry) RepairAction {
 func residue(e *registry.Entry, m Entry) []RepairResidue {
 	var out []RepairResidue
 	for _, tmp := range []struct{ kind, suffix, note string }{
+		{ResidueMoveBackup, mover.MoveBackupSuffix,
+			"possible original retained by an interrupted move or deferred cleanup; inspect both copies before removing anything"},
 		{ResidueRepairTmp, mover.RepairTmpSuffix,
 			"left by an interrupted repair; the next repair removes it before relinking"},
 		{ResidueRestoreTmp, mover.RestoreTmpSuffix,
