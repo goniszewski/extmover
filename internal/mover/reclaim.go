@@ -47,8 +47,12 @@ func checkMoveNodes(src, dst string, srcInfo fs.FileInfo, marker string, markerI
 			return err
 		}
 	}
-	return sameDestinationVolume(dst, uuid)
+	return sameDestinationVolumePath(dst, uuid)
 }
+
+// sameDestinationVolumePath is a package-level seam so tests can inject
+// volume-presence classification without requiring real mounted volumes.
+var sameDestinationVolumePath = sameDestinationVolume
 
 func sameDestinationVolume(dst, uuid string) error {
 	root := volumeRoot(dst)
@@ -64,7 +68,7 @@ func sameDestinationVolume(dst, uuid string) error {
 
 func reclaimMovedOriginal(e *registry.Entry, backup string, original, external, marker fs.FileInfo, verified map[string]manifestEntry) error {
 	check := func() error {
-		if err := sameDestinationVolume(e.ExternalPath, e.DiskUUID); err != nil {
+		if err := sameDestinationVolumePath(e.ExternalPath, e.DiskUUID); err != nil {
 			return err
 		}
 		if err := stillSame(e.ExternalPath, external); err != nil {

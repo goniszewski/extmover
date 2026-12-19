@@ -122,7 +122,7 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 
 	dst := opts.Destination
 
-	if err := sameDestinationVolume(dst, opts.DiskUUID); err != nil {
+	if err := sameDestinationVolumePath(dst, opts.DiskUUID); err != nil {
 		return nil, err
 	}
 
