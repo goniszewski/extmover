@@ -42,6 +42,10 @@ type MoveOptions struct {
 	DiskUUID    string
 	DiskName    string
 	ProgressFn  func(line string)
+	// ProgressCallback, when non-nil, receives structured progress events
+	// at each phase boundary and during the copy. It supplements ProgressFn
+	// (raw rsync lines) with machine-readable phase/byte/file counts.
+	ProgressCallback func(ProgressEvent)
 	// OnPlan, when non-nil, receives the shared preflight plan right before
 	// the first write of an admissible move. It is informational only: a
 	// callback can never make the move proceed or refuse — admissibility
@@ -50,10 +54,11 @@ type MoveOptions struct {
 }
 
 type RestoreOptions struct {
-	Context    context.Context
-	Entry      *registry.Entry
-	KeepCopy   bool
-	ProgressFn func(line string)
+	Context         context.Context
+	Entry           *registry.Entry
+	KeepCopy        bool
+	ProgressFn      func(line string)
+	ProgressCallback func(ProgressEvent)
 }
 
 // ctxOrBackground returns opts.Context, or context.Background() when nil,
@@ -67,6 +72,7 @@ func ctxOrBackground(ctx context.Context) context.Context {
 
 func Move(opts MoveOptions) (*registry.Entry, error) {
 	ctx := ctxOrBackground(opts.Context)
+	progress := &progressEmitter{structured: opts.ProgressCallback, raw: opts.ProgressFn}
 	src, err := filepath.Abs(opts.Source)
 	if err != nil {
 		return nil, fmt.Errorf("resolve source: %w", err)
@@ -160,16 +166,33 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 		return nil, fmt.Errorf("move cancelled before copy: %w", err)
 	}
 
+	progress.emitPhase(PhaseManifest, "building source manifest")
 	srcManifest, err := buildManifest(src)
 	if err != nil {
 		return nil, fmt.Errorf("manifest source: %w", err)
 	}
+	totalBytes, totalFiles := manifestTotals(srcManifest)
+
+	progress.emit(ProgressEvent{
+		Phase:      PhaseCopy,
+		BytesTotal: totalBytes,
+		FilesTotal: totalFiles,
+		Message:    "copying to external volume",
+	})
 	if err := copyPath(ctx, src, staged, fi.IsDir(), opts.ProgressFn); err != nil {
 		return nil, fmt.Errorf("copy: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("move cancelled after copy: %w", err)
 	}
+	progress.emit(ProgressEvent{
+		Phase:      PhaseVerify,
+		BytesDone:  totalBytes,
+		BytesTotal: totalBytes,
+		FilesDone:  totalFiles,
+		FilesTotal: totalFiles,
+		Message:    "verifying copy fidelity",
+	})
 	if err := syncMoveTree(staged); err != nil {
 		return nil, fmt.Errorf("sync external copy: %w", err)
 	}
@@ -199,6 +222,7 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 	if err := checkMoveNodes(src, dst, fi, marker, markerInfo, stage, stageInfo, entry.DiskUUID); err != nil {
 		return nil, fmt.Errorf("source unchanged; inspect pending move %s: %w", entry.ID, err)
 	}
+	progress.emitPhase(PhasePublish, "publishing verified copy")
 	if err := moveExclusive(staged, dst); err != nil {
 		// Exclusive publish did not happen. Nothing needs recovery.
 		if clearErr := retirePendingMove(entry.ID); clearErr != nil {
@@ -232,12 +256,14 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 			return nil, retained(fmt.Errorf("sync local move: %w", err))
 		}
 	}
+	progress.emitPhase(PhaseRegister, "registering move")
 	_, err = moveRegister(func(r *registry.Registry) error {
 		if !r.AddIfNew(entry) {
 			return fmt.Errorf("source %q already registered; no existing entry was replaced", src)
 		}
 		return nil
 	}, func() {
+		progress.emitPhase(PhaseReclaim, "reclaiming original")
 		if err := reclaimMovedOriginal(entry, backup, fi, stagedInfo, markerInfo, dstManifest); err != nil {
 			entry.ReclaimWarning = fmt.Sprintf("cleanup incomplete: %v; inspect recovery path %q and external copy %q", err, backup, dst)
 			return
@@ -253,6 +279,14 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 	if err != nil {
 		return nil, retained(fmt.Errorf("register verified move: %w", err))
 	}
+	progress.emit(ProgressEvent{
+		Phase:      PhaseCompleted,
+		BytesDone:  totalBytes,
+		BytesTotal: totalBytes,
+		FilesDone:  totalFiles,
+		FilesTotal: totalFiles,
+		Message:    "move completed",
+	})
 	return entry, nil
 }
 
@@ -316,6 +350,7 @@ func devOf(fi os.FileInfo) (uint64, bool) {
 
 func Restore(opts RestoreOptions) error {
 	ctx := ctxOrBackground(opts.Context)
+	progress := &progressEmitter{structured: opts.ProgressCallback, raw: opts.ProgressFn}
 	e := opts.Entry
 
 	// Defence in depth for entries that are already registered: restoring a
@@ -350,10 +385,12 @@ func Restore(opts RestoreOptions) error {
 	// Verify the restored copy against a manifest of the external original
 	// before any destructive step: the symlink at src stays in place until
 	// the copy is proven equivalent.
+	progress.emitPhase(PhaseManifest, "building external manifest")
 	extManifest, err := buildManifest(e.ExternalPath)
 	if err != nil {
 		return fmt.Errorf("manifest external: %w", err)
 	}
+	totalBytes, totalFiles := manifestTotals(extManifest)
 
 	// Refuse drift from the manifest persisted at move time before anything
 	// is written: restoring would delete the external copy and promote
@@ -367,6 +404,12 @@ func Restore(opts RestoreOptions) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("restore cancelled before copy: %w", err)
 	}
+	progress.emit(ProgressEvent{
+		Phase:      PhaseCopy,
+		BytesTotal: totalBytes,
+		FilesTotal: totalFiles,
+		Message:    "copying back from external volume",
+	})
 	if err := copyPath(ctx, e.ExternalPath, tmp, extFi.IsDir(), opts.ProgressFn); err != nil {
 		os.RemoveAll(tmp)
 		return fmt.Errorf("copy back: %w", err)
@@ -376,6 +419,14 @@ func Restore(opts RestoreOptions) error {
 		return fmt.Errorf("restore cancelled after copy: %w", err)
 	}
 
+	progress.emit(ProgressEvent{
+		Phase:      PhaseVerify,
+		BytesDone:  totalBytes,
+		BytesTotal: totalBytes,
+		FilesDone:  totalFiles,
+		FilesTotal: totalFiles,
+		Message:    "verifying restore copy",
+	})
 	tmpManifest, err := buildManifest(tmp)
 	if err != nil {
 		os.RemoveAll(tmp)
@@ -406,6 +457,14 @@ func Restore(opts RestoreOptions) error {
 			fmt.Fprintf(os.Stderr, "warning: could not remove external copy %s: %v\n", e.ExternalPath, err)
 		}
 	}
+	progress.emit(ProgressEvent{
+		Phase:      PhaseCompleted,
+		BytesDone:  totalBytes,
+		BytesTotal: totalBytes,
+		FilesDone:  totalFiles,
+		FilesTotal: totalFiles,
+		Message:    "restore completed",
+	})
 	return nil
 }
 

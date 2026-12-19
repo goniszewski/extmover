@@ -35,9 +35,10 @@ type UndoPlan struct {
 // UndoOptions describes the undo to perform. Entry is the registry entry to
 // reverse; callers pass the single latest entry (registry.Registry.Latest).
 type UndoOptions struct {
-	Context    context.Context
-	Entry      *registry.Entry
-	ProgressFn func(line string)
+	Context          context.Context
+	Entry            *registry.Entry
+	ProgressFn       func(line string)
+	ProgressCallback func(ProgressEvent)
 }
 
 // seamCommit is the registry transaction undo commits through. Production
@@ -252,6 +253,7 @@ func (e *UndoPlanError) Unwrap() []error {
 //     there is reported as a warning (leftover waste), never data loss.
 func Undo(opts UndoOptions) error {
 	ctx := ctxOrBackground(opts.Context)
+	progress := &progressEmitter{structured: opts.ProgressCallback, raw: opts.ProgressFn}
 	e := opts.Entry
 	if e == nil || e.Source == "" || e.ExternalPath == "" {
 		return fmt.Errorf("undo: no registry entry to reverse")
@@ -272,10 +274,12 @@ func Undo(opts UndoOptions) error {
 	// Long phase, no registry lock held (the copy can take minutes): stage
 	// the external copy beside the original location and prove it faithful
 	// before anything destructive happens.
+	progress.emitPhase(PhaseManifest, "building external manifest")
 	extManifest, err := buildManifest(e.ExternalPath)
 	if err != nil {
 		return fmt.Errorf("manifest external: %w", err)
 	}
+	totalBytes, totalFiles := manifestTotals(extManifest)
 
 	// Refuse drift from the manifest persisted at move time before staging
 	// anything: undo would delete the external copy and promote these bytes
@@ -289,6 +293,12 @@ func Undo(opts UndoOptions) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("undo cancelled before copy: %w", err)
 	}
+	progress.emit(ProgressEvent{
+		Phase:      PhaseCopy,
+		BytesTotal: totalBytes,
+		FilesTotal: totalFiles,
+		Message:    "copying back from external volume",
+	})
 	if err := copyPath(ctx, e.ExternalPath, tmp, extFi.IsDir(), opts.ProgressFn); err != nil {
 		os.RemoveAll(tmp)
 		return fmt.Errorf("copy back: %w", err)
@@ -298,6 +308,14 @@ func Undo(opts UndoOptions) error {
 		return fmt.Errorf("undo cancelled after copy: %w", err)
 	}
 
+	progress.emit(ProgressEvent{
+		Phase:      PhaseVerify,
+		BytesDone:  totalBytes,
+		BytesTotal: totalBytes,
+		FilesDone:  totalFiles,
+		FilesTotal: totalFiles,
+		Message:    "verifying undo copy",
+	})
 	tmpManifest, err := buildManifest(tmp)
 	if err != nil {
 		os.RemoveAll(tmp)
@@ -323,6 +341,14 @@ func Undo(opts UndoOptions) error {
 	if err := os.RemoveAll(e.ExternalPath); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: could not remove external copy %s: %v\n", e.ExternalPath, err)
 	}
+	progress.emit(ProgressEvent{
+		Phase:      PhaseCompleted,
+		BytesDone:  totalBytes,
+		BytesTotal: totalBytes,
+		FilesDone:  totalFiles,
+		FilesTotal: totalFiles,
+		Message:    "undo completed",
+	})
 	return nil
 }
 
