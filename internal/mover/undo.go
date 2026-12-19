@@ -1,6 +1,7 @@
 package mover
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -34,6 +35,7 @@ type UndoPlan struct {
 // UndoOptions describes the undo to perform. Entry is the registry entry to
 // reverse; callers pass the single latest entry (registry.Registry.Latest).
 type UndoOptions struct {
+	Context    context.Context
 	Entry      *registry.Entry
 	ProgressFn func(line string)
 }
@@ -249,6 +251,7 @@ func (e *UndoPlanError) Unwrap() []error {
 //   - The external copy is removed only after the commit succeeds; a failure
 //     there is reported as a warning (leftover waste), never data loss.
 func Undo(opts UndoOptions) error {
+	ctx := ctxOrBackground(opts.Context)
 	e := opts.Entry
 	if e == nil || e.Source == "" || e.ExternalPath == "" {
 		return fmt.Errorf("undo: no registry entry to reverse")
@@ -283,9 +286,16 @@ func Undo(opts UndoOptions) error {
 	}
 
 	tmp := e.Source + undoTempSuffix
-	if err := copyPath(e.ExternalPath, tmp, extFi.IsDir(), opts.ProgressFn); err != nil {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("undo cancelled before copy: %w", err)
+	}
+	if err := copyPath(ctx, e.ExternalPath, tmp, extFi.IsDir(), opts.ProgressFn); err != nil {
 		os.RemoveAll(tmp)
 		return fmt.Errorf("copy back: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		os.RemoveAll(tmp)
+		return fmt.Errorf("undo cancelled after copy: %w", err)
 	}
 
 	tmpManifest, err := buildManifest(tmp)

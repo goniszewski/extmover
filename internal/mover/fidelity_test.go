@@ -1,6 +1,7 @@
 package mover
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -14,8 +15,8 @@ import (
 func stubCopy(t *testing.T, mutate func(t *testing.T, dst string)) {
 	t.Helper()
 	orig := copyPath
-	copyPath = func(src, dst string, isDir bool, progressFn func(string)) error {
-		if err := orig(src, dst, isDir, progressFn); err != nil {
+	copyPath = func(ctx context.Context, src, dst string, isDir bool, progressFn func(string)) error {
+		if err := orig(ctx, src, dst, isDir, progressFn); err != nil {
 			return err
 		}
 		mutate(t, dst)

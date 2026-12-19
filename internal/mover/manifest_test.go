@@ -1,6 +1,7 @@
 package mover
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -122,7 +123,7 @@ func TestBuildManifestMatchesValidCopy(t *testing.T) {
 	}
 
 	copyRoot := filepath.Join(home, "copy")
-	if err := copyPath(fx.root, copyRoot, true, nil); err != nil {
+	if err := copyPath(context.Background(), fx.root, copyRoot, true, nil); err != nil {
 		t.Fatalf("copyPath: %v", err)
 	}
 	got, err := buildManifest(copyRoot)
@@ -230,7 +231,7 @@ func TestCompareManifestsDetectsMatrix(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			copyRoot := filepath.Join(t.TempDir(), "copy")
-			if err := copyPath(fx.root, copyRoot, true, nil); err != nil {
+			if err := copyPath(context.Background(), fx.root, copyRoot, true, nil); err != nil {
 				t.Fatalf("copyPath: %v", err)
 			}
 			tt.mutate(t, copyRoot)
@@ -280,7 +281,7 @@ func TestCompareManifestsDetectsXattrLoss(t *testing.T) {
 	}
 
 	copyRoot := filepath.Join(t.TempDir(), "copy")
-	if err := copyPath(fx.root, copyRoot, true, nil); err != nil {
+	if err := copyPath(context.Background(), fx.root, copyRoot, true, nil); err != nil {
 		t.Fatalf("copyPath: %v", err)
 	}
 	removeTestXattr(t, filepath.Join(copyRoot, "attr.txt"), fx.xattrName)

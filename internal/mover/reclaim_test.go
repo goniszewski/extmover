@@ -1,6 +1,7 @@
 package mover
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -19,7 +20,7 @@ func reclaimFixture(t *testing.T) (src, dst string) {
 		t.Fatal(err)
 	}
 	prev := copyPath
-	copyPath = func(src, dst string, _ bool, _ func(string)) error {
+	copyPath = func(_ context.Context, src, dst string, _ bool, _ func(string)) error {
 		data, err := os.ReadFile(src)
 		if err != nil {
 			return err
@@ -131,8 +132,8 @@ func TestMoveDoesNotOverwriteExistingBackupOrLateDestination(t *testing.T) {
 	t.Run("destination appeared during copy", func(t *testing.T) {
 		src, dst := reclaimFixture(t)
 		baseCopy := copyPath
-		copyPath = func(src, staged string, dir bool, fn func(string)) error {
-			if err := baseCopy(src, staged, dir, fn); err != nil {
+		copyPath = func(ctx context.Context, src, staged string, dir bool, fn func(string)) error {
+			if err := baseCopy(ctx, src, staged, dir, fn); err != nil {
 				return err
 			}
 			return os.WriteFile(dst, []byte("unrelated"), 0o600)

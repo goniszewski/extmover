@@ -2,6 +2,7 @@ package mover
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -74,7 +75,7 @@ func TestMoveKillHelper(t *testing.T) {
 			t.Fatal("refusing a destination outside the authorized disposable APFS fixture")
 		}
 	} else {
-		copyPath = func(s, d string, _ bool, _ func(string)) error {
+		copyPath = func(_ context.Context, s, d string, _ bool, _ func(string)) error {
 			b, err := os.ReadFile(s)
 			if err != nil {
 				return err

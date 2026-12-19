@@ -2,6 +2,7 @@ package mover
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -35,6 +36,7 @@ const (
 )
 
 type MoveOptions struct {
+	Context     context.Context
 	Source      string
 	Destination string // full destination path (not parent dir)
 	DiskUUID    string
@@ -48,12 +50,23 @@ type MoveOptions struct {
 }
 
 type RestoreOptions struct {
+	Context    context.Context
 	Entry      *registry.Entry
 	KeepCopy   bool
 	ProgressFn func(line string)
 }
 
+// ctxOrBackground returns opts.Context, or context.Background() when nil,
+// so existing call sites that leave Context unset keep working.
+func ctxOrBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 func Move(opts MoveOptions) (*registry.Entry, error) {
+	ctx := ctxOrBackground(opts.Context)
 	src, err := filepath.Abs(opts.Source)
 	if err != nil {
 		return nil, fmt.Errorf("resolve source: %w", err)
@@ -137,12 +150,25 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 	}()
 	staged := filepath.Join(stage, "copy")
 
+	// Cancellation is honoured up to the point the verified copy is
+	// published at its destination. Before that point the deferred
+	// cleanups above remove the staging directory and the empty marker,
+	// leaving the source untouched. After moveExclusive(staged, dst)
+	// the pending-move record owns recovery; ctx is not consulted between
+	// the atomic renames so a cancel cannot strand a half-published state.
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("move cancelled before copy: %w", err)
+	}
+
 	srcManifest, err := buildManifest(src)
 	if err != nil {
 		return nil, fmt.Errorf("manifest source: %w", err)
 	}
-	if err := copyPath(src, staged, fi.IsDir(), opts.ProgressFn); err != nil {
+	if err := copyPath(ctx, src, staged, fi.IsDir(), opts.ProgressFn); err != nil {
 		return nil, fmt.Errorf("copy: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("move cancelled after copy: %w", err)
 	}
 	if err := syncMoveTree(staged); err != nil {
 		return nil, fmt.Errorf("sync external copy: %w", err)
@@ -289,6 +315,7 @@ func devOf(fi os.FileInfo) (uint64, bool) {
 }
 
 func Restore(opts RestoreOptions) error {
+	ctx := ctxOrBackground(opts.Context)
 	e := opts.Entry
 
 	// Defence in depth for entries that are already registered: restoring a
@@ -337,9 +364,16 @@ func Restore(opts RestoreOptions) error {
 	}
 
 	tmp := src + ".restore-tmp"
-	if err := copyPath(e.ExternalPath, tmp, extFi.IsDir(), opts.ProgressFn); err != nil {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("restore cancelled before copy: %w", err)
+	}
+	if err := copyPath(ctx, e.ExternalPath, tmp, extFi.IsDir(), opts.ProgressFn); err != nil {
 		os.RemoveAll(tmp)
 		return fmt.Errorf("copy back: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		os.RemoveAll(tmp)
+		return fmt.Errorf("restore cancelled after copy: %w", err)
 	}
 
 	tmpManifest, err := buildManifest(tmp)
@@ -459,20 +493,22 @@ func Repair(e *registry.Entry, currentMountPoint string) error {
 }
 
 // copyPath is a package-level variable so tests can substitute copy
-// implementations that simulate corrupted or incomplete copies.
-var copyPath = func(src, dst string, isDir bool, progressFn func(string)) error {
+// implementations that simulate corrupted or incomplete copies. The ctx
+// parameter is honoured by the default implementation through
+// exec.CommandContext: cancelling ctx kills the copy subprocess.
+var copyPath = func(ctx context.Context, src, dst string, isDir bool, progressFn func(string)) error {
 	if isDir {
-		return rsyncDir(src, dst, progressFn)
+		return rsyncDir(ctx, src, dst, progressFn)
 	}
-	return dittoFile(src, dst)
+	return dittoFile(ctx, src, dst)
 }
 
 // --extended-attributes (Apple rsync 2.6.9 -E, openrsync) preserves extended
 // attributes so copies pass the manifest's xattr comparison; -a already
 // covers modes, timestamps, and symlinks, -H hard links.
-func rsyncDir(src, dst string, progressFn func(string)) error {
+func rsyncDir(ctx context.Context, src, dst string, progressFn func(string)) error {
 	srcArg := strings.TrimRight(src, "/") + "/"
-	cmd := exec.Command("rsync", "-aH", "--extended-attributes", "--progress", srcArg, dst+"/")
+	cmd := exec.CommandContext(ctx, "rsync", "-aH", "--extended-attributes", "--progress", srcArg, dst+"/")
 	if progressFn != nil {
 		pr, pw := io.Pipe()
 		cmd.Stdout = pw
@@ -497,8 +533,8 @@ func rsyncDir(src, dst string, progressFn func(string)) error {
 	return cmd.Run()
 }
 
-func dittoFile(src, dst string) error {
-	return exec.Command("ditto", src, dst).Run()
+func dittoFile(ctx context.Context, src, dst string) error {
+	return exec.CommandContext(ctx, "ditto", src, dst).Run()
 }
 
 // volumeRoot returns the /Volumes/<name> prefix of a path, or "".
