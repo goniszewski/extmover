@@ -113,6 +113,82 @@ struct FixtureCLIRunner: CLIRunning {
 }
 #endif
 
+// MARK: - Write operations (mutating commands)
+
+/// Exactly the mutating commands this seam can run. Like
+/// `DiagnosticCommand`, the case set is the allowlist — no other verb and
+/// no caller-supplied flag can be expressed. Every case assembles its
+/// complete argv here and nowhere else: verb, fixed flags, positional
+/// arguments, then `--json`. No shell ever sees user input; flag-shaped
+/// sources are refused before any spawn.
+///
+/// These commands mutate the registry and filesystem. They are separate
+/// from `DiagnosticCommand` because mutating operations carry different
+/// safety requirements: every one requires explicit user confirmation in
+/// the UI before the runner is invoked, and the app never runs them
+/// implicitly (never on refresh, selection, or mount events).
+enum WriteCommand: Equatable {
+    /// `move <source> --to <diskUUID> --json` — relocate source to the
+    /// external disk identified by UUID. The destination path is derived
+    /// by the CLI (volume mount + extmover/ + basename).
+    case move(source: String, diskUUID: String)
+    /// `restore <source> [--keep] --json` — restore a moved item to its
+    /// original location. `keepCopy` maps to the CLI's `--keep` flag.
+    case restore(source: String, keepCopy: Bool)
+    /// `repair <source> --json` — relink a broken/missing symlink. This
+    /// is the MUTATING form (no `--plan`); the read-only preview is
+    /// `DiagnosticCommand.repairPlan`.
+    case repair(source: String)
+    /// `undo --apply --json` — reverse the most recent move. Takes no
+    /// positional argument; the CLI always targets the single latest move.
+    case undo
+
+    /// The complete argv, assembled here and nowhere else.
+    var arguments: [String] {
+        switch self {
+        case let .move(source, diskUUID):
+            return ["move", source, "--to", diskUUID, "--json"]
+        case let .restore(source, keepCopy):
+            var args = ["restore", source]
+            if keepCopy { args.append("--keep") }
+            args.append("--json")
+            return args
+        case let .repair(source):
+            return ["repair", source, "--json"]
+        case .undo:
+            return ["undo", "--apply", "--json"]
+        }
+    }
+
+    /// The command name for fixture mapping and logging.
+    var commandName: String {
+        switch self {
+        case .move: return "move"
+        case .restore: return "restore"
+        case .repair: return "repair"
+        case .undo: return "undo"
+        }
+    }
+
+    /// Any user-supplied string that could parse as an option (leading
+    /// `-`) is refused before spawn. The CLI extracts flags from any
+    /// argument position, so a source spelled `--keep` would otherwise
+    /// turn a restore into a different operation.
+    var refusedArgument: String? {
+        switch self {
+        case let .move(source, diskUUID):
+            if source.hasPrefix("-") { return source }
+            if diskUUID.hasPrefix("-") { return diskUUID }
+            return nil
+        case let .restore(source, _),
+             let .repair(source):
+            return source.hasPrefix("-") ? source : nil
+        case .undo:
+            return nil // no user-supplied arguments
+        }
+    }
+}
+
 // MARK: - Optional bounded diagnostic runner
 
 /// Exactly the read-only diagnostic commands this seam can run:

@@ -1379,6 +1379,7 @@ func parseHistoryArgs(args []string) (historyFlags, error) {
 type restoreFlags struct {
 	keep   bool
 	source string
+	asJSON bool
 }
 
 // parseRestoreArgs accepts --keep before or after the source, the way
@@ -1390,6 +1391,7 @@ func parseRestoreArgs(args []string) (restoreFlags, error) {
 	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.BoolVar(&rf.keep, "keep", false, "keep external copy after restore")
+	fs.BoolVar(&rf.asJSON, "json", false, "output JSON")
 
 	var flagArgs, positionals []string
 	seen := false
@@ -1398,6 +1400,14 @@ func parseRestoreArgs(args []string) (restoreFlags, error) {
 			return fmt.Errorf("option --keep specified more than once (%s)", arg)
 		}
 		seen = true
+		return nil
+	}
+	seenJSON := false
+	seenJSONFlag := func(arg string) error {
+		if seenJSON {
+			return fmt.Errorf("option --json specified more than once (%s)", arg)
+		}
+		seenJSON = true
 		return nil
 	}
 	for i := 0; i < len(args); i++ {
@@ -1411,8 +1421,18 @@ func parseRestoreArgs(args []string) (restoreFlags, error) {
 				return rf, err
 			}
 			flagArgs = append(flagArgs, "--keep")
+		case arg == "--json" || arg == "-json":
+			if err := seenJSONFlag(arg); err != nil {
+				return rf, err
+			}
+			flagArgs = append(flagArgs, "--json")
 		case strings.HasPrefix(arg, "--keep=") || strings.HasPrefix(arg, "-keep="):
 			if err := seenKeep(arg); err != nil {
+				return rf, err
+			}
+			flagArgs = append(flagArgs, "--"+strings.TrimLeft(arg, "-"))
+		case strings.HasPrefix(arg, "--json=") || strings.HasPrefix(arg, "-json="):
+			if err := seenJSONFlag(arg); err != nil {
 				return rf, err
 			}
 			flagArgs = append(flagArgs, "--"+strings.TrimLeft(arg, "-"))
@@ -1435,6 +1455,17 @@ func parseRestoreArgs(args []string) (restoreFlags, error) {
 	return rf, nil
 }
 
+// restorePayload is the "restore" command's part of the v1 JSON contract.
+// Additive tolerance applies: new fields may appear without bumping v.
+type restorePayload struct {
+	Admissible  bool   `json:"admissible"`
+	Error       string `json:"error,omitempty"`
+	EntryID     string `json:"entry_id,omitempty"`
+	Source      string `json:"source,omitempty"`
+	ExternalPath string `json:"external_path,omitempty"`
+	KeptCopy    bool   `json:"kept_copy"`
+}
+
 // runRestore copies the external copy back and untracks the entry, then
 // records the restore in the journal — which is why the path's history
 // outlives its registry entry.
@@ -1450,19 +1481,36 @@ func runRestore(w io.Writer, args []string) int {
 
 	reg, err := registry.Load()
 	if err != nil {
+		if rf.asJSON {
+			writeRestoreJSON(w, restorePayload{Admissible: false, Error: err.Error()})
+			return 1
+		}
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
 	}
 	e := reg.FindBySource(abs)
 	if e == nil {
-		fmt.Fprintln(os.Stderr, "error:", fmt.Errorf("no registry entry for %s", abs))
+		err := fmt.Errorf("no registry entry for %s", abs)
+		if rf.asJSON {
+			writeRestoreJSON(w, restorePayload{Admissible: false, Error: err.Error()})
+			return 1
+		}
+		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
 	}
 	if err := mover.Restore(mover.RestoreOptions{
 		Entry:      e,
 		KeepCopy:   rf.keep,
-		ProgressFn: func(line string) { fmt.Fprintln(w, line) },
+		ProgressFn: func(line string) {
+			if !rf.asJSON {
+				fmt.Fprintln(w, line)
+			}
+		},
 	}); err != nil {
+		if rf.asJSON {
+			writeRestoreJSON(w, restorePayload{Admissible: false, Error: err.Error()})
+			return 1
+		}
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
 	}
@@ -1473,6 +1521,10 @@ func runRestore(w io.Writer, args []string) int {
 		return nil
 	})
 	if err != nil {
+		if rf.asJSON {
+			writeRestoreJSON(w, restorePayload{Admissible: false, Error: err.Error()})
+			return 1
+		}
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
 	}
@@ -1484,8 +1536,26 @@ func runRestore(w io.Writer, args []string) int {
 		ExternalPath: e.ExternalPath,
 	})
 
+	if rf.asJSON {
+		writeRestoreJSON(w, restorePayload{
+			Admissible:   true,
+			EntryID:      e.ID,
+			Source:       e.Source,
+			ExternalPath: e.ExternalPath,
+			KeptCopy:     rf.keep,
+		})
+		return 0
+	}
+
 	fmt.Fprintln(w, "Restored.")
 	return 0
+}
+
+// writeRestoreJSON writes a restore payload as a v1 contract envelope.
+func writeRestoreJSON(w io.Writer, p restorePayload) {
+	if err := contract.Write(w, "restore", p); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+	}
 }
 
 // repairPlanPayload is the `repair --plan` part of the v1 JSON contract:
@@ -1524,7 +1594,7 @@ func runRepair(w io.Writer, args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: extmover repair [--plan] [<source>] [--json]")
 		return 1
 	}
-	return runRepairApply(w, rf.source)
+	return runRepairApply(w, rf.source, rf.asJSON)
 }
 
 // runRepairPlan prints the repair-center read model: for every tracked
@@ -1722,11 +1792,22 @@ func parseRepairArgs(args []string) (repairFlags, error) {
 	return rf, nil
 }
 
+// repairApplyPayload is the mutating "repair" command's v1 JSON contract.
+// Distinct from repairPlanPayload (the read-only --plan form): this carries
+// the result of an actual relink.
+type repairApplyPayload struct {
+	Admissible   bool   `json:"admissible"`
+	Error        string `json:"error,omitempty"`
+	EntryID      string `json:"entry_id,omitempty"`
+	Source       string `json:"source,omitempty"`
+	ExternalPath string `json:"external_path,omitempty"`
+}
+
 // runRepairApply relinks a broken or stale symlink, then records the repair
 // in the journal with the external path the link now points at. Immediately
 // before any filesystem change the entry is re-evaluated inside the
 // registry transaction, so a plan that has gone stale cannot be acted on.
-func runRepairApply(w io.Writer, source string) int {
+func runRepairApply(w io.Writer, source string, asJSON bool) int {
 	abs, _ := filepath.Abs(expandHome(source))
 	var repaired *registry.Entry
 	_, err := registry.Mutate(func(r *registry.Registry) error {
@@ -1761,6 +1842,10 @@ func runRepairApply(w io.Writer, source string) int {
 		return nil
 	})
 	if err != nil {
+		if asJSON {
+			writeRepairApplyJSON(w, repairApplyPayload{Admissible: false, Error: err.Error()})
+			return 1
+		}
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
 	}
@@ -1772,8 +1857,25 @@ func runRepairApply(w io.Writer, source string) int {
 		ExternalPath: repaired.ExternalPath,
 	})
 
+	if asJSON {
+		writeRepairApplyJSON(w, repairApplyPayload{
+			Admissible:   true,
+			EntryID:      repaired.ID,
+			Source:       repaired.Source,
+			ExternalPath: repaired.ExternalPath,
+		})
+		return 0
+	}
+
 	fmt.Fprintln(w, "Repaired.")
 	return 0
+}
+
+// writeRepairApplyJSON writes a repair-apply payload as a v1 envelope.
+func writeRepairApplyJSON(w io.Writer, p repairApplyPayload) {
+	if err := contract.Write(w, "repair", p); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+	}
 }
 
 // repairPreflightRefusal names why recreate-link must not run against this
