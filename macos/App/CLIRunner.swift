@@ -284,7 +284,23 @@ struct DiagnosticRunner {
     var termGrace: TimeInterval = 1
 
     func run(_ command: DiagnosticCommand) async -> DiagnosticResult {
-        if let refused = command.refusedSource {
+        await runArguments(command.arguments, refusedArgument: command.refusedSource)
+    }
+
+    /// Runs a write (mutating) command through the same bounded machinery
+    /// as diagnostics: same timeout, output caps, cancellation, and
+    /// owned-child termination. The allowlist is enforced by
+    /// `WriteCommand`'s case set.
+    func run(_ command: WriteCommand) async -> DiagnosticResult {
+        await runArguments(command.arguments, refusedArgument: command.refusedArgument)
+    }
+
+    /// Shared entry point for both diagnostic and write commands. All
+    /// command-specific logic (argv assembly, argument refusal) happens
+    /// in the command enums; this method only handles process lifecycle.
+    private func runArguments(_ arguments: [String],
+                              refusedArgument: String?) async -> DiagnosticResult {
+        if let refused = refusedArgument {
             return .unavailable(.refusedSource(source: refused))
         }
         if Task.isCancelled { return .unavailable(.cancelled) }
@@ -295,7 +311,7 @@ struct DiagnosticRunner {
         // itself never cancelled.
         let state = AtomicFlag()
         let worker = Task.detached(priority: .utility) {
-            await self.perform(command, state: state)
+            await self.perform(arguments: arguments, state: state)
         }
         return await withTaskCancellationHandler {
             await worker.value
@@ -304,12 +320,12 @@ struct DiagnosticRunner {
         }
     }
 
-    private func perform(_ command: DiagnosticCommand,
+    private func perform(arguments: [String],
                          state: AtomicFlag) async -> DiagnosticResult {
         if state.isSet { return .unavailable(.cancelled) }
         let process = Process()
         process.executableURL = executableURL
-        process.arguments = command.arguments
+        process.arguments = arguments
         if let environment { process.environment = environment }
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()

@@ -46,19 +46,38 @@ final class AppState: ObservableObject {
     /// The bounded read-only diagnostics child (verify/history). `nil`
     /// disables every diagnostics control truthfully.
     private let diagnosticRunner: DiagnosticRunning?
+    /// The bounded write-operations child (move/restore/repair/undo).
+    /// `nil` disables every write control truthfully.
+    let writeRunner: WriteRunning?
     /// One in-flight task per entry and operation, for cancellation.
     private var verifyTasks: [String: Task<Void, Never>] = [:]
     private var historyTasks: [String: Task<Void, Never>] = [:]
     private var planTasks: [String: Task<Void, Never>] = [:]
 
+    // MARK: - Write operation state
+
+    /// The current write operation's lifecycle phase. Only one write
+    /// operation runs at a time. Setter is internal for the AppState+Writes
+    /// extension (same module, different file).
+    @Published var writePhase: WritePhase = .idle
+    /// The command behind the current or most recent write operation.
+    @Published var activeWriteCommand: WriteCommand?
+    /// Request identity for the in-flight write; renewed on every start
+    /// and cancellation so late answers are dropped.
+    var writeRequestID = UUID()
+    /// The in-flight write task, for cancellation.
+    var writeTask: Task<Void, Never>?
+
     init(runner: CLIRunning,
          debounceInterval: TimeInterval = 0.5,
          now: @escaping () -> Date = { Date() },
-         diagnosticRunner: DiagnosticRunning? = nil) {
+         diagnosticRunner: DiagnosticRunning? = nil,
+         writeRunner: WriteRunning? = nil) {
         self.runner = runner
         self.debounceInterval = debounceInterval
         self.now = now
         self.diagnosticRunner = diagnosticRunner
+        self.writeRunner = writeRunner
     }
 
     /// Builds the production store: bundled CLI runner (or the debug fixture
@@ -70,15 +89,19 @@ final class AppState: ObservableObject {
             // Fixture mode never spawns children: diagnostics come from
             // `--fixture-verify` / `--fixture-history` files, or stay
             // truthfully unavailable.
-            return AppState(runner: fixtureRunner, diagnosticRunner: FixtureDiagnosticRunner())
+            return AppState(runner: fixtureRunner,
+                            diagnosticRunner: FixtureDiagnosticRunner(),
+                            writeRunner: FixtureWriteRunner())
         }
         #endif
         guard let runner = ProcessCLIRunner.bundled() else {
             return AppState(runner: NullCLIRunner())
         }
         // The same bundled binary, through the bounded diagnostic seam.
+        let bounded = DiagnosticRunner(executableURL: runner.executableURL)
         return AppState(runner: runner,
-                        diagnosticRunner: DiagnosticRunner(executableURL: runner.executableURL))
+                        diagnosticRunner: bounded,
+                        writeRunner: bounded)
     }
 
     /// Launch handshake. Must pass before any data surface is populated.
