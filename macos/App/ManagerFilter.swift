@@ -89,6 +89,9 @@ enum ManagerTopLevelView: String, CaseIterable, Identifiable {
 
 /// Sort order for the Manager's link list.
 enum ManagerSort: String, CaseIterable, Identifiable, Equatable {
+    /// Preserves the CLI's snapshot order (registry order). The default;
+    /// filtering never reorders.
+    case snapshot
     case nameAZ
     case sizeDescending
 
@@ -96,6 +99,7 @@ enum ManagerSort: String, CaseIterable, Identifiable, Equatable {
 
     var label: String {
         switch self {
+        case .snapshot: return "Default"
         case .nameAZ: return "A–Z"
         case .sizeDescending: return "Size"
         }
@@ -103,6 +107,8 @@ enum ManagerSort: String, CaseIterable, Identifiable, Equatable {
 
     func apply(to entries: [StatusEntry]) -> [StatusEntry] {
         switch self {
+        case .snapshot:
+            return entries
         case .nameAZ:
             return entries.sorted { $0.sourceName.localizedStandardCompare($1.sourceName) == .orderedAscending }
         case .sizeDescending:
@@ -177,13 +183,14 @@ struct ManagerFilter: Equatable {
     /// Literal (case-insensitive) substring matched against the source path
     /// and the external target path. Surrounding whitespace is ignored.
     var query: String = ""
-    /// Sort order applied after filtering.
-    var sort: ManagerSort = .nameAZ
+    /// Sort order applied after filtering. Defaults to `.snapshot` which
+    /// preserves the CLI's order — filtering never reorders.
+    var sort: ManagerSort = .snapshot
     /// Category filter; `.all` shows everything.
     var category: ManagerCategory = .all
 
     init(scope: ManagerScope = .all, diskUUID: String? = nil, query: String = "",
-         sort: ManagerSort = .nameAZ, category: ManagerCategory = .all) {
+         sort: ManagerSort = .snapshot, category: ManagerCategory = .all) {
         self.scope = scope
         self.diskUUID = diskUUID
         self.query = query

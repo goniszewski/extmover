@@ -169,6 +169,7 @@ extension AppState {
         writeTask = nil
         guard writePhase == .running else { return }
         writeRequestID = UUID()
+        writeProgress = nil
         writePhase = .failed(.unavailable(.cancelled))
     }
 
@@ -177,6 +178,7 @@ extension AppState {
     func clearWritePhase() {
         guard writePhase != .running else { return }
         writeRequestID = UUID()
+        writeProgress = nil
         writePhase = .idle
     }
 
@@ -184,7 +186,8 @@ extension AppState {
 
     /// Starts a write operation with request identity tracking. Only one
     /// write operation runs at a time; starting a new one cancels the
-    /// previous.
+    /// previous. Progress events from the CLI's `--progress-json` stderr
+    /// stream are published to `writeProgress` on the main actor.
     private func startWrite(
         _ command: WriteCommand,
         finish: @escaping (DiagnosticResult) -> Void,
@@ -197,8 +200,26 @@ extension AppState {
         let requestID = writeRequestID
         activeWriteCommand = command
         writePhase = .running
+        writeProgress = nil
+
+        // Wire the progress callback: if the runner is a DiagnosticRunner,
+        // create a copy with onProgress set to publish events to the main
+        // actor. Other runner types (fixtures, null) ignore progress.
+        let runnerWithProgress: WriteRunning
+        if var diagnosticRunner = writeRunner as? DiagnosticRunner {
+            diagnosticRunner.onProgress = { [weak self] event in
+                Task { @MainActor [weak self] in
+                    guard let self, self.writeRequestID == requestID else { return }
+                    self.writeProgress = event
+                }
+            }
+            runnerWithProgress = diagnosticRunner
+        } else {
+            runnerWithProgress = writeRunner
+        }
+
         writeTask = Task { [weak self] in
-            let result = await runOperation(writeRunner)
+            let result = await runOperation(runnerWithProgress)
             guard !Task.isCancelled else { return }
             guard let self, self.writeRequestID == requestID else { return }
             finish(result)

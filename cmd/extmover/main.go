@@ -274,10 +274,11 @@ func runStatus(w io.Writer, args []string) int {
 
 // moveFlags carries the parsed `move` command line.
 type moveFlags struct {
-	source string
-	toDisk string
-	dryRun bool
-	asJSON bool
+	source        string
+	toDisk        string
+	dryRun        bool
+	asJSON        bool
+	progressJSON  bool
 }
 
 // runMove performs the move command and returns the process exit code.
@@ -334,6 +335,15 @@ func runMove(w io.Writer, args []string) int {
 		ProgressFn: func(line string) {
 			if !mf.asJSON {
 				fmt.Fprintln(w, line)
+			}
+		},
+		ProgressCallback: func(ev mover.ProgressEvent) {
+			if mf.progressJSON {
+				// Emit NDJSON progress event to stderr so stdout stays
+				// clean for the final JSON envelope.
+				if b, err := json.Marshal(ev); err == nil {
+					fmt.Fprintln(os.Stderr, string(b))
+				}
 			}
 		},
 		OnPlan: func(plan mover.Plan) {
@@ -507,6 +517,7 @@ func parseMoveArgs(args []string) (moveFlags, error) {
 	fs.StringVar(&mf.toDisk, "to", "", "disk name or UUID")
 	fs.BoolVar(&mf.dryRun, "dry-run", false, "plan the move without performing it")
 	fs.BoolVar(&mf.asJSON, "json", false, "output JSON")
+	fs.BoolVar(&mf.progressJSON, "progress-json", false, "emit NDJSON progress events to stderr")
 
 	// The standard flag package stops at the first positional argument.
 	// Extract the supported flags so both `move --to Disk source` and the
@@ -541,8 +552,10 @@ func parseMoveArgs(args []string) (moveFlags, error) {
 			}
 			flagArgs = append(flagArgs, arg)
 		case arg == "--dry-run" || arg == "-dry-run" || arg == "--json" || arg == "-json" ||
+			arg == "--progress-json" || arg == "-progress-json" ||
 			strings.HasPrefix(arg, "--dry-run=") || strings.HasPrefix(arg, "-dry-run=") ||
-			strings.HasPrefix(arg, "--json=") || strings.HasPrefix(arg, "-json="):
+			strings.HasPrefix(arg, "--json=") || strings.HasPrefix(arg, "-json=") ||
+			strings.HasPrefix(arg, "--progress-json=") || strings.HasPrefix(arg, "-progress-json="):
 			name := strings.TrimLeft(arg, "-")
 			if err := seenFlag(name); err != nil {
 				return mf, err

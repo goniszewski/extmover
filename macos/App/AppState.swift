@@ -20,7 +20,11 @@ final class AppState: ObservableObject {
     @Published private(set) var phase: Phase = .handshaking
     @Published private(set) var status: StatusReport?
     @Published private(set) var disks: DiskReport?
+    @Published private(set) var presets: PresetReport?
     @Published private(set) var lastChecked: Date?
+    /// File paths dropped onto the menu bar icon. The TransferView
+    /// consumes these when it appears. Cleared after consumption.
+    @Published var pendingDropPaths: [String] = []
     @Published private(set) var isRefreshing = false
     @Published private(set) var cliVersion: VersionInfo?
     /// Test/observability counter of completed status refreshes.
@@ -62,6 +66,9 @@ final class AppState: ObservableObject {
     @Published var writePhase: WritePhase = .idle
     /// The command behind the current or most recent write operation.
     @Published var activeWriteCommand: WriteCommand?
+    /// The latest structured progress event during a running write.
+    /// Nil when idle; updated as NDJSON events arrive from the CLI.
+    @Published var writeProgress: ProgressEvent?
     /// Request identity for the in-flight write; renewed on every start
     /// and cancellation so late answers are dropped.
     var writeRequestID = UUID()
@@ -112,6 +119,7 @@ final class AppState: ObservableObject {
             cliVersion = try Contract.decodeVersion(runner.run(["version", "--json"]))
             phase = .ready
             refresh()
+            loadPresets()
         } catch let error as ContractError {
             switch error {
             case let .versionMismatch(expected, received):
@@ -122,6 +130,18 @@ final class AppState: ObservableObject {
         } catch {
             phase = .failed(String(describing: error))
         }
+    }
+
+    /// Fetches detected presets once after the handshake. Presets are
+    /// advisory guidance (Gap 9), not part of the refresh cycle — they
+    /// change rarely and fetching them on every refresh would add
+    /// latency. Failure is non-fatal: the guidance section simply stays
+    /// hidden.
+    func loadPresets() {
+        guard phase == .ready else { return }
+        guard let data = try? runner.run(["presets", "--json", "--detected"]),
+              let report = try? Contract.decodePresets(data) else { return }
+        presets = report
     }
 
     /// Runs the read-only commands and publishes the decoded read models.

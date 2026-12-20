@@ -285,7 +285,7 @@ final class Q03ManagerPathReadabilityTests: XCTestCase {
                        "clearing the selection closes the detail: \(elements.map(\.label))")
 
         let issued = Set(runner.calls.compactMap(\.first))
-        XCTAssertEqual(issued, ["version", "status", "disks"],
+        XCTAssertEqual(issued, ["version", "status", "disks", "presets"],
                        "no move/restore/repair may run: \(issued)")
     }
 

@@ -147,16 +147,17 @@ enum WriteCommand: Equatable {
     var arguments: [String] {
         switch self {
         case let .move(source, diskUUID):
-            return ["move", source, "--to", diskUUID, "--json"]
+            return ["move", source, "--to", diskUUID, "--json", "--progress-json"]
         case let .restore(source, keepCopy):
             var args = ["restore", source]
             if keepCopy { args.append("--keep") }
             args.append("--json")
+            args.append("--progress-json")
             return args
         case let .repair(source):
             return ["repair", source, "--json"]
         case .undo:
-            return ["undo", "--apply", "--json"]
+            return ["undo", "--apply", "--json", "--progress-json"]
         }
     }
 
@@ -282,6 +283,11 @@ struct DiagnosticRunner {
     /// Grace after SIGTERM before escalating to SIGKILL of the same
     /// owned process.
     var termGrace: TimeInterval = 1
+    /// Optional callback for structured progress events parsed from
+    /// NDJSON lines on the child's stderr (when `--progress-json` is
+    /// passed). Called from the pipe readability handler's queue;
+    /// consumers must dispatch to their own actor if needed.
+    var onProgress: ((ProgressEvent) -> Void)?
 
     func run(_ command: DiagnosticCommand) async -> DiagnosticResult {
         await runArguments(command.arguments, refusedArgument: command.refusedSource)
@@ -310,8 +316,9 @@ struct DiagnosticRunner {
         // over through an explicit flag, because the detached worker is
         // itself never cancelled.
         let state = AtomicFlag()
+        let progressCallback = onProgress
         let worker = Task.detached(priority: .utility) {
-            await self.perform(arguments: arguments, state: state)
+            await self.perform(arguments: arguments, state: state, onProgress: progressCallback)
         }
         return await withTaskCancellationHandler {
             await worker.value
@@ -321,7 +328,8 @@ struct DiagnosticRunner {
     }
 
     private func perform(arguments: [String],
-                         state: AtomicFlag) async -> DiagnosticResult {
+                         state: AtomicFlag,
+                         onProgress: ((ProgressEvent) -> Void)?) async -> DiagnosticResult {
         if state.isSet { return .unavailable(.cancelled) }
         let process = Process()
         process.executableURL = executableURL
@@ -357,6 +365,14 @@ struct DiagnosticRunner {
         let stderrEOF = AtomicFlag()
         let outCapture = BoundedCapture(limit: outputLimitBytes)
         let errCapture = BoundedCapture(limit: outputLimitBytes)
+        // NDJSON progress parser for stderr: when --progress-json is
+        // passed, the CLI emits one JSON ProgressEvent per line on
+        // stderr. We parse complete lines as they arrive and forward
+        // them to the onProgress callback. Non-JSON stderr lines (e.g.
+        // warnings) are still captured in errCapture for error reporting.
+        let progressParser = NDJSONLineParser()
+        let progressLock = NSLock()
+
         stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
             if chunk.isEmpty {
@@ -371,8 +387,24 @@ struct DiagnosticRunner {
             if chunk.isEmpty {
                 handle.readabilityHandler = nil
                 stderrEOF.set()
+                // Flush any final partial line.
+                progressLock.lock()
+                defer { progressLock.unlock() }
+                if let finalLine = progressParser.flush(),
+                   let event = try? JSONDecoder().decode(ProgressEvent.self, from: finalLine) {
+                    onProgress?(event)
+                }
             } else {
                 errCapture.append(chunk)
+                // Parse NDJSON progress lines from this chunk.
+                progressLock.lock()
+                defer { progressLock.unlock() }
+                let lines = progressParser.append(chunk)
+                for line in lines {
+                    if let event = try? JSONDecoder().decode(ProgressEvent.self, from: line) {
+                        onProgress?(event)
+                    }
+                }
             }
         }
 

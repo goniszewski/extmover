@@ -254,7 +254,7 @@ final class Q03PanelUnknownVersusEmptyTests: XCTestCase {
         app.retryHandshake()
         XCTAssertEqual(app.phase, .ready)
         XCTAssertEqual(app.refreshCount, 2, "recovery refetches; it does not resurrect")
-        XCTAssertEqual(cli.calls.map { $0.first }.suffix(3), ["version", "status", "disks"],
+        XCTAssertEqual(cli.calls.map { $0.first }.suffix(4), ["version", "status", "disks", "presets"],
                        "recovery runs the full handshake + refresh")
 
         let recoveredLabels = try panelLabels(app)

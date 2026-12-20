@@ -111,6 +111,11 @@ struct ManagerView: View {
             // Category tabs (Gap 4)
             categoryTabs(status)
 
+            // Native-config guidance cards (Gap 9)
+            if let presets = app.presets?.detected {
+                GuidanceSection(presets: presets)
+            }
+
             // Entry list
             VStack(alignment: .leading, spacing: 8) {
                 SectionHeader(
@@ -282,7 +287,7 @@ struct ManagerView: View {
         }
         .pickerStyle(.segmented)
         .controlSize(.small)
-        .frame(minWidth: 120, idealWidth: 140)
+        .frame(minWidth: 180, idealWidth: 220)
         .accessibilityLabel("Sort order")
         .accessibilityValue(filter.sort.label)
 

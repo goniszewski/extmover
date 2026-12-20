@@ -21,7 +21,7 @@ final class AppStateTests: XCTestCase {
         XCTAssertNotNil(app.lastChecked)
         XCTAssertEqual(app.refreshCount, 1)
         // version, status, disks — exactly one spawn per command.
-        XCTAssertEqual(runner.calls.map { $0.first }, ["version", "status", "disks"])
+        XCTAssertEqual(runner.calls.map { $0.first }, ["version", "status", "disks", "presets"])
     }
 
     func testContractMismatchDisablesOperationSurfaces() {

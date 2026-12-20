@@ -1,0 +1,127 @@
+{
+  "v": 1,
+  "cmd": "presets",
+  "generated_at": "2026-12-20T19:09:25Z",
+  "presets": null,
+  "detected": [
+    {
+      "id": "xcode-derived-data",
+      "name": "Xcode DerivedData",
+      "description": "Xcode build cache and intermediate files. Fully regenerable on next build.",
+      "category": "build-cache",
+      "method": "native-config",
+      "paths": [
+        "Library/Developer/Xcode/DerivedData"
+      ],
+      "native_config_hint": "Set a custom DerivedData location in Xcode Preferences → Locations → Derived Data → Custom, pointing to the external path.",
+      "regenerable": true,
+      "found_path": "/Users/robert/Library/Developer/Xcode/DerivedData"
+    },
+    {
+      "id": "homebrew-cache",
+      "name": "Homebrew Cache",
+      "description": "Downloaded bottle files and cache. Fully regenerable via 'brew cleanup' and re-download.",
+      "category": "package-manager",
+      "method": "native-config",
+      "paths": [
+        "Library/Caches/Homebrew"
+      ],
+      "native_config_hint": "Set HOMEBREW_CACHE environment variable to the external path in your shell profile.",
+      "regenerable": true,
+      "found_path": "/Users/robert/Library/Caches/Homebrew"
+    },
+    {
+      "id": "npm-cache",
+      "name": "npm Cache",
+      "description": "npm package download cache. Fully regenerable.",
+      "category": "package-manager",
+      "method": "native-config",
+      "paths": [
+        ".npm"
+      ],
+      "native_config_hint": "Run 'npm config set cache <external-path>' or set npm_config_cache environment variable.",
+      "regenerable": true,
+      "found_path": "/Users/robert/.npm"
+    },
+    {
+      "id": "pnpm-store",
+      "name": "pnpm Store",
+      "description": "pnpm content-addressable package store. Regenerable via 'pnpm store prune' and re-install.",
+      "category": "package-manager",
+      "method": "native-config",
+      "paths": [
+        "Library/pnpm/store",
+        ".local/share/pnpm/store"
+      ],
+      "native_config_hint": "Run 'pnpm config set store-dir <external-path>' or set PNPM_HOME and store-dir in .npmrc.",
+      "regenerable": true,
+      "found_path": "/Users/robert/Library/pnpm/store"
+    },
+    {
+      "id": "cargo-cache",
+      "name": "Cargo Cache & Registry",
+      "description": "Rust package registry cache and build artifacts. Registry is regenerable; target/ is per-project.",
+      "category": "package-manager",
+      "method": "native-config",
+      "paths": [
+        ".cargo/registry"
+      ],
+      "native_config_hint": "Set CARGO_HOME environment variable to the external path. For per-project target/ dirs, set CARGO_TARGET_DIR.",
+      "regenerable": true,
+      "found_path": "/Users/robert/.cargo/registry"
+    },
+    {
+      "id": "cocoapods-cache",
+      "name": "CocoaPods Cache",
+      "description": "CocoaPods spec repos and pod cache. Regenerable via 'pod cache clean' and 'pod install'.",
+      "category": "package-manager",
+      "method": "symlink",
+      "paths": [
+        ".cocoapods",
+        "Library/Caches/CocoaPods"
+      ],
+      "regenerable": true,
+      "found_path": "/Users/robert/.cocoapods"
+    },
+    {
+      "id": "lm-studio-models",
+      "name": "LM Studio Models",
+      "description": "Downloaded LLM models for LM Studio. Re-downloadable from within the app.",
+      "category": "ai-models",
+      "method": "symlink",
+      "paths": [
+        ".lmstudio/models",
+        ".cache/lm-studio/models"
+      ],
+      "regenerable": false,
+      "warning": "Models are large downloads. LM Studio may not follow symlinks for model loading — test after relocating.",
+      "found_path": "/Users/robert/.lmstudio/models"
+    },
+    {
+      "id": "huggingface-cache",
+      "name": "HuggingFace Cache",
+      "description": "Downloaded models and datasets from HuggingFace Hub. Re-downloadable.",
+      "category": "ai-models",
+      "method": "native-config",
+      "paths": [
+        ".cache/huggingface"
+      ],
+      "native_config_hint": "Set HF_HOME environment variable to the external path.",
+      "regenerable": true,
+      "found_path": "/Users/robert/.cache/huggingface"
+    },
+    {
+      "id": "derived-data-generic",
+      "name": "Generic Build Caches",
+      "description": "Common build cache directories in the home directory.",
+      "category": "build-cache",
+      "method": "symlink",
+      "paths": [
+        ".cache"
+      ],
+      "regenerable": true,
+      "warning": "The .cache directory contains caches from many applications. Relocating the entire directory may cause issues with apps that don't follow symlinks. Prefer application-specific caches.",
+      "found_path": "/Users/robert/.cache"
+    }
+  ]
+}

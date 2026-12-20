@@ -482,12 +482,16 @@ struct WriteOperationButtons: View {
         .sheet(isPresented: writeResultBinding) {
             WriteResultDialog(state: state)
         }
-        // Show a progress indicator while a write runs.
+        // Show live progress while a write runs (Gap 5/13).
         .overlay {
             if case .running = state.writePhase {
-                ProgressView("Working…")
-                    .padding()
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                WriteProgressView(
+                    progress: state.writeProgress,
+                    command: state.activeWriteCommand,
+                    onCancel: { state.cancelWrite() }
+                )
+                .padding()
+                .frame(maxWidth: 420)
             }
         }
     }
