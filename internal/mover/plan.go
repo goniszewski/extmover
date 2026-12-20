@@ -130,6 +130,19 @@ func PlanMove(opts PlanOptions) Plan {
 	}
 	underVolume := dst == mp || strings.HasPrefix(dst, mp+string(filepath.Separator))
 
+	// Surface filesystem limits: detect macOS metadata in the source
+	// that the destination filesystem may not preserve, and warn
+	// instead of silently dropping it. Non-blocking: the copy proceeds
+	// and the manifest verification catches any actual loss.
+	if haveSource && mp != "" {
+		dstFSType := seamFilesystemType(mp)
+		if dstFSType != "" {
+			meta := surveySourceMetadata(src)
+			limits := filesystemLimitsFor(dstFSType)
+			plan.Warnings = append(plan.Warnings, filesystemLimitWarnings(meta, limits)...)
+		}
+	}
+
 	if _, err := os.Lstat(filepath.Dir(dst)); err != nil {
 		plan.Warnings = append(plan.Warnings,
 			"destination parent "+filepath.Dir(dst)+" does not exist yet; it is created during the actual move")
