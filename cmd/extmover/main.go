@@ -14,12 +14,14 @@ import (
 	"slices"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"extmover/internal/contract"
 	"extmover/internal/disks"
 	"extmover/internal/journal"
+	"extmover/internal/monitor"
 	"extmover/internal/mover"
 	"extmover/internal/planner"
 	"extmover/internal/presets"
@@ -86,6 +88,8 @@ func main() {
 		os.Exit(runProfile(os.Stdout, os.Args[2:]))
 	case "completion":
 		os.Exit(runCompletion(os.Stdout, os.Args[2:]))
+	case "monitor":
+		os.Exit(runMonitor(os.Stdout, os.Args[2:]))
 	case "doctor":
 		cmdDoctor(os.Args[2:])
 	case "version":
@@ -1987,6 +1991,86 @@ func runVersion(w io.Writer, args []string) {
 	fmt.Fprintf(w, "  arch:   %s\n", p.Arch)
 }
 
+// runMonitor scans registered entries for symlink conflicts. With --watch,
+// polls continuously until interrupted. All output is read-only; the
+// monitor never modifies files or the registry.
+func runMonitor(w io.Writer, args []string) int {
+	fs := flag.NewFlagSet("monitor", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	asJSON := fs.Bool("json", false, "output JSON")
+	watch := fs.Bool("watch", false, "poll continuously")
+	interval := fs.Duration("interval", 30*time.Second, "polling interval (with --watch)")
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintln(os.Stderr, "usage: extmover monitor [--json] [--watch] [--interval <dur>]")
+		return 1
+	}
+
+	m := monitor.New(monitor.WithInterval(*interval))
+
+	if !*watch {
+		conflicts, err := m.ScanOnce()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		return writeMonitorConflicts(w, conflicts, *asJSON)
+	}
+
+	// Watch mode: poll until interrupted.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	fmt.Fprintf(w, "Monitoring %s (interval: %s). Press Ctrl-C to stop.\n", "registered entries", *interval)
+	ch := m.Start(ctx)
+	for conflicts := range ch {
+		if len(conflicts) > 0 {
+			fmt.Fprintf(w, "\n--- %s ---\n", time.Now().Format("15:04:05"))
+			writeMonitorConflicts(w, conflicts, *asJSON)
+		}
+	}
+	return 0
+}
+
+func writeMonitorConflicts(w io.Writer, conflicts []monitor.Conflict, asJSON bool) int {
+	if asJSON {
+		payload := map[string]any{
+			"conflicts": conflicts,
+			"count":     len(conflicts),
+		}
+		if err := contract.Write(w, "monitor", payload); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+	} else {
+		if len(conflicts) == 0 {
+			fmt.Fprintln(w, "No conflicts detected. All entries are healthy.")
+			return 0
+		}
+		fmt.Fprintf(w, "Found %d conflict(s):\n\n", len(conflicts))
+		for _, c := range conflicts {
+			fmt.Fprintf(w, "[%s] %s\n", c.Type, c.Entry.Source)
+			fmt.Fprintf(w, "  Source:   %s\n", c.SourceState)
+			fmt.Fprintf(w, "  External: %s\n", c.ExternalState)
+			if c.Detail != "" {
+				fmt.Fprintf(w, "  Detail:   %s\n", c.Detail)
+			}
+			plan := monitor.PlanResolution(c)
+			fmt.Fprintln(w, "  Resolution:")
+			for _, step := range plan.Steps {
+				fmt.Fprintf(w, "    %s\n", step)
+			}
+			if plan.Command != "" {
+				fmt.Fprintf(w, "  Command:  %s\n", plan.Command)
+			}
+			fmt.Fprintln(w)
+		}
+	}
+	if len(conflicts) > 0 {
+		return 1
+	}
+	return 0
+}
+
 // runProfile dispatches profile subcommands: validate, plan, apply, export, diff.
 func runProfile(w io.Writer, args []string) int {
 	if len(args) == 0 {
@@ -2506,6 +2590,9 @@ Usage:
                               show differences between two profiles
   extmover completion <bash|zsh|fish>
                               generate shell completion script
+  extmover monitor [--json] [--watch]
+                              scan for symlink conflicts (replaced,
+                              retargeted, missing); --watch polls continuously
   extmover doctor             verify all entries
   extmover version [--json]   show build and JSON contract version
   extmover service install|uninstall  manage Finder Quick Action
