@@ -84,6 +84,8 @@ func main() {
 		os.Exit(runPresets(os.Stdout, os.Args[2:]))
 	case "profile":
 		os.Exit(runProfile(os.Stdout, os.Args[2:]))
+	case "completion":
+		os.Exit(runCompletion(os.Stdout, os.Args[2:]))
 	case "doctor":
 		cmdDoctor(os.Args[2:])
 	case "version":
@@ -2502,6 +2504,8 @@ Usage:
                               export current registry as a profile
   extmover profile diff <file-a> <file-b>
                               show differences between two profiles
+  extmover completion <bash|zsh|fish>
+                              generate shell completion script
   extmover doctor             verify all entries
   extmover version [--json]   show build and JSON contract version
   extmover service install|uninstall  manage Finder Quick Action
