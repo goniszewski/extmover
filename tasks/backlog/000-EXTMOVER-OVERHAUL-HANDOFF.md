@@ -68,12 +68,10 @@ Session: P0+P1 complete, P2 release engineering substantially complete
   available for tests.
 - [x] **`contains`/`findSubstr` in monitor_test.go** — Fixed: replaced
   with `strings.Contains`.
-- [ ] **Test registry pollution** — Attempted package-level TestMain for
-  HOME isolation but it conflicts with subprocess-based crash tests
-  (`TestInterruptedMoveIsDiscoverableWithoutRegistry` spawns subprocesses
-  that check `filepath.Base(HOME) == "isolated-home"`). Targeted per-test
-  `t.Setenv("HOME", ...)` is the correct approach but requires modifying
-  individual test functions in `fidelity_test.go` and `plan_test.go`.
+- [x] **Test registry pollution** — Fixed: added `t.Setenv("HOME", ...)` to
+  `fidelity_test.go` (6 occurrences) and `TestMoveRecordsLogicalBytes` in
+  `plan_test.go`. Package-level TestMain was attempted but conflicts with
+  subprocess-based crash tests.
 
 ## Key File References
 
