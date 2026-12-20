@@ -1954,6 +1954,7 @@ func runImport(w io.Writer, args []string) int {
 				DiskUUID:     c.DiskUUID,
 				DiskName:     c.DiskName,
 				Imported:     true,
+				SizeBytes:    measurePathSize(c.ExternalPath),
 			}
 			if r.AddIfNew(e) {
 				added = append(added, e)
@@ -1976,6 +1977,33 @@ func runImport(w io.Writer, args []string) int {
 	}
 	fmt.Fprintf(w, "Imported %d entries.\n", len(added))
 	return 0
+}
+
+// measurePathSize returns the logical size in bytes of the file or directory
+// tree at path. Used when importing pre-existing symlinks (backlog 003) and
+// when doctor refreshes stale size_bytes (backlog 004). Returns 0 on any
+// error — a missing or unreadable path simply means "size unknown."
+func measurePathSize(path string) int64 {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return 0
+	}
+	if !info.IsDir() {
+		return info.Size()
+	}
+	var total int64
+	_ = filepath.WalkDir(path, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil // skip unreadable entries
+		}
+		if d.Type().IsRegular() {
+			if info, err := d.Info(); err == nil {
+				total += info.Size()
+			}
+		}
+		return nil
+	})
+	return total
 }
 
 func cmdDisks(args []string) {
@@ -2528,6 +2556,46 @@ func runDoctor(w io.Writer, args []string) int {
 		fmt.Fprintf(tw, "%s\t%s\t%s\n", cliRecoveryLabel(cliStatusLabel(e.Status), e.MoveRecovery), e.Source, e.ExternalPath)
 	}
 	tw.Flush()
+
+	// Backlog 004: re-measure external copies and update stale size_bytes.
+	// Only entries whose external path is reachable can be measured; offline
+	// or broken entries keep their recorded size. A >5% drift triggers an
+	// update so normal filesystem noise (block allocation, metadata) does
+	// not cause spurious writes.
+	updated := 0
+	_, _ = registry.Mutate(func(r *registry.Registry) error {
+		for _, se := range entries {
+			if se.Status != status.StatusOK {
+				continue
+			}
+			measured := measurePathSize(se.ExternalPath)
+			if measured <= 0 {
+				continue
+			}
+			recorded := se.RecordedSizeBytes
+			if recorded > 0 {
+				drift := float64(measured-recorded) / float64(recorded)
+				if drift < 0 {
+					drift = -drift
+				}
+				if drift <= 0.05 {
+					continue
+				}
+			}
+			for _, re := range r.Entries {
+				if re.ID == se.ID {
+					re.SizeBytes = measured
+					updated++
+					break
+				}
+			}
+		}
+		return nil
+	})
+	if updated > 0 {
+		fmt.Fprintf(w, "doctor: updated size_bytes for %d entries.\n", updated)
+	}
+
 	if problems > 0 {
 		fmt.Fprintf(os.Stderr, "doctor: %d entries need attention\n", problems)
 		return 1

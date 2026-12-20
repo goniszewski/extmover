@@ -21,6 +21,8 @@ struct PanelView: View {
     @State private var dismissedErrors: Set<String> = []
     /// Whether a drag is currently hovering over the panel.
     @State private var isDropTargeted = false
+    /// Disk pending eject confirmation. Nil means no dialog is shown.
+    @State private var pendingEject: DiskVolume? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -58,6 +60,14 @@ struct PanelView: View {
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers)
+        }
+        .sheet(item: $pendingEject) { volume in
+            EjectConfirmationDialog(volume: volume) {
+                app.ejectDisk(mountPoint: volume.mountPoint, name: volume.name)
+                pendingEject = nil
+            } onCancel: {
+                pendingEject = nil
+            }
         }
         .accessibilityElement(children: .contain)
     }
@@ -215,7 +225,7 @@ struct PanelView: View {
                         volume: volume,
                         trackedLinks: trackedLinks(on: volume),
                         movedBytes: movedBytes(on: volume),
-                        onEject: { app.ejectDisk(mountPoint: volume.mountPoint, name: volume.name) }
+                        onEject: { pendingEject = volume }
                     )
                 }
             }

@@ -17,6 +17,8 @@ struct ManagerView: View {
     @State private var dismissedErrors: Set<String> = []
     /// Which top-level view is shown: the links list or the transfer view.
     @State private var selectedView: ManagerTopLevelView = .links
+    /// Disk pending eject confirmation. Nil means no dialog is shown.
+    @State private var pendingEject: DiskVolume? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -61,6 +63,14 @@ struct ManagerView: View {
             // Transfer view so the user sees them ready to confirm.
             if !paths.isEmpty {
                 selectedView = .transfer
+            }
+        }
+        .sheet(item: $pendingEject) { volume in
+            EjectConfirmationDialog(volume: volume) {
+                app.ejectDisk(mountPoint: volume.mountPoint, name: volume.name)
+                pendingEject = nil
+            } onCancel: {
+                pendingEject = nil
             }
         }
     }
@@ -153,7 +163,7 @@ struct ManagerView: View {
                             volume: volume,
                             trackedLinks: diskProjection.linkCount(forDiskUUID: volume.uuid),
                             movedBytes: movedBytes(on: volume.uuid),
-                            onEject: { app.ejectDisk(mountPoint: volume.mountPoint, name: volume.name) }
+                            onEject: { pendingEject = volume }
                         )
                     }
                 }

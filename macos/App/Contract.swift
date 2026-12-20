@@ -140,12 +140,14 @@ struct StatusReport: Equatable {
     var generatedAt: Date
 }
 
-struct DiskVolume: Equatable {
+struct DiskVolume: Equatable, Identifiable {
     var uuid: String
     var name: String
     var mountPoint: String
     var freeBytes: Int64
     var totalBytes: Int64
+
+    var id: String { uuid }
 }
 
 struct DiskReport: Equatable {
