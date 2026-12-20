@@ -6,12 +6,41 @@ import (
 	"testing"
 )
 
+func TestDetectTimeMachineCache(t *testing.T) {
+	InvalidateCache()
+	callCount := 0
+	prev := seamTmutil
+	seamTmutil = func(args ...string) (string, error) {
+		callCount++
+		return "Time Machine configured", nil
+	}
+	t.Cleanup(func() { seamTmutil = prev; InvalidateCache() })
+
+	// First call should invoke tmutil.
+	DetectTimeMachine()
+	firstCount := callCount
+
+	// Second call within TTL should use cache.
+	DetectTimeMachine()
+	if callCount != firstCount {
+		t.Errorf("cache miss: callCount = %d, want %d (cached)", callCount, firstCount)
+	}
+
+	// After invalidation, should invoke tmutil again.
+	InvalidateCache()
+	DetectTimeMachine()
+	if callCount <= firstCount {
+		t.Error("cache invalidation failed: tmutil not called again")
+	}
+}
+
 func TestDetectTimeMachineNotConfigured(t *testing.T) {
+	InvalidateCache()
 	prev := seamTmutil
 	seamTmutil = func(args ...string) (string, error) {
 		return "", errors.New("tmutil not available")
 	}
-	t.Cleanup(func() { seamTmutil = prev })
+	t.Cleanup(func() { seamTmutil = prev; InvalidateCache() })
 
 	status := DetectTimeMachine()
 	if status.Enabled {
@@ -23,6 +52,7 @@ func TestDetectTimeMachineNotConfigured(t *testing.T) {
 }
 
 func TestDetectTimeMachineNoDestinations(t *testing.T) {
+	InvalidateCache()
 	prev := seamTmutil
 	seamTmutil = func(args ...string) (string, error) {
 		if args[0] == "info" {
@@ -30,7 +60,7 @@ func TestDetectTimeMachineNoDestinations(t *testing.T) {
 		}
 		return "", nil
 	}
-	t.Cleanup(func() { seamTmutil = prev })
+	t.Cleanup(func() { seamTmutil = prev; InvalidateCache() })
 
 	status := DetectTimeMachine()
 	if status.Enabled {
@@ -39,6 +69,7 @@ func TestDetectTimeMachineNoDestinations(t *testing.T) {
 }
 
 func TestDetectTimeMachineConfigured(t *testing.T) {
+	InvalidateCache()
 	prev := seamTmutil
 	seamTmutil = func(args ...string) (string, error) {
 		switch args[0] {
@@ -51,7 +82,7 @@ func TestDetectTimeMachineConfigured(t *testing.T) {
 		}
 		return "", nil
 	}
-	t.Cleanup(func() { seamTmutil = prev })
+	t.Cleanup(func() { seamTmutil = prev; InvalidateCache() })
 
 	status := DetectTimeMachine()
 	if !status.Enabled {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -290,7 +291,7 @@ func TestPlanResolutionSymlinkReplaced(t *testing.T) {
 	// Steps should mention preserving the new data.
 	found := false
 	for _, s := range plan.Steps {
-		if contains(s, "aside") || contains(s, "backup") || contains(s, "merge") {
+		if strings.Contains(s, "aside") || strings.Contains(s, "backup") || strings.Contains(s, "merge") {
 			found = true
 		}
 	}
@@ -315,7 +316,7 @@ func TestPlanResolutionExternalMissing(t *testing.T) {
 	// Should warn against deleting the symlink.
 	found := false
 	for _, s := range plan.Steps {
-		if contains(s, "Do NOT delete") || contains(s, "do not delete") {
+		if strings.Contains(s, "Do NOT delete") || strings.Contains(s, "do not delete") {
 			found = true
 		}
 	}
@@ -342,18 +343,4 @@ func TestPlanResolutionAllTypes(t *testing.T) {
 			t.Errorf("type %q: no resolution steps", ct)
 		}
 	}
-}
-
-func contains(s, sub string) bool {
-	return len(s) >= len(sub) && (s == sub || len(sub) == 0 ||
-		(len(s) > 0 && len(sub) > 0 && findSubstr(s, sub)))
-}
-
-func findSubstr(s, sub string) bool {
-	for i := 0; i <= len(s)-len(sub); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
 }

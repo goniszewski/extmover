@@ -20,6 +20,11 @@ build:
 install: build
 	mkdir -p $(INSTALL_DIR)
 	install -m 755 $(BIN) $(INSTALL_DIR)/extmover
+	@if [ -f docs/extmover.1 ]; then \
+		mkdir -p $(HOME)/.local/share/man/man1 && \
+		install -m 644 docs/extmover.1 $(HOME)/.local/share/man/man1/extmover.1 && \
+		echo "Installed man page to $(HOME)/.local/share/man/man1/extmover.1"; \
+	fi
 	@echo "Installed to $(INSTALL_DIR)/extmover"
 
 test:

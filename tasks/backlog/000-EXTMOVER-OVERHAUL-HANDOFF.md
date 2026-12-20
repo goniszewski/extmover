@@ -1,7 +1,7 @@
 # ExtMover Overhaul — Persistent Backlog
 
-Last updated: 2026-10-09
-Session: P0+P1 complete, P2 release engineering in progress
+Last updated: 2026-10-09 (revision 2 — CI/CD, caching, man page, tech debt fixes)
+Session: P0+P1 complete, P2 release engineering substantially complete
 
 ## Completed This Session
 
@@ -28,19 +28,21 @@ Session: P0+P1 complete, P2 release engineering in progress
 ## Remaining Backlog
 
 ### P2 — Release Engineering
+- [x] **Universal binaries** — `make build-universal` (arm64+amd64 via lipo)
+- [x] **SHA-256 checksums** — `make checksums` generates SHA256SUMS
+- [x] **Homebrew formula** — `Formula/extmover.rb` (needs tap publication)
+- [x] **Non-destructive uninstall** — `make uninstall`
+- [x] **CI/CD pipeline** — `.github/workflows/ci.yml` (test, build, release)
+- [x] **Man page** — `docs/extmover.1`, installed via `make install`
 - [ ] **Code signing & notarization** — Apple Developer ID signing and
   Apple notarization for Gatekeeper compatibility. Requires Apple
-  Developer account ($99/year). Not started.
-- [ ] **Homebrew tap publication** — Formula exists at
-  `Formula/extmover.rb` but needs: (a) actual release tag, (b) real
-  SHA-256 in formula, (c) tap repository published.
-- [ ] **CI/CD pipeline** — GitHub Actions for automated testing,
-  universal binary builds, and release artifact generation on tag push.
+  Developer account ($99/year). External business dependency.
+- [ ] **Homebrew tap publication** — Formula exists but needs: (a) actual
+  release tag, (b) real SHA-256 in formula, (c) tap repository published.
 
 ### P2 — Documentation
-- [ ] **README overhaul** — Update to reflect all new features
-  (presets, profiles, monitor, backup warnings, completion).
-- [ ] **Man page** — `extmover.1` for Unix man system.
+- [x] **README overhaul** — Updated with all new features and commands.
+- [x] **Man page** — `docs/extmover.1` for Unix man system.
 - [ ] **Security review** — Formal security audit of the move engine,
   especially the pending-move recovery paths.
 
@@ -61,12 +63,13 @@ Session: P0+P1 complete, P2 release engineering in progress
   resolution is manual.
 
 ### Known Issues / Technical Debt
-- [ ] **Backup warnings add tmutil latency** — Each PlanMove calls
-  tmutil. Consider caching with TTL (see P3 above).
+- [x] **Backup warnings add tmutil latency** — Fixed: 30-second TTL cache
+  in `internal/backup/backup.go` (`tmutilCacheTTL`). `InvalidateCache()`
+  available for tests.
+- [x] **`contains`/`findSubstr` in monitor_test.go** — Fixed: replaced
+  with `strings.Contains`.
 - [ ] **Test registry pollution** — Test runs leave entries in the
   default registry location. Tests should use isolated HOME.
-- [ ] **`contains`/`findSubstr` in monitor_test.go** — Should use
-  `strings.Contains` instead of custom implementation.
 
 ## Key File References
 

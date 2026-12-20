@@ -12,7 +12,23 @@ package backup
 import (
 	"os/exec"
 	"strings"
+	"sync"
+	"time"
 )
+
+// tmutilCacheTTL is how long Time Machine status is cached before
+// re-querying tmutil. Time Machine configuration changes infrequently,
+// so a 30-second cache eliminates redundant subprocess calls during
+// rapid plan operations.
+const tmutilCacheTTL = 30 * time.Second
+
+// tmStatusCache caches the Time Machine status to avoid repeated tmutil
+// subprocess calls. Protected by mu.
+var tmStatusCache struct {
+	mu     sync.Mutex
+	status TimeMachineStatus
+	at     time.Time
+}
 
 // Warning describes a backup-safety concern for a relocated entry.
 type Warning struct {
@@ -47,11 +63,28 @@ var seamTmutil = func(args ...string) (string, error) {
 }
 
 // DetectTimeMachine probes the system's Time Machine configuration using
-// tmutil. Returns a status with Enabled=false if tmutil is unavailable
-// or Time Machine is not configured.
+// tmutil. Results are cached for tmutilCacheTTL to avoid redundant
+// subprocess calls. Returns a status with Enabled=false if tmutil is
+// unavailable or Time Machine is not configured.
 func DetectTimeMachine() TimeMachineStatus {
-	status := TimeMachineStatus{}
+	tmStatusCache.mu.Lock()
+	defer tmStatusCache.mu.Unlock()
 
+	// Return cached status if still fresh.
+	if time.Since(tmStatusCache.at) < tmutilCacheTTL {
+		return tmStatusCache.status
+	}
+
+	status := detectTimeMachineUncached()
+	tmStatusCache.status = status
+	tmStatusCache.at = time.Now()
+	return status
+}
+
+// detectTimeMachineUncached performs the actual tmutil queries without
+// caching. Separated for testability.
+func detectTimeMachineUncached() TimeMachineStatus {
+	status := TimeMachineStatus{}
 	// Check if Time Machine is enabled.
 	out, err := seamTmutil("info")
 	if err != nil {
@@ -230,4 +263,12 @@ func EnsureNotExcluded(path string) (string, bool) {
 		return path + " is excluded from Time Machine. Run: sudo tmutil removeexclusion " + path, true
 	}
 	return "", false
+}
+
+// InvalidateCache clears the cached Time Machine status. Used by tests
+// to ensure fresh detection after changing seamTmutil.
+func InvalidateCache() {
+	tmStatusCache.mu.Lock()
+	defer tmStatusCache.mu.Unlock()
+	tmStatusCache.at = time.Time{}
 }
