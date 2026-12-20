@@ -23,6 +23,30 @@ Replaces the one-shot `move-and-symlink.zsh` pattern with full tracking: every m
 - **Persistent JSON registry** at `~/Library/Application Support/extmover/registry.json`
 - **Finder Quick Action** — right-click any folder → *Move to External*
 
+### Safe Core (P0)
+
+- **Cancellation** — every move, restore, and undo accepts `context.Context`; Ctrl-C kills the copy subprocess mid-operation and cleans up partial copies automatically
+- **Crash recovery** — pending-move intent records survive process crashes; `extmover repair --plan` inspects interrupted operations read-only
+- **Structured progress** — phase-aware progress events (manifest → copy → verify → publish → register → reclaim) with byte and file counts, available via `ProgressCallback` for CLI, TUI, and future GUI consumers
+- **Filesystem limits warnings** — detects when the destination filesystem (exFAT, FAT32, NTFS) cannot preserve xattrs, resource forks, ACLs, sparse files, or case-sensitive names, and warns before the copy
+- **Disk disconnection safety** — volume-presence guards at every phase boundary; if the external drive vanishes mid-operation, the source is never touched and both copies are preserved
+- **Hash-verified copies** — SHA-256 manifests (hardware-accelerated on Apple Silicon) verify every file's content, size, mode, symlink target, and xattrs before and after the copy
+
+### Smart Relocation (P1)
+
+- **App/preset discovery** — `extmover presets` lists 16 known safe-to-relocate locations (Xcode DerivedData, Homebrew cache, npm, Docker, Ollama, Android SDK, etc.) with native-config hints that prefer configuration over symlinks
+- **Declarative profiles** — `extmover profile validate|plan|apply|export|diff` manages versioned JSON profiles with portable volume mappings (UUID/name resolved at apply time)
+- **Conflict monitoring** — `extmover monitor` detects when apps replace managed symlinks, with resolution plans that preserve both sides; `--watch` polls continuously
+- **Backup safety warnings** — every plan warns that a symlink is not a backup; detects Time Machine configuration and external drive exclusions via `tmutil`
+
+### Automation & Release (P2)
+
+- **Shell completion** — `extmover completion bash|zsh|fish` generates completion scripts
+- **Universal binaries** — `make build-universal` produces arm64+amd64 fat binaries via `lipo`
+- **SHA-256 checksums** — `make checksums` generates `SHA256SUMS` for release verification
+- **Homebrew formula** — `Formula/extmover.rb` for `brew install` (after tap publication)
+- **Non-destructive uninstall** — `make uninstall` removes the binary and Finder service without touching registry, journal, manifests, or relocated data
+
 ---
 
 ## Installation
@@ -112,6 +136,11 @@ extmover repair [--plan] [<src>] [--json]
                                         # after a fresh preflight
 extmover import [<root>...]             # scan roots for unregistered symlinks
 extmover disks [--json]                 # list mounted externals
+extmover presets [--json] [--detected]  # list safe-to-relocate locations
+extmover profile validate|plan|apply|export|diff <file> [--json]
+                                        # declarative profile operations
+extmover monitor [--json] [--watch]     # scan for symlink conflicts
+extmover completion bash|zsh|fish       # generate shell completion
 extmover doctor                         # validate all entries (exit 1 on issues)
 extmover version [--json]               # build info and JSON contract version
 extmover service install|uninstall      # manage Finder Quick Action
