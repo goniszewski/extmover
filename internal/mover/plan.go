@@ -8,6 +8,7 @@ import (
 	"strings"
 	"syscall"
 
+	"extmover/internal/backup"
 	"extmover/internal/disks"
 )
 
@@ -141,6 +142,14 @@ func PlanMove(opts PlanOptions) Plan {
 			limits := filesystemLimitsFor(dstFSType)
 			plan.Warnings = append(plan.Warnings, filesystemLimitWarnings(meta, limits)...)
 		}
+	}
+
+	// Backup safety: warn that a symlink is not a backup and that the
+	// external drive must be backed up independently. Non-blocking.
+	// seamBackupWarnings allows tests to inject backup warnings without
+	// invoking tmutil.
+	if seamBackupWarnings != nil {
+		plan.Warnings = append(plan.Warnings, seamBackupWarnings(src, dst)...)
 	}
 
 	if _, err := os.Lstat(filepath.Dir(dst)); err != nil {
@@ -350,4 +359,18 @@ var seamVolumeFree = func(dir string) (int64, error) {
 		return 0, err
 	}
 	return int64(st.Bavail) * int64(st.Bsize), nil
+}
+
+// seamBackupWarnings generates backup-safety warnings for a prospective
+// move. Tests replace it to avoid invoking tmutil. The default
+// implementation detects Time Machine configuration and checks whether
+// the destination is excluded from backups.
+var seamBackupWarnings = func(src, dst string) []string {
+	tmStatus := backup.DetectTimeMachine()
+	warnings := backup.CheckEntryWarnings(src, dst, tmStatus)
+	out := make([]string, 0, len(warnings))
+	for _, w := range warnings {
+		out = append(out, "backup: "+w.Reason)
+	}
+	return out
 }
