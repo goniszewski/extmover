@@ -90,7 +90,7 @@ var appendRec = func(path string, rec Record) error {
 		return err
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create journal dir: %w", err)
 	}
 	release, err := lockJournalFlock(path + ".lock")
@@ -102,7 +102,7 @@ var appendRec = func(path string, rec Record) error {
 	// O_APPEND + one Write under the lock: a record is never inserted
 	// between or into existing lines, and the file's prior bytes are never
 	// touched.
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("open journal: %w", err)
 	}
@@ -137,7 +137,7 @@ func marshalRecord(rec Record) ([]byte, error) {
 // a release func, the same regime as the registry's mutation lock: separate
 // processes serialize, and the OS drops the lock if a holder crashes.
 func lockJournalFlock(lockPath string) (func(), error) {
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open journal lock: %w", err)
 	}

@@ -62,7 +62,7 @@ func armRenameWitness(t *testing.T) *bool {
 
 // TestMutateAcceptsNormalRegistryLayout is the positive control: a plain
 // registry root with a normal file keeps completing create, update, and
-// load, and the JSON bytes and 0644 mode contract are unchanged.
+// load, and the JSON bytes and 0600 mode contract are unchanged.
 func TestMutateAcceptsNormalRegistryLayout(t *testing.T) {
 	dir := t.TempDir()
 	regPath := filepath.Join(dir, "registry.json")
@@ -77,8 +77,8 @@ func TestMutateAcceptsNormalRegistryLayout(t *testing.T) {
 	}
 	if fi, err := os.Stat(regPath); err != nil {
 		t.Fatal(err)
-	} else if fi.Mode().Perm() != 0o644 {
-		t.Errorf("mode = %04o, want 0644", fi.Mode().Perm())
+	} else if fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %04o, want 0600", fi.Mode().Perm())
 	}
 
 	// create on a fresh root, then load back
@@ -95,8 +95,8 @@ func TestMutateAcceptsNormalRegistryLayout(t *testing.T) {
 	}
 	if fi, err := os.Stat(created); err != nil {
 		t.Fatal(err)
-	} else if fi.Mode().Perm() != 0o644 {
-		t.Errorf("created mode = %04o, want 0644", fi.Mode().Perm())
+	} else if fi.Mode().Perm() != 0o600 {
+		t.Errorf("created mode = %04o, want 0600", fi.Mode().Perm())
 	}
 }
 

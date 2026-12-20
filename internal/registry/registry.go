@@ -79,7 +79,7 @@ func Path() string {
 // call concurrently with mutations: saves replace the file atomically, so a
 // reader observes either the complete previous or the complete next state.
 func Load() (*Registry, error) {
-	if err := os.MkdirAll(Dir(), 0o755); err != nil {
+	if err := os.MkdirAll(Dir(), 0o700); err != nil {
 		return nil, fmt.Errorf("create registry dir: %w", err)
 	}
 	data, err := os.ReadFile(Path())
@@ -151,7 +151,7 @@ func mutateWithAfter(regPath string, fn func(*Registry) error, after func()) (*R
 	if err := checkNotSymlink(regPath, "registry"); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create registry dir: %w", err)
 	}
 	release, err := seamLock(regPath + ".lock")
@@ -222,7 +222,7 @@ func saveAtomic(regPath string, r *Registry, validated destID) error {
 			os.Remove(tmpPath)
 		}
 	}()
-	if err := f.Chmod(0o644); err != nil {
+	if err := f.Chmod(0o600); err != nil {
 		return fmt.Errorf("chmod temp: %w", err)
 	}
 	if err := seamWriteFile(f, data); err != nil {
@@ -366,7 +366,7 @@ func verifyDestination(pinned *pinnedDir, regPath string, validated destID) erro
 // holder crashes. flock serializes separate processes and separate open file
 // descriptions, so in-process goroutines are covered by the same regime.
 func lockRegistryFlock(lockPath string) (func(), error) {
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open registry lock: %w", err)
 	}
