@@ -2,11 +2,33 @@
 
 Native AppKit + SwiftUI app (`macOS 13+`) with a regular Dock/app-menu presence
 and a native status item with a popover (not `MenuBarExtra`)
-that bundles the Go CLI and renders its read-only read models. This first
-app slice is deliberately **read-only**:
-it runs only `version --json`, `status --json`, and `disks --json`. Move,
-Restore, Repair, and Forget controls come later; the registry is only ever
-written by the CLI child process, never by this app.
+that bundles the Go CLI and renders its read models. The app shells out to
+the CLI for every operation — the registry is only ever written by the CLI
+child process, never by this app.
+
+## What the app does
+
+- **Read**: `version --json`, `status --json`, `disks --json` for the panel
+  and Manager window; `verify --json`, `history --json`, `repair --plan --json`
+  for per-entry diagnostics.
+- **Write** (explicit confirmation required): Move… (file/folder picker +
+  disk selector), Restore (with keep-copy toggle), Repair (relink broken
+  symlink), Undo (reverse latest move). Every write command goes through
+  an allowlist enum (`WriteCommand`) — no caller-supplied verbs or flags.
+  Flag-shaped arguments are refused before spawn.
+
+## Safety model
+
+- **Contract handshake**: all surfaces (read and write) stay disabled until
+  `version --json` passes. Fails closed on version mismatch.
+- **Explicit confirmation**: every mutating operation requires a confirmation
+  dialog. The app never runs write commands implicitly.
+- **Entry safety flags**: Restore and Repair buttons are gated on the CLI's
+  `restore_safe` / `repair_safe` flags from `status --json`.
+- **Bounded execution**: write commands use the same bounded runner as
+  diagnostics — timeout, output caps, cancellation, owned-child TERM/KILL.
+- **Dry-run disambiguation**: the mutating repair decoder refuses envelopes
+  carrying `dry_run: true` (the read-only plan form).
 
 ## Build and run
 
