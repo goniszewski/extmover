@@ -99,6 +99,7 @@ func TestMoveRejectsInfidelityBeforeSourceDeletion(t *testing.T) {
 	for name, mutate := range mutations {
 		t.Run(name, func(t *testing.T) {
 			home := t.TempDir()
+			t.Setenv("HOME", home)
 			fx := makeFidelityFixture(t, filepath.Join(home, "src", "item"))
 			before, err := buildManifest(fx.root)
 			if err != nil {
@@ -139,6 +140,7 @@ func TestMoveRejectsInfidelityBeforeSourceDeletion(t *testing.T) {
 func TestMoveRestorePreservesFidelity(t *testing.T) {
 	t.Run("keep external removed after restore", func(t *testing.T) {
 		home := t.TempDir()
+		t.Setenv("HOME", home)
 		fx := makeFidelityFixture(t, filepath.Join(home, "src", "item"))
 		before, err := buildManifest(fx.root)
 		if err != nil {
@@ -196,6 +198,7 @@ func TestMoveRestorePreservesFidelity(t *testing.T) {
 
 	t.Run("keep copy retains external", func(t *testing.T) {
 		home := t.TempDir()
+		t.Setenv("HOME", home)
 		fx := makeFidelityFixture(t, filepath.Join(home, "src", "item"))
 
 		dst := filepath.Join(home, "Volumes", "TestDisk", "extmover", "item")
@@ -226,6 +229,7 @@ func TestRestoreRejectsInfidelityBeforeSymlinkSwap(t *testing.T) {
 	for name, mutate := range mutations {
 		t.Run(name, func(t *testing.T) {
 			home := t.TempDir()
+			t.Setenv("HOME", home)
 			fx := makeFidelityFixture(t, filepath.Join(home, "src", "item"))
 			dst := filepath.Join(home, "Volumes", "TestDisk", "item")
 			entry, err := Move(MoveOptions{Source: fx.root, Destination: dst})
@@ -270,6 +274,7 @@ func TestRestoreRejectsInfidelityBeforeSymlinkSwap(t *testing.T) {
 // same matrix dimensions a single file can carry.
 func TestMoveSingleFileFidelity(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
 	src := filepath.Join(home, "src", "plain file ünïcode.txt")
 	writeFile(t, src, "single file payload\n")
 	if xattrsSupportedInTests {
@@ -308,6 +313,7 @@ func TestMoveSingleFileFidelity(t *testing.T) {
 // the user-facing error path.
 func TestMoveFailureDoesNotLeakPayload(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
 	fx := makeFidelityFixture(t, filepath.Join(home, "src", "item"))
 	stubCopy(t, func(t *testing.T, dst string) {
 		writeFile(t, filepath.Join(dst, "extra.txt"), "x\n")

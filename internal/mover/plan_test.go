@@ -455,6 +455,7 @@ func TestMoveSymlinkSourceSentinelMatches(t *testing.T) {
 // entry records the logical byte total the preflight measured.
 func TestMoveRecordsLogicalBytes(t *testing.T) {
 	root := t.TempDir()
+	t.Setenv("HOME", root)
 	src, _, dst := planFixture(t, root)
 
 	entry, err := Move(MoveOptions{Source: src, Destination: dst, DiskUUID: "VOL-UUID-1", DiskName: "TestDisk"})
