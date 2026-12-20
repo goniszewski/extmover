@@ -61,6 +61,22 @@ struct TransferView: View {
             if disks.count == 1, selectedDiskUUID.isEmpty {
                 selectedDiskUUID = disks[0].uuid
             }
+            // Consume any paths dropped onto the panel or menu bar.
+            if !state.pendingDropPaths.isEmpty {
+                for path in state.pendingDropPaths where !droppedPaths.contains(path) {
+                    droppedPaths.append(path)
+                }
+                state.pendingDropPaths.removeAll()
+                // Auto-switch to the Manager's Transfer tab is handled by
+                // the ManagerView; here we just pre-load the queue.
+            }
+        }
+        .onChange(of: state.pendingDropPaths) { newPaths in
+            guard !newPaths.isEmpty else { return }
+            for path in newPaths where !droppedPaths.contains(path) {
+                droppedPaths.append(path)
+            }
+            state.pendingDropPaths.removeAll()
         }
         .sheet(isPresented: $showConfirmation) {
             TransferConfirmationSheet(

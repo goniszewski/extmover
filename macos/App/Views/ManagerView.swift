@@ -56,6 +56,13 @@ struct ManagerView: View {
             guard let status else { return }
             filter = filter.reconciled(to: status)
         }
+        .onChange(of: app.pendingDropPaths) { paths in
+            // When files are dropped onto the panel, switch to the
+            // Transfer view so the user sees them ready to confirm.
+            if !paths.isEmpty {
+                selectedView = .transfer
+            }
+        }
     }
 
     // MARK: - Conflict banner (Gap 7)
@@ -145,7 +152,8 @@ struct ManagerView: View {
                         DiskCapacityCard(
                             volume: volume,
                             trackedLinks: diskProjection.linkCount(forDiskUUID: volume.uuid),
-                            movedBytes: movedBytes(on: volume.uuid)
+                            movedBytes: movedBytes(on: volume.uuid),
+                            onEject: { app.ejectDisk(mountPoint: volume.mountPoint, name: volume.name) }
                         )
                     }
                 }

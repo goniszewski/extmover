@@ -199,6 +199,58 @@ final class AppState: ObservableObject {
         (status?.summary.brokenCount ?? 0) > 0
     }
 
+    /// Ejects an external disk via `diskutil eject`. Runs asynchronously
+    /// and refreshes status afterward. Failures are surfaced as a write
+    /// failure so the error banner can show them.
+    func ejectDisk(mountPoint: String, name: String) {
+        guard phase == .ready else { return }
+        writePhase = .running
+        activeWriteCommand = nil
+        writeProgress = nil
+        writeRequestID = UUID()
+        let requestID = writeRequestID
+        writeTask = Task { [weak self] in
+            let errorMessage = await Self.runEject(mountPoint: mountPoint)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.writeRequestID == requestID else { return }
+                if let errorMessage {
+                    self.writePhase = .failed(.refused("Failed to eject \(name): \(errorMessage)"))
+                } else {
+                    self.writePhase = .idle
+                    self.refresh()
+                }
+                self.writeTask = nil
+            }
+        }
+    }
+
+    /// Runs `diskutil eject` and returns nil on success or an error message.
+    private static func runEject(mountPoint: String) async -> String? {
+        await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .utility).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+                process.arguments = ["eject", mountPoint]
+                let stderr = Pipe()
+                process.standardError = stderr
+                do {
+                    try process.run()
+                    process.waitUntilExit()
+                    if process.terminationStatus == 0 {
+                        cont.resume(returning: nil)
+                    } else {
+                        let data = stderr.fileHandleForReading.readDataToEndOfFile()
+                        let msg = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                        cont.resume(returning: msg.isEmpty ? "exit \(process.terminationStatus)" : msg)
+                    }
+                } catch {
+                    cont.resume(returning: String(describing: error))
+                }
+            }
+        }
+    }
+
     /// True when nothing is broken but at least one disk is offline.
     var onlySleeping: Bool {
         guard let s = status?.summary else { return false }

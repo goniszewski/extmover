@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Compact status-item summary. Full per-entry and per-disk detail belongs
 /// in Manager so a large registry never turns the panel into a tall window.
@@ -7,6 +8,10 @@ import SwiftUI
 /// Layout follows the rival research patterns: conflict banner at top,
 /// disk capacity bars, big-number stats, categorized groups, recently
 /// moved, and a footer with Open Manager / Eject / Quit.
+///
+/// The panel also accepts drag-and-drop of files/folders (Gap 2): dropping
+/// items onto the panel opens the Manager's Transfer view with those paths
+/// pre-loaded for confirmation.
 struct PanelView: View {
     @EnvironmentObject private var app: AppState
     var openManager: () -> Void = { AppDelegate.openManagerWindow() }
@@ -14,6 +19,8 @@ struct PanelView: View {
     /// Dismissed error banners (by identifier) so a transient failure
     /// does not reappear on every render.
     @State private var dismissedErrors: Set<String> = []
+    /// Whether a drag is currently hovering over the panel.
+    @State private var isDropTargeted = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -37,7 +44,40 @@ struct PanelView: View {
         }
         .padding(12)
         .frame(width: 372)
+        .background(
+            isDropTargeted
+                ? Color.accentColor.opacity(0.06)
+                : Color.clear
+        )
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                    .foregroundStyle(Color.accentColor)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDrop(providers)
+        }
         .accessibilityElement(children: .contain)
+    }
+
+    /// Handles dropped file URLs: stores paths in AppState and opens the
+    /// Manager so the Transfer view can show them for confirmation.
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        var handled = false
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                guard let data = item as? Data,
+                      let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
+                DispatchQueue.main.async {
+                    app.pendingDropPaths.append(url.path)
+                    openManager()
+                }
+            }
+            handled = true
+        }
+        return handled
     }
 
     // MARK: - Header
@@ -174,7 +214,8 @@ struct PanelView: View {
                     DiskCapacityCard(
                         volume: volume,
                         trackedLinks: trackedLinks(on: volume),
-                        movedBytes: movedBytes(on: volume)
+                        movedBytes: movedBytes(on: volume),
+                        onEject: { app.ejectDisk(mountPoint: volume.mountPoint, name: volume.name) }
                     )
                 }
             }
