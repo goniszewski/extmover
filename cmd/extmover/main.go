@@ -21,6 +21,7 @@ import (
 	"extmover/internal/journal"
 	"extmover/internal/mover"
 	"extmover/internal/planner"
+	"extmover/internal/presets"
 	"extmover/internal/registry"
 	"extmover/internal/scanner"
 	"extmover/internal/status"
@@ -77,6 +78,8 @@ func main() {
 		os.Exit(runImport(os.Stdout, os.Args[2:]))
 	case "disks":
 		cmdDisks(os.Args[2:])
+	case "presets":
+		os.Exit(runPresets(os.Stdout, os.Args[2:]))
 	case "doctor":
 		cmdDoctor(os.Args[2:])
 	case "version":
@@ -1873,6 +1876,86 @@ func runDisks(w io.Writer, args []string) {
 	tw.Flush()
 }
 
+// presetsPayload is the "presets" command's part of the v1 JSON contract.
+type presetsPayload struct {
+	Presets []presets.Preset         `json:"presets"`
+	Detected []presets.DetectedPreset `json:"detected,omitempty"`
+}
+
+// runPresets lists known safe-to-relocate data locations. With --detected,
+// only presets found on the local system are shown, including the detected
+// path. Output is either a tabular text report or a JSON contract envelope.
+func runPresets(w io.Writer, args []string) int {
+	fs := flag.NewFlagSet("presets", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	asJSON := fs.Bool("json", false, "output JSON")
+	detectedOnly := fs.Bool("detected", false, "show only presets detected on this Mac")
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintln(os.Stderr, "usage: extmover presets [--json] [--detected]")
+		return 1
+	}
+
+	all := presets.All()
+	detected := presets.Detect()
+	detectedIDs := make(map[string]presets.DetectedPreset, len(detected))
+	for _, d := range detected {
+		detectedIDs[d.ID] = d
+	}
+
+	if *asJSON {
+		payload := presetsPayload{Presets: all}
+		if *detectedOnly {
+			payload.Presets = nil
+			payload.Detected = detected
+		}
+		if err := contract.Write(w, "presets", payload); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		return 0
+	}
+
+	if *detectedOnly {
+		if len(detected) == 0 {
+			fmt.Fprintln(w, "No known relocation candidates detected on this Mac.")
+			return 0
+		}
+		for _, d := range detected {
+			fmt.Fprintf(w, "%s  (%s)\n", d.Name, d.Category)
+			fmt.Fprintf(w, "  Path:   %s\n", d.FoundPath)
+			fmt.Fprintf(w, "  Method: %s\n", d.Method)
+			if d.Regenerable {
+				fmt.Fprintf(w, "  Safe:   regenerable — can be recreated by the tool\n")
+			}
+			if d.NativeConfigHint != "" {
+				fmt.Fprintf(w, "  Config: %s\n", d.NativeConfigHint)
+			}
+			if d.Warning != "" {
+				fmt.Fprintf(w, "  Warning: %s\n", d.Warning)
+			}
+			fmt.Fprintln(w)
+		}
+		return 0
+	}
+
+	// Show all presets with detection status.
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tNAME\tCATEGORY\tMETHOD\tDETECTED")
+	for _, p := range all {
+		status := "—"
+		if _, ok := detectedIDs[p.ID]; ok {
+			status = "yes"
+		}
+		method := string(p.Method)
+		if p.Regenerable {
+			method += " (regen)"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", p.ID, p.Name, p.Category, method, status)
+	}
+	tw.Flush()
+	return 0
+}
+
 func cmdVersion(args []string) {
 	runVersion(os.Stdout, args)
 }
@@ -2083,6 +2166,10 @@ Usage:
                               after a fresh preflight re-check
   extmover import [<root>...] scan for existing symlinks
   extmover disks [--json]     list external disks
+  extmover presets [--json] [--detected]
+                              list known safe-to-relocate data locations
+                              (Xcode, Homebrew, npm, Docker, etc.);
+                              --detected shows only those present on this Mac
   extmover doctor             verify all entries
   extmover version [--json]   show build and JSON contract version
   extmover service install|uninstall  manage Finder Quick Action
