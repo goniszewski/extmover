@@ -3,9 +3,17 @@ import SwiftUI
 /// Compact status-item summary. Full per-entry and per-disk detail belongs
 /// in Manager so a large registry never turns the panel into a tall window.
 /// Fail-closed: without a passed handshake only the gate card is shown.
+///
+/// Layout follows the rival research patterns: conflict banner at top,
+/// disk capacity bars, big-number stats, categorized groups, recently
+/// moved, and a footer with Open Manager / Eject / Quit.
 struct PanelView: View {
     @EnvironmentObject private var app: AppState
     var openManager: () -> Void = { AppDelegate.openManagerWindow() }
+
+    /// Dismissed error banners (by identifier) so a transient failure
+    /// does not reappear on every render.
+    @State private var dismissedErrors: Set<String> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -13,11 +21,18 @@ struct PanelView: View {
             Divider()
             gate
             if app.phase == .ready {
-                verdict
-                statusSummary
-                diskSummary
-                Divider()
-                footer
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        errorBanners
+                        conflictBanner
+                        verdict
+                        diskCards
+                        statusSummary
+                        recentlyMoved
+                        Divider()
+                        footer
+                    }
+                }
             }
         }
         .padding(12)
@@ -25,10 +40,18 @@ struct PanelView: View {
         .accessibilityElement(children: .contain)
     }
 
+    // MARK: - Header
+
     private var header: some View {
         HStack(spacing: 6) {
             Image(systemName: "externaldrive").font(.headline)
             Text("Extmover").font(.headline)
+            // Target disk + free space, mirroring the rival header pattern.
+            if let disk = primaryDisk {
+                Circle().fill(.green).frame(width: 6, height: 6)
+                MonoText("\(disk.name) · \(DiskCard.bytes(disk.freeBytes)) free",
+                         size: MonoSize.caption2, color: .secondary)
+            }
             Spacer()
             LastCheckedLabel(date: app.lastChecked, isRefreshing: app.isRefreshing)
             Button {
@@ -42,6 +65,12 @@ struct PanelView: View {
             .accessibilityLabel("Refresh status")
         }
     }
+
+    private var primaryDisk: DiskVolume? {
+        app.disks?.disks.first
+    }
+
+    // MARK: - Gate (fail-closed)
 
     @ViewBuilder
     private var gate: some View {
@@ -73,6 +102,61 @@ struct PanelView: View {
         }
     }
 
+    // MARK: - Error banners (Gap 14)
+
+    @ViewBuilder
+    private var errorBanners: some View {
+        if case let .failed(failure) = app.writePhase {
+            let id = String(describing: failure)
+            if !dismissedErrors.contains(id) {
+                ErrorBanner(
+                    title: "Operation failed",
+                    detail: describeFailure(failure),
+                    recoveryTitle: "Try again",
+                    recovery: {
+                        dismissedErrors.insert(id)
+                        app.clearWritePhase()
+                        openManager()
+                    },
+                    onDismiss: { dismissedErrors.insert(id) }
+                )
+            }
+        }
+    }
+
+    private func describeFailure(_ failure: WriteFailure) -> String {
+        switch failure {
+        case let .refused(reason): return reason
+        case let .noEnvelope(_, stderr):
+            return stderr.isEmpty ? "The CLI produced no readable response." : stderr
+        case let .unavailable(reason):
+            switch reason {
+            case let .launchFailed(path, _): return "CLI not found at \(path)"
+            case let .refusedSource(source): return "Refused argument: \(source)"
+            case .timedOut: return "The operation timed out."
+            case let .outputOverflow(limit): return "Output exceeded \(limit) bytes."
+            case .cancelled: return "The operation was cancelled."
+            }
+        }
+    }
+
+    // MARK: - Conflict banner (Gap 7)
+
+    @ViewBuilder
+    private var conflictBanner: some View {
+        if let summary = app.status?.summary, summary.brokenCount > 0 {
+            ConflictBanner(
+                brokenCount: summary.brokenCount,
+                offlineCount: summary.offline,
+                actionTitle: "Review…"
+            ) {
+                openManager()
+            }
+        }
+    }
+
+    // MARK: - Verdict
+
     @ViewBuilder
     private var verdict: some View {
         if let summary = app.status?.summary {
@@ -80,10 +164,44 @@ struct PanelView: View {
         }
     }
 
+    // MARK: - Disk capacity cards (Gap 3)
+
+    @ViewBuilder
+    private var diskCards: some View {
+        if let volumes = app.disks?.disks, !volumes.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(volumes, id: \.uuid) { volume in
+                    DiskCapacityCard(
+                        volume: volume,
+                        trackedLinks: trackedLinks(on: volume),
+                        movedBytes: movedBytes(on: volume)
+                    )
+                }
+            }
+        }
+    }
+
+    private func trackedLinks(on volume: DiskVolume) -> Int {
+        app.status?.entries.filter { $0.diskUUID == volume.uuid }.count ?? 0
+    }
+
+    private func movedBytes(on volume: DiskVolume) -> Int64? {
+        let entries = app.status?.entries.filter { $0.diskUUID == volume.uuid } ?? []
+        guard !entries.isEmpty else { return nil }
+        return entries.reduce(0) { $0 + $1.recordedSizeBytes }
+    }
+
+    // MARK: - Status summary with big-stat (Gap 10)
+
     @ViewBuilder
     private var statusSummary: some View {
         if let summary = app.status?.summary {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
+                // Big-number stat: total moved to external disks.
+                let totalMoved = app.status?.entries.reduce(0) { $0 + $1.recordedSizeBytes } ?? 0
+                if totalMoved > 0 {
+                    BigStat(value: DiskCard.bytes(totalMoved), label: "moved to external disks")
+                }
                 StatusDistributionBar(summary: summary)
                     .frame(height: 7)
                 HStack(spacing: 12) {
@@ -96,67 +214,46 @@ struct PanelView: View {
         }
     }
 
-    /// The secondary volume line, below the attention verdict. It never
-    /// hides: when the CLI reports no external disks (none attached or all
-    /// asleep) the slot stays in place with one concise no-data line, so
-    /// the compact summary reads the same way in every ready state.
+    // MARK: - Recently moved (Gap 8)
+
     @ViewBuilder
-    private var diskSummary: some View {
-        if let volumes = app.disks?.disks {
-            HStack {
-                Label(volumeHeadline(volumes), systemImage: "externaldrive")
-                Spacer()
-                if let detail = volumeDetail(volumes) {
-                    Text(detail)
+    private var recentlyMoved: some View {
+        if let entries = app.status?.entries, !entries.isEmpty {
+            let recent = entries
+                .sorted { $0.movedAt > $1.movedAt }
+                .prefix(5)
+            if !recent.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    SectionHeader(title: "Recently moved",
+                                  metadata: "\(entries.count) total")
+                    ForEach(recent, id: \.id) { entry in
+                        RecentlyMovedRow(item: entry)
+                    }
                 }
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(volumeAccessibilityText(volumes))
         }
     }
 
-    private func volumeHeadline(_ volumes: [DiskVolume]) -> String {
-        volumes.isEmpty ? "No external disks mounted"
-            : (volumes.count == 1 ? "1 disk" : "\(volumes.count) disks")
-    }
-
-    private func volumeDetail(_ volumes: [DiskVolume]) -> String? {
-        if volumes.isEmpty {
-            // No mounted disks: count every tracked link (all recorded
-            // disks are unmounted in this state). An empty registry adds
-            // no detail.
-            let links = app.status?.entries.count ?? 0
-            guard links > 0 else { return nil }
-            return links == 1 ? "1 tracked link" : "\(links) tracked links"
-        }
-        return "\(volumes.reduce(0) { $0 + trackedLinks(on: $1) }) tracked links"
-    }
-
-    /// What VoiceOver reads for the volume line: the words the line shows.
-    private func volumeAccessibilityText(_ volumes: [DiskVolume]) -> String {
-        let headline = volumeHeadline(volumes)
-        guard let detail = volumeDetail(volumes) else { return headline }
-        return "\(headline), \(detail)"
-    }
+    // MARK: - Footer
 
     private var footer: some View {
         HStack {
             Button("Open Manager", action: openManager)
                 .keyboardShortcut("o", modifiers: .command)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            Spacer()
             Button("Settings…") { SystemScenes.openSettings() }
                 .keyboardShortcut(",", modifiers: .command)
-            Spacer()
+                .controlSize(.small)
             Button("Quit") { NSApplication.shared.terminate(nil) }
                 .keyboardShortcut("q", modifiers: .command)
+                .controlSize(.small)
         }
     }
-
-    private func trackedLinks(on volume: DiskVolume) -> Int {
-        app.status?.entries.filter { $0.diskUUID == volume.uuid }.count ?? 0
-    }
 }
+
+// MARK: - Supporting types (moved from private in original)
 
 private struct SummaryCount: View {
     let label: String
@@ -166,10 +263,11 @@ private struct SummaryCount: View {
     var body: some View {
         HStack(spacing: 4) {
             Circle().fill(tint).frame(width: 7, height: 7)
-            Text("\(count) \(label.lowercased())")
+            MonoText("\(count)", size: MonoSize.caption, color: count == 0 ? .secondary : .primary)
+            Text(label.lowercased())
+                .font(.caption)
+                .foregroundStyle(count == 0 ? .secondary : .primary)
         }
-        .font(.caption)
-        .foregroundStyle(count == 0 ? .secondary : .primary)
     }
 }
 

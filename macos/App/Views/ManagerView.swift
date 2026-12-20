@@ -1,9 +1,8 @@
 import SwiftUI
 
 /// The regular manager window (⌘O): the same read-only truth as the panel,
-/// laid out as a table with disk capacity and warnings, plus a filter bar
-/// (All / Needs attention, disk, source-or-target path) that narrows the
-/// view of the current snapshot only. Selecting an entry toggles a compact
+/// laid out with categorized browsing, sort controls, disk capacity cards,
+/// conflict banners, and a filter bar. Selecting an entry toggles a compact
 /// diagnostics detail — an explicit Verify action and the entry's lifecycle
 /// history — whose state and race guards live in AppState.
 struct ManagerView: View {
@@ -14,42 +13,110 @@ struct ManagerView: View {
     /// Local view state only: filtering is a pure lens over the published
     /// snapshot and never touches AppState, the CLI or the registry.
     @State private var filter = ManagerFilter()
+    /// Dismissed error banners (by identifier).
+    @State private var dismissedErrors: Set<String> = []
+    /// Which top-level view is shown: the links list or the transfer view.
+    @State private var selectedView: ManagerTopLevelView = .links
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             toolbar
             Divider()
             if app.phase == .ready, let status = app.status {
-                filterBar
+                // Top-level view switcher (Links / Transfer)
+                Picker("View", selection: $selectedView) {
+                    ForEach(ManagerTopLevelView.allCases) { view in
+                        Label(view.label, systemImage: view.icon).tag(view)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
                 Divider()
-                content(status)
-                    .modifier(ScrollIfRequested(wrap: wrapsInScrollView))
+
+                switch selectedView {
+                case .links:
+                    conflictBanner(status)
+                    filterBar
+                    Divider()
+                    content(status)
+                        .modifier(ScrollIfRequested(wrap: wrapsInScrollView))
+                case .transfer:
+                    ScrollView {
+                        TransferView(state: app)
+                    }
+                }
             } else {
                 gate
             }
         }
-        .frame(minWidth: 620, minHeight: 380)
+        .frame(minWidth: 680, minHeight: 420)
         .onChange(of: app.status) { status in
-            // Refresh/remount/removal: clear a disk selection the new
-            // snapshot no longer knows, so the list cannot hide empty.
             guard let status else { return }
             filter = filter.reconciled(to: status)
         }
     }
 
+    // MARK: - Conflict banner (Gap 7)
+
+    @ViewBuilder
+    private func conflictBanner(_ status: StatusReport) -> some View {
+        if status.summary.brokenCount > 0 {
+            ConflictBanner(
+                brokenCount: status.summary.brokenCount,
+                offlineCount: status.summary.offline,
+                actionTitle: "Show broken"
+            ) {
+                filter.scope = .needsAttention
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+        }
+        if case let .failed(failure) = app.writePhase {
+            let id = String(describing: failure)
+            if !dismissedErrors.contains(id) {
+                ErrorBanner(
+                    title: "Operation failed",
+                    detail: describeFailure(failure),
+                    onDismiss: { dismissedErrors.insert(id) }
+                )
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
+            }
+        }
+    }
+
+    private func describeFailure(_ failure: WriteFailure) -> String {
+        switch failure {
+        case let .refused(reason): return reason
+        case let .noEnvelope(_, stderr):
+            return stderr.isEmpty ? "The CLI produced no readable response." : stderr
+        case let .unavailable(reason):
+            switch reason {
+            case let .launchFailed(path, _): return "CLI not found at \(path)"
+            case let .refusedSource(source): return "Refused argument: \(source)"
+            case .timedOut: return "The operation timed out."
+            case let .outputOverflow(limit): return "Output exceeded \(limit) bytes."
+            case .cancelled: return "The operation was cancelled."
+            }
+        }
+    }
+
+    // MARK: - Content
+
     private func content(_ status: StatusReport) -> some View {
         let visible = filter.apply(to: status)
         return VStack(alignment: .leading, spacing: 14) {
+            // Category tabs (Gap 4)
+            categoryTabs(status)
+
+            // Entry list
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Links").font(.caption).fontWeight(.semibold).foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(visible.count) of \(status.entries.count) shown")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Links: showing \(visible.count) of \(status.entries.count) entries")
+                SectionHeader(
+                    title: filter.category == .all ? "Links" : filter.category.label,
+                    metadata: "\(visible.count) of \(status.entries.count) · \(totalBytes(visible))"
+                )
 
                 if visible.isEmpty {
                     emptyState
@@ -57,8 +124,6 @@ struct ManagerView: View {
                     ForEach(visible, id: \.id) { entry in
                         VStack(alignment: .leading, spacing: 4) {
                             entryRow(entry)
-                            // The compact diagnostics detail rides directly
-                            // under its entry; only one can exist.
                             if app.selectedEntryID == entry.id {
                                 ManagerDiagnosticsView(entry: entry)
                             }
@@ -66,17 +131,17 @@ struct ManagerView: View {
                     }
                 }
             }
+
+            // Disk capacity cards (Gap 3)
             if let disks = app.disks, !disks.disks.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("Disks").font(.caption).fontWeight(.semibold).foregroundStyle(.secondary)
-                        Text("snapshot totals").font(.caption).foregroundStyle(.tertiary)
-                    }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Disks: snapshot totals, unaffected by filters")
+                    SectionHeader(title: "Disks", metadata: "snapshot totals")
                     ForEach(disks.disks, id: \.uuid) { volume in
-                        DiskCard(volume: volume,
-                                 trackedLinks: diskProjection.linkCount(forDiskUUID: volume.uuid))
+                        DiskCapacityCard(
+                            volume: volume,
+                            trackedLinks: diskProjection.linkCount(forDiskUUID: volume.uuid),
+                            movedBytes: movedBytes(on: volume.uuid)
+                        )
                     }
                 }
             }
@@ -85,20 +150,75 @@ struct ManagerView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private struct ScrollIfRequested: ViewModifier {
-        let wrap: Bool
-        func body(content: Content) -> some View {
-            if wrap {
-                ScrollView { content }
-            } else {
-                content
-            }
-        }
+    private func totalBytes(_ entries: [StatusEntry]) -> String {
+        let total = entries.reduce(0) { $0 + $1.recordedSizeBytes }
+        return DiskCard.bytes(total)
     }
 
-    /// The whole card is one keyboard-reachable toggle for the diagnostics
-    /// detail. Selection lives in AppState (never view state), so refresh
-    /// reconciliation and the race guards see it.
+    private func movedBytes(on diskUUID: String) -> Int64? {
+        guard let status = app.status else { return nil }
+        let entries = status.entries.filter { $0.diskUUID == diskUUID }
+        guard !entries.isEmpty else { return nil }
+        return entries.reduce(0) { $0 + $1.recordedSizeBytes }
+    }
+
+    // MARK: - Category tabs (Gap 4)
+
+    private func categoryTabs(_ status: StatusReport) -> some View {
+        let counts = categoryCounts(status)
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(ManagerCategory.allCases) { category in
+                    let count = counts[category] ?? 0
+                    Button {
+                        filter.category = category
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: category.icon)
+                            Text(category.label)
+                            if count > 0 {
+                                MonoText("\(count)", size: MonoSize.caption2, color: .secondary)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            filter.category == category
+                                ? Color.accentColor.opacity(0.15)
+                                : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 7)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 7)
+                                .stroke(
+                                    filter.category == category
+                                        ? Color.accentColor.opacity(0.4)
+                                        : Color.primary.opacity(0.1),
+                                    lineWidth: 1
+                                )
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(filter.category == category ? .primary : .secondary)
+                    .accessibilityLabel("\(category.label), \(count) entries")
+                    .accessibilityAddTraits(filter.category == category ? [.isSelected] : [])
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Filter by category")
+    }
+
+    private func categoryCounts(_ status: StatusReport) -> [ManagerCategory: Int] {
+        var counts: [ManagerCategory: Int] = [:]
+        for category in ManagerCategory.allCases {
+            counts[category] = status.entries.filter { category.includes($0) }.count
+        }
+        return counts
+    }
+
+    // MARK: - Entry row (monospaced numbers, Gap 6)
+
     private func entryRow(_ entry: StatusEntry) -> some View {
         Button {
             app.selectEntry(app.selectedEntryID == entry.id ? nil : entry)
@@ -113,28 +233,23 @@ struct ManagerView: View {
 
     private func entryCard(_ entry: StatusEntry) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack {
+            HStack(spacing: 8) {
                 StateChip(entry: entry)
-                // One bounded line, compacted in the middle: the head and
-                // the distinguishing file name stay visible, and a deeply
-                // nested path can never wrap the row taller. The combined
-                // element below keeps the full path for VoiceOver, and the
-                // detail surface holds the selectable copy.
                 Text(entry.source)
                     .font(.system(.body, design: .monospaced))
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer()
-                Text(DiskCard.bytes(entry.recordedSizeBytes)).foregroundStyle(.secondary)
+                MonoText(DiskCard.bytes(entry.recordedSizeBytes), size: MonoSize.caption, color: .secondary)
             }
-            // Middle truncation keeps the caption's tail — the disk name and
-            // moved date — visible instead of spending both lines on a long
-            // target path.
-            Text("→ \(entry.externalPath) · disk \(entry.diskName)\(entry.diskMounted ? "" : " (not mounted)") · moved \(entry.movedAt.formatted(date: .abbreviated, time: .omitted))")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .truncationMode(.middle)
+            HStack(spacing: 4) {
+                MonoText("→ \(entry.externalPath)", size: MonoSize.caption2, color: .secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text("· disk \(entry.diskName)\(entry.diskMounted ? "" : " (not mounted)") · moved \(entry.movedAt.formatted(date: .abbreviated, time: .omitted))")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
             ForEach(entry.warningTexts, id: \.self) { warning in
                 Label(warning, systemImage: "info.circle")
                     .font(.caption2)
@@ -146,8 +261,8 @@ struct ManagerView: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// One row when the window is wide, stacked rows when it is narrow —
-    /// ViewThatFits picks whichever fits instead of truncating controls.
+    // MARK: - Filter bar (sort + category + scope + disk + search)
+
     private var filterBar: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 10) { filterControls }
@@ -159,6 +274,18 @@ struct ManagerView: View {
 
     @ViewBuilder
     private var filterControls: some View {
+        // Sort picker (Gap 12)
+        Picker("Sort", selection: $filter.sort) {
+            ForEach(ManagerSort.allCases) { sort in
+                Text(sort.label).tag(sort)
+            }
+        }
+        .pickerStyle(.segmented)
+        .controlSize(.small)
+        .frame(minWidth: 120, idealWidth: 140)
+        .accessibilityLabel("Sort order")
+        .accessibilityValue(filter.sort.label)
+
         Picker("Show", selection: $filter.scope) {
             ForEach(ManagerScope.allCases) { scope in
                 Text(scope.label).tag(scope)
@@ -169,16 +296,15 @@ struct ManagerView: View {
         .frame(minWidth: 190, idealWidth: 210)
         .accessibilityLabel("Show")
         .accessibilityValue(filter.scope.label)
-        .accessibilityHint("Needs attention lists only broken links. Sleeping entries from offline disks stay under All.")
 
         diskPicker
 
         searchField
 
         if filter.isActive {
-            Button("Reset filters") { filter = ManagerFilter() }
+            Button("Reset") { filter = ManagerFilter() }
                 .controlSize(.small)
-                .help("Clear scope, disk and path filters")
+                .help("Clear scope, disk, category and path filters")
         }
     }
 
@@ -195,7 +321,6 @@ struct ManagerView: View {
         .controlSize(.small)
         .frame(minWidth: 140, idealWidth: 180)
         .accessibilityLabel("Disk")
-        .accessibilityHint("Show only links recorded on the chosen disk.")
         .disabled(disks.isEmpty)
     }
 
@@ -225,24 +350,28 @@ struct ManagerView: View {
         .frame(minWidth: 170, idealWidth: 230, maxWidth: 300)
     }
 
-    /// Shown when the filters hide every row: a truthful count already sits
-    /// in the section header, and Reset is one click away.
+    // MARK: - Empty state (Gap 11)
+
     private var emptyState: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(filter.isActive
-                 ? "No links match the current filters."
-                 : "No tracked links yet. Use Move… above to relocate a file or folder to an external disk.")
-                .foregroundStyle(.secondary)
-            if filter.isActive {
-                Button("Reset filters") { filter = ManagerFilter() }
-                    .controlSize(.small)
-                    .help("Clear scope, disk and path filters")
+        if filter.isActive {
+            EmptyStateView(
+                icon: "magnifyingglass",
+                title: "No links match",
+                detail: "No entries match the current filters. Try a different category, disk, or search term.",
+                actionTitle: "Reset filters"
+            ) {
+                filter = ManagerFilter()
             }
+        } else {
+            EmptyStateView(
+                icon: "externaldrive.badge.plus",
+                title: "No tracked links yet",
+                detail: "Move a file or folder to an external disk to free up space. A symlink is left behind so everything keeps working."
+            )
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quinary, in: RoundedRectangle(cornerRadius: 8))
     }
+
+    // MARK: - Toolbar
 
     private var toolbar: some View {
         HStack {
@@ -259,6 +388,8 @@ struct ManagerView: View {
         }
         .padding(10)
     }
+
+    // MARK: - Gate
 
     @ViewBuilder
     private var gate: some View {
@@ -286,9 +417,19 @@ struct ManagerView: View {
         }
     }
 
-    /// Both disk surfaces in one projection: the picker's rows and the disk
-    /// cards' snapshot-total link counts (deliberately not narrowed by the
-    /// filter bar).
+    // MARK: - Helpers
+
+    private struct ScrollIfRequested: ViewModifier {
+        let wrap: Bool
+        func body(content: Content) -> some View {
+            if wrap {
+                ScrollView { content }
+            } else {
+                content
+            }
+        }
+    }
+
     private var diskProjection: ManagerDiskProjection {
         guard let status = app.status else { return .empty }
         return ManagerFilter.diskProjection(in: status)

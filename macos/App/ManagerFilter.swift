@@ -65,6 +65,107 @@ struct ManagerDiskProjection: Equatable {
     static let empty = ManagerDiskProjection(disks: [], linkCountsByUUID: [:])
 }
 
+/// Top-level view switcher for the Manager window.
+enum ManagerTopLevelView: String, CaseIterable, Identifiable {
+    case links
+    case transfer
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .links: return "Links"
+        case .transfer: return "Transfer"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .links: return "link"
+        case .transfer: return "arrow.right.circle"
+        }
+    }
+}
+
+/// Sort order for the Manager's link list.
+enum ManagerSort: String, CaseIterable, Identifiable, Equatable {
+    case nameAZ
+    case sizeDescending
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .nameAZ: return "A–Z"
+        case .sizeDescending: return "Size"
+        }
+    }
+
+    func apply(to entries: [StatusEntry]) -> [StatusEntry] {
+        switch self {
+        case .nameAZ:
+            return entries.sorted { $0.sourceName.localizedStandardCompare($1.sourceName) == .orderedAscending }
+        case .sizeDescending:
+            return entries.sorted { $0.recordedSizeBytes > $1.recordedSizeBytes }
+        }
+    }
+}
+
+/// Category grouping for the Manager's link list, derived from the
+/// entry's `sourceKind` field reported by the CLI.
+enum ManagerCategory: String, CaseIterable, Identifiable, Equatable {
+    case all
+    case apps
+    case developerData
+    case folders
+    case files
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .all: return "All"
+        case .apps: return "Apps"
+        case .developerData: return "Developer data"
+        case .folders: return "Folders"
+        case .files: return "Files"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .all: return "square.grid.2x2"
+        case .apps: return "app.grid"
+        case .developerData: return "chevron.left.forwardslash.chevron.right"
+        case .folders: return "folder"
+        case .files: return "doc"
+        }
+    }
+
+    /// Whether an entry belongs in this category. The CLI reports
+    /// `source_kind` as "app", "directory", or "file"; developer data is
+    /// identified by common dev-tool path patterns.
+    func includes(_ entry: StatusEntry) -> Bool {
+        switch self {
+        case .all: return true
+        case .apps: return entry.sourceKind == "app" || entry.source.hasSuffix(".app")
+        case .developerData: return isDeveloperData(entry)
+        case .folders: return entry.sourceKind == "directory" && !isDeveloperData(entry) && !entry.source.hasSuffix(".app")
+        case .files: return entry.sourceKind == "file"
+        }
+    }
+
+    private func isDeveloperData(_ entry: StatusEntry) -> Bool {
+        let devPaths = [
+            "Library/Developer", ".npm", ".cargo", ".gradle", ".cocoapods",
+            "DerivedData", "Archives", ".ollama", ".lmstudio", ".cache/huggingface",
+            "Library/Android", ".docker", "Docker.raw", ".local/share/containers",
+            "Library/Containers/com.docker.docker",
+        ]
+        return devPaths.contains { entry.source.contains($0) || entry.externalPath.contains($0) }
+    }
+}
+
 /// A pure lens over one already-decoded StatusReport snapshot. It holds no
 /// runner and performs no I/O: applying it never spawns the CLI or touches
 /// the filesystem, so keystrokes in the Manager's filter bar cost nothing
@@ -76,27 +177,33 @@ struct ManagerFilter: Equatable {
     /// Literal (case-insensitive) substring matched against the source path
     /// and the external target path. Surrounding whitespace is ignored.
     var query: String = ""
+    /// Sort order applied after filtering.
+    var sort: ManagerSort = .nameAZ
+    /// Category filter; `.all` shows everything.
+    var category: ManagerCategory = .all
 
-    init(scope: ManagerScope = .all, diskUUID: String? = nil, query: String = "") {
+    init(scope: ManagerScope = .all, diskUUID: String? = nil, query: String = "",
+         sort: ManagerSort = .nameAZ, category: ManagerCategory = .all) {
         self.scope = scope
         self.diskUUID = diskUUID
         self.query = query
+        self.sort = sort
+        self.category = category
     }
 
     /// True when the filter narrows the list at all; drives the Reset
     /// affordance and the empty-state copy.
     var isActive: Bool {
-        scope != .all || diskUUID != nil || !trimmedQuery.isEmpty
+        scope != .all || diskUUID != nil || !trimmedQuery.isEmpty || category != .all
     }
 
-    /// Entries in snapshot order — filtering never reorders, so row identity
-    /// (the entry id) stays stable while filter criteria change. The query
-    /// normalizes once per pass: `query` is immutable for the whole pass,
-    /// so per-row re-trimming would recompute the same needle for every
-    /// entry on each keystroke.
+    /// Entries filtered then sorted. Filtering never reorders before the
+    /// sort step, so row identity (the entry id) stays stable while filter
+    /// criteria change. The query normalizes once per pass.
     func apply(to entries: [StatusEntry]) -> [StatusEntry] {
         let needle = trimmedQuery
-        return entries.filter { includes($0, needle: needle) }
+        let filtered = entries.filter { includes($0, needle: needle) }
+        return sort.apply(to: filtered)
     }
 
     func apply(to report: StatusReport) -> [StatusEntry] {
@@ -109,6 +216,7 @@ struct ManagerFilter: Equatable {
 
     private func includes(_ entry: StatusEntry, needle: String) -> Bool {
         guard ManagerScope.includes(entry.status, in: scope) else { return false }
+        guard category.includes(entry) else { return false }
         if let diskUUID, entry.diskUUID != diskUUID { return false }
         if !needle.isEmpty,
            !entry.source.localizedStandardContains(needle),
