@@ -1,13 +1,10 @@
 import SwiftUI
 
-/// Shared UI building blocks added for the rival-UI gap closure.
-/// Design language matches the research notes: monospaced numerals for
-/// sizes/speeds/paths, orange accent for progress/warnings, card-based
-/// layout with continuous corner radius, three button tiers.
+/// Shared UI building blocks. All colors, spacing, and corner radii reference
+/// DesignSystem tokens so the visual identity stays consistent.
 
 // MARK: - Monospaced number text
 
-/// Font size tier for monospaced numeric text.
 enum MonoSize {
     case caption2
     case caption
@@ -24,7 +21,6 @@ enum MonoSize {
 
 /// Sizes, speeds, paths, percentages, and file counts always render in a
 /// monospaced design so columns of numbers align and scan cleanly.
-/// Mirrors the rival pattern: `50.3 MB/s · 28 sec left`, `843 KB of 2 MB`.
 struct MonoText: View {
     let text: String
     var size: MonoSize = .body
@@ -40,23 +36,17 @@ struct MonoText: View {
 
     var body: some View {
         Text(text)
-            .font(.system(size: size.pointSize, design: .monospaced))
-            .fontWeight(weight)
+            .font(DesignSystem.mono(size.pointSize, weight: weight))
             .foregroundStyle(color)
     }
 }
 
-/// Convenience: format a byte count as a monospaced text view.
 func monoBytes(_ bytes: Int64, color: Color = .secondary) -> some View {
     MonoText(DiskCard.bytes(bytes), size: MonoSize.caption, color: color)
 }
 
-// MARK: - Conflict alert banner (Gap 7)
+// MARK: - Conflict alert banner
 
-/// Full-width alert card shown at the top of the popover and manager when
-/// any entry needs a decision. Mirrors the rival pattern: description text
-/// + inline action button. Tapping the action opens the Manager filtered
-/// to the broken entries.
 struct ConflictBanner: View {
     let brokenCount: Int
     let offlineCount: Int
@@ -64,9 +54,9 @@ struct ConflictBanner: View {
     let action: () -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: DesignSystem.space2) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
+                .foregroundStyle(DesignSystem.warning)
                 .font(.title3)
             VStack(alignment: .leading, spacing: 2) {
                 Text(headline)
@@ -79,14 +69,11 @@ struct ConflictBanner: View {
             Spacer()
             Button(actionTitle, action: action)
                 .controlSize(.small)
+                .tint(DesignSystem.warning)
         }
-        .padding(10)
+        .padding(DesignSystem.space2 + 2)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(.orange.opacity(0.30), lineWidth: 1)
-        }
+        .extTintedCard(color: DesignSystem.warning, cornerRadius: DesignSystem.radiusMedium)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(headline). \(subline)")
     }
@@ -103,10 +90,8 @@ struct ConflictBanner: View {
     }
 }
 
-// MARK: - Error banner (Gap 14)
+// MARK: - Error banner
 
-/// Dismissible error card with an optional recovery action. Mirrors the
-/// rival pattern: red dot + title + explanation + `[Try again]` + `✕`.
 struct ErrorBanner: View {
     let title: String
     let detail: String
@@ -115,8 +100,8 @@ struct ErrorBanner: View {
     var onDismiss: () -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
-            Circle().fill(.red).frame(width: 8, height: 8)
+        HStack(spacing: DesignSystem.space2) {
+            Circle().fill(DesignSystem.danger).frame(width: 8, height: 8)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(.subheadline)
@@ -130,6 +115,7 @@ struct ErrorBanner: View {
             if let recoveryTitle, let recovery {
                 Button(recoveryTitle, action: recovery)
                     .controlSize(.small)
+                    .tint(DesignSystem.danger)
             }
             Button {
                 onDismiss()
@@ -141,21 +127,15 @@ struct ErrorBanner: View {
             .help("Dismiss")
             .accessibilityLabel("Dismiss error")
         }
-        .padding(10)
+        .padding(DesignSystem.space2 + 2)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(.red.opacity(0.25), lineWidth: 1)
-        }
+        .extTintedCard(color: DesignSystem.danger, cornerRadius: DesignSystem.radiusMedium)
         .accessibilityElement(children: .combine)
     }
 }
 
-// MARK: - Empty state (Gap 11)
+// MARK: - Empty state
 
-/// Icon + title + explanation + optional action. Replaces text-only empty
-/// states across the app.
 struct EmptyStateView: View {
     let icon: String
     let title: String
@@ -164,10 +144,15 @@ struct EmptyStateView: View {
     var action: (() -> Void)? = nil
 
     var body: some View {
-        VStack(spacing: 12) {
-            Image(systemName: icon)
-                .font(.system(size: 36))
-                .foregroundStyle(.tertiary)
+        VStack(spacing: DesignSystem.space3) {
+            ZStack {
+                Circle()
+                    .fill(DesignSystem.accentLight)
+                    .frame(width: 72, height: 72)
+                Image(systemName: icon)
+                    .font(.system(size: 32))
+                    .foregroundStyle(DesignSystem.accent)
+            }
             Text(title)
                 .font(.headline)
             Text(detail)
@@ -178,29 +163,28 @@ struct EmptyStateView: View {
             if let actionTitle, let action {
                 Button(actionTitle, action: action)
                     .controlSize(.regular)
+                    .tint(DesignSystem.accent)
             }
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 28)
-        .padding(.horizontal, 20)
-        .background(.quinary, in: RoundedRectangle(cornerRadius: 12))
+        .padding(.vertical, DesignSystem.space8)
+        .padding(.horizontal, DesignSystem.space5)
+        .extCard(cornerRadius: DesignSystem.radiusLarge)
         .accessibilityElement(children: .combine)
     }
 }
 
-// MARK: - Big-number stat (Gap 10)
+// MARK: - Big-number stat
 
-/// Large orange numeral + label, mirroring the rival pattern:
-/// `1.4 GB` (large) `you could free` (caption).
 struct BigStat: View {
     let value: String
     let label: String
-    var tint: Color = .orange
+    var tint: Color = DesignSystem.accent
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text(value)
-                .font(.system(size: 32, weight: .bold, design: .rounded))
+                .font(DesignSystem.display(32))
                 .foregroundStyle(tint)
             Text(label)
                 .font(.subheadline)
@@ -211,11 +195,8 @@ struct BigStat: View {
     }
 }
 
-// MARK: - Improved DiskCard with capacity bar + eject (Gaps 3, 15)
+// MARK: - Disk capacity card
 
-/// Disk capacity card with a prominent capacity bar, free-space text in
-/// monospaced numerals, tracked-link count, and an optional eject button.
-/// Used in both the popover and the manager sidebar.
 struct DiskCapacityCard: View {
     let volume: DiskVolume
     let trackedLinks: Int
@@ -226,7 +207,7 @@ struct DiskCapacityCard: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "externaldrive")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignSystem.accent)
                 Text(volume.name)
                     .fontWeight(.medium)
                 Spacer()
@@ -243,12 +224,12 @@ struct DiskCapacityCard: View {
                     .accessibilityLabel("Eject \(volume.name)")
                 }
             }
-            // Capacity bar: filled portion = used, tinted orange when >90%.
+            // Capacity bar: teal fill, warning color when >90% used.
             GeometryReader { proxy in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(.quaternary)
+                    Capsule().fill(Color.primary.opacity(0.08))
                     Capsule()
-                        .fill(usedFraction > 0.9 ? .orange : .accentColor)
+                        .fill(usedFraction > 0.9 ? DesignSystem.warning : DesignSystem.accent)
                         .frame(width: proxy.size.width * CGFloat(min(usedFraction, 1.0)))
                 }
             }
@@ -259,15 +240,15 @@ struct DiskCapacityCard: View {
                          size: MonoSize.caption2, color: .secondary)
                 Spacer()
                 if let movedBytes, movedBytes > 0 {
-                    MonoText("\(DiskCard.bytes(movedBytes)) moved", size: MonoSize.caption2, color: .secondary)
+                    MonoText("\(DiskCard.bytes(movedBytes)) moved", size: MonoSize.caption2, color: DesignSystem.accent)
                 }
                 Text(pluralizedLinks)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(10)
-        .background(.quinary, in: RoundedRectangle(cornerRadius: 10))
+        .padding(DesignSystem.space2 + 2)
+        .extCard(cornerRadius: DesignSystem.radiusMedium)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(volume.name): \(freeLabel), \(pluralizedLinks)")
     }
@@ -288,17 +269,15 @@ struct DiskCapacityCard: View {
     }
 }
 
-// MARK: - Recently moved row (Gap 8)
+// MARK: - Recently moved row
 
-/// Compact row for the "Recently moved" list in the popover.
-/// Icon + name + `to <disk> · <size>` in monospaced numerals.
 struct RecentlyMovedRow: View {
     let item: StatusEntry
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: DesignSystem.space2) {
             Image(systemName: iconForKind)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignSystem.accent)
                 .frame(width: 20)
             Text(item.sourceName)
                 .lineLimit(1)
@@ -322,8 +301,6 @@ struct RecentlyMovedRow: View {
 
 // MARK: - Section header
 
-/// Section header with trailing metadata, matching the rival pattern:
-/// `On Dev` (semibold caption) ... `6 · 66.1 MB` (monospaced caption).
 struct SectionHeader: View {
     let title: String
     var metadata: String? = nil

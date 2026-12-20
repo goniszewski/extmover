@@ -106,12 +106,12 @@ struct TransferView: View {
     private var dropZoneIcon: some View {
         Image(systemName: isDropTargeted ? "arrow.down.circle.fill" : "externaldrive.badge.plus")
             .font(.system(size: 44))
-            .foregroundStyle(isDropTargeted ? Color.accentColor : Color.secondary)
+            .foregroundStyle(isDropTargeted ? DesignSystem.accent : Color.secondary)
     }
 
     private var dropZoneBackground: some View {
         RoundedRectangle(cornerRadius: 14)
-            .fill(isDropTargeted ? AnyShapeStyle(Color.accentColor.opacity(0.08)) : AnyShapeStyle(.quinary))
+            .fill(isDropTargeted ? AnyShapeStyle(DesignSystem.accent.opacity(0.08)) : AnyShapeStyle(.quinary))
     }
 
     private var dropZoneBorder: some View {
@@ -119,7 +119,7 @@ struct TransferView: View {
             .strokeBorder(
                 style: StrokeStyle(lineWidth: 2, dash: isDropTargeted ? [] : [6, 4])
             )
-            .foregroundStyle(isDropTargeted ? Color.accentColor : Color.secondary)
+            .foregroundStyle(isDropTargeted ? DesignSystem.accent : Color.secondary)
     }
 
     private var dropZone: some View {
@@ -401,7 +401,7 @@ struct TransferConfirmationSheet: View {
             } icon: {
                 Image(systemName: "exclamationmark.triangle.fill")
             }
-            .foregroundStyle(.orange)
+            .foregroundStyle(DesignSystem.warning)
             .font(.caption)
 
             Divider()

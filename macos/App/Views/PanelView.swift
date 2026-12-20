@@ -48,14 +48,14 @@ struct PanelView: View {
         .frame(width: 372)
         .background(
             isDropTargeted
-                ? Color.accentColor.opacity(0.06)
+                ? DesignSystem.accent.opacity(0.06)
                 : Color.clear
         )
         .overlay {
             if isDropTargeted {
                 RoundedRectangle(cornerRadius: 10)
                     .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(DesignSystem.accent)
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
@@ -98,7 +98,7 @@ struct PanelView: View {
             Text("Extmover").font(.headline)
             // Target disk + free space, mirroring the rival header pattern.
             if let disk = primaryDisk {
-                Circle().fill(.green).frame(width: 6, height: 6)
+                Circle().fill(DesignSystem.success).frame(width: 6, height: 6)
                 MonoText("\(disk.name) · \(DiskCard.bytes(disk.freeBytes)) free",
                          size: MonoSize.caption2, color: .secondary)
             }
@@ -259,7 +259,7 @@ struct PanelView: View {
                     SummaryCount(label: "Linked", count: summary.ok, tint: .green)
                     SummaryCount(label: "Sleeping", count: summary.offline, tint: .secondary)
                     SummaryCount(label: "Broken", count: summary.brokenCount,
-                                 tint: summary.brokenCount > 0 ? .orange : .secondary)
+                                 tint: summary.brokenCount > 0 ? DesignSystem.warning : .secondary)
                 }
             }
         }

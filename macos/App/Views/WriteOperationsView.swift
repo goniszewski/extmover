@@ -98,7 +98,7 @@ struct MoveSheet: View {
                 } icon: {
                     Image(systemName: "exclamationmark.triangle.fill")
                 }
-                .foregroundStyle(.orange)
+                .foregroundStyle(DesignSystem.warning)
                 .font(.caption)
             }
 
@@ -223,7 +223,7 @@ struct RepairConfirmationDialog: View {
                 } icon: {
                     Image(systemName: "externaldrive.badge.exclamationmark")
                 }
-                .foregroundStyle(.orange)
+                .foregroundStyle(DesignSystem.warning)
                 .font(.caption)
             }
 
@@ -342,7 +342,7 @@ struct WriteResultDialog: View {
         VStack(alignment: .leading, spacing: 12) {
             Label("Operation completed", systemImage: "checkmark.circle.fill")
                 .font(.title2).fontWeight(.semibold)
-                .foregroundStyle(.green)
+                .foregroundStyle(DesignSystem.success)
 
             switch result.report {
             case let .move(report):
@@ -350,7 +350,7 @@ struct WriteResultDialog: View {
                 resultRow("Destination", report.destination ?? "—")
                 if let warning = report.reclaimWarning {
                     Label(warning, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange).font(.caption)
+                        .foregroundStyle(DesignSystem.warning).font(.caption)
                 }
             case let .restore(report):
                 resultRow("Restored", report.source ?? "—")
@@ -371,7 +371,7 @@ struct WriteResultDialog: View {
         VStack(alignment: .leading, spacing: 12) {
             Label("Operation failed", systemImage: "xmark.circle.fill")
                 .font(.title2).fontWeight(.semibold)
-                .foregroundStyle(.red)
+                .foregroundStyle(DesignSystem.danger)
 
             switch failure {
             case let .refused(reason):

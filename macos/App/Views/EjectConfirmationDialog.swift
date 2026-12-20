@@ -35,7 +35,7 @@ struct EjectConfirmationDialog: View {
             } icon: {
                 Image(systemName: "exclamationmark.triangle.fill")
             }
-            .foregroundStyle(.orange)
+            .foregroundStyle(DesignSystem.warning)
             .font(.caption)
 
             Divider()

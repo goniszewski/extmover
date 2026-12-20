@@ -13,7 +13,7 @@ struct WriteProgressView: View {
             HStack(spacing: 8) {
                 // Phase icon
                 Image(systemName: phaseIcon)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(DesignSystem.warning)
                     .font(.title3)
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -39,7 +39,7 @@ struct WriteProgressView: View {
                     ZStack(alignment: .leading) {
                         Capsule().fill(.quaternary)
                         Capsule()
-                            .fill(.orange)
+                            .fill(DesignSystem.warning)
                             .frame(width: proxy.size.width * CGFloat(fraction))
                     }
                 }
@@ -73,7 +73,7 @@ struct WriteProgressView: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
         .overlay {
             RoundedRectangle(cornerRadius: 10)
-                .stroke(.orange.opacity(0.2), lineWidth: 1)
+                .stroke(DesignSystem.warning.opacity(0.2), lineWidth: 1)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityLabel)

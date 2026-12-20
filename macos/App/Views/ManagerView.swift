@@ -207,7 +207,7 @@ struct ManagerView: View {
                         .padding(.vertical, 5)
                         .background(
                             filter.category == category
-                                ? Color.accentColor.opacity(0.15)
+                                ? DesignSystem.accent.opacity(0.15)
                                 : Color.clear,
                             in: RoundedRectangle(cornerRadius: 7)
                         )
@@ -215,7 +215,7 @@ struct ManagerView: View {
                             RoundedRectangle(cornerRadius: 7)
                                 .stroke(
                                     filter.category == category
-                                        ? Color.accentColor.opacity(0.4)
+                                        ? DesignSystem.accent.opacity(0.4)
                                         : Color.primary.opacity(0.1),
                                     lineWidth: 1
                                 )

@@ -21,7 +21,7 @@ struct GuidanceCard: View {
         .background(.quinary, in: RoundedRectangle(cornerRadius: 10))
         .overlay {
             RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.accentColor.opacity(0.15), lineWidth: 1)
+                .stroke(DesignSystem.accent.opacity(0.15), lineWidth: 1)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(preset.name). \(preset.description)")
@@ -51,7 +51,7 @@ struct GuidanceCard: View {
     private var categoryIcon: some View {
         Image(systemName: iconForCategory)
             .font(.title2)
-            .foregroundStyle(Color.accentColor)
+            .foregroundStyle(DesignSystem.accent)
             .frame(width: 32)
     }
 
@@ -75,18 +75,18 @@ struct GuidanceCard: View {
         if preset.regenerable {
             Text("Regenerable")
                 .font(.caption2)
-                .foregroundStyle(.green)
+                .foregroundStyle(DesignSystem.success)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
-                .background(.green.opacity(0.12), in: Capsule())
+                .background(DesignSystem.success.opacity(0.12), in: Capsule())
         }
         if preset.isNativeConfig {
             Text("Native config")
                 .font(.caption2)
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(DesignSystem.accent)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
-                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                .background(DesignSystem.accent.opacity(0.12), in: Capsule())
         }
     }
 
@@ -124,14 +124,14 @@ struct GuidanceCard: View {
     private func infoBox(icon: String, text: String) -> some View {
         HStack(alignment: .top, spacing: 6) {
             Image(systemName: icon)
-                .foregroundStyle(.orange)
+                .foregroundStyle(DesignSystem.warning)
                 .font(.caption)
             Text(text)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
         .padding(8)
-        .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+        .background(DesignSystem.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
     }
 
     // MARK: - Helpers

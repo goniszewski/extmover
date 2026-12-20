@@ -39,10 +39,10 @@ struct StateChip: View {
 
     var tint: Color {
         switch entry.status {
-        case .ok: return .green
+        case .ok: return DesignSystem.success
         case .offline: return .secondary
-        case .brokenSymlink: return .orange
-        case .brokenExternal, .brokenBoth: return .red
+        case .brokenSymlink: return DesignSystem.warning
+        case .brokenExternal, .brokenBoth: return DesignSystem.danger
         }
     }
 
@@ -134,7 +134,7 @@ struct VerdictHeader: View {
     }
 
     private var headlineTint: Color {
-        summary.brokenCount > 0 ? .orange : .green
+        summary.brokenCount > 0 ? DesignSystem.warning : DesignSystem.success
     }
 
     var headline: String {

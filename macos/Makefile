@@ -41,6 +41,7 @@ assemble:
 	codesign --force --sign - "$$STAGE/extmover"; \
 	mkdir -p "$$APP/Contents/Resources/cli"; \
 	mv -f "$$STAGE/extmover" "$$APP/Contents/Resources/cli/extmover"; \
+	cp -f App/Extmover.icns "$$APP/Contents/Resources/Extmover.icns"; \
 	codesign --force --sign - "$$APP"; \
 	codesign --verify --deep --strict "$$APP" && echo "SIGNATURE OK: $$APP"
 

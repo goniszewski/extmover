@@ -340,7 +340,7 @@ struct VerifyFacts: Equatable {
         case .match:
             headline = "Matches stored manifest"
             symbol = "checkmark.seal.fill"
-            tint = .green
+            tint = DesignSystem.success
             let n = diagnosis.report.filesMatched
             primaryLines = ["\(n) file\(n == 1 ? "" : "s") matched."]
             if let written = diagnosis.report.manifestWrittenAt {
@@ -349,7 +349,7 @@ struct VerifyFacts: Equatable {
         case .differences:
             headline = "Drift detected (verify exit 1)"
             symbol = "exclamationmark.triangle.fill"
-            tint = .orange
+            tint = DesignSystem.warning
             primaryLines = Self.bounded(Self.differenceLines(diagnosis.report))
         case .unverifiable:
             headline = "Unverifiable"
@@ -362,7 +362,7 @@ struct VerifyFacts: Equatable {
         case .failed:
             headline = "Verification failed"
             symbol = "xmark.circle.fill"
-            tint = .red
+            tint = DesignSystem.danger
             primaryLines = [diagnosis.report.error ?? "The CLI reported a failure without a reason."]
         }
         secondaryLines += Self.contextLines(for: entry)
@@ -378,27 +378,27 @@ struct VerifyFacts: Equatable {
         case .unavailable(.timedOut):
             headline = "Verification timed out"
             symbol = "clock"
-            tint = .red
+            tint = DesignSystem.danger
         case .unavailable(.outputOverflow):
             headline = "Verification output too large"
             symbol = "exclamationmark.triangle.fill"
-            tint = .red
+            tint = DesignSystem.danger
         case .unavailable(.launchFailed):
             headline = "Could not run the bundled CLI"
             symbol = "xmark.shield.fill"
-            tint = .red
+            tint = DesignSystem.danger
         case .unavailable(.refusedSource):
             headline = "Source refused"
             symbol = "xmark.shield.fill"
-            tint = .red
+            tint = DesignSystem.danger
         case .noEnvelope(let code, _) where code == 0:
             headline = "Unreadable answer"
             symbol = "doc.text.magnifyingglass"
-            tint = .red
+            tint = DesignSystem.danger
         case .noEnvelope(let code, _):
             headline = "Verification failed (exit \(code))"
             symbol = "xmark.circle.fill"
-            tint = .red
+            tint = DesignSystem.danger
         }
         primaryLines = [DiagnosticFailureText.detail(failure)]
         secondaryLines = Self.contextLines(for: entry)
@@ -495,7 +495,7 @@ struct RepairPlanFacts: Equatable {
         case "healthy":
             headline = "Healthy"
             symbol = "checkmark.seal.fill"
-            tint = .green
+            tint = DesignSystem.success
         case "offline":
             headline = "Offline"
             symbol = "circle.dashed"
@@ -503,15 +503,15 @@ struct RepairPlanFacts: Equatable {
         case "link-broken":
             headline = "Link broken"
             symbol = "link.badge.plus"
-            tint = .orange
+            tint = DesignSystem.warning
         case "destination-missing":
             headline = "Destination missing"
             symbol = "exclamationmark.triangle.fill"
-            tint = .orange
+            tint = DesignSystem.warning
         case "ambiguous":
             headline = "Ambiguous"
             symbol = "exclamationmark.triangle.fill"
-            tint = .red
+            tint = DesignSystem.danger
         default:
             headline = "Unrecognized repair state “\(plan.state)” (newer CLI?)"
             symbol = "questionmark.circle"
@@ -532,7 +532,7 @@ struct RepairPlanFacts: Equatable {
         self.checkedAt = checkedAt
         headline = "Not this entry's plan"
         symbol = "xmark.circle"
-        tint = .red
+        tint = DesignSystem.danger
         primaryLines = [reason]
         secondaryLines = VerifyFacts.contextLines(for: entry)
     }
@@ -547,27 +547,27 @@ struct RepairPlanFacts: Equatable {
         case .unavailable(.timedOut):
             headline = "Repair plan timed out"
             symbol = "clock"
-            tint = .red
+            tint = DesignSystem.danger
         case .unavailable(.outputOverflow):
             headline = "Repair plan output too large"
             symbol = "exclamationmark.triangle.fill"
-            tint = .red
+            tint = DesignSystem.danger
         case .unavailable(.launchFailed):
             headline = "Could not run the bundled CLI"
             symbol = "xmark.shield.fill"
-            tint = .red
+            tint = DesignSystem.danger
         case .unavailable(.refusedSource):
             headline = "Source refused"
             symbol = "xmark.shield.fill"
-            tint = .red
+            tint = DesignSystem.danger
         case .noEnvelope(let code, _) where code == 0:
             headline = "Unreadable answer"
             symbol = "doc.text.magnifyingglass"
-            tint = .red
+            tint = DesignSystem.danger
         case .noEnvelope(let code, _):
             headline = "Repair plan failed (exit \(code))"
             symbol = "xmark.circle.fill"
-            tint = .red
+            tint = DesignSystem.danger
         }
         primaryLines = [DiagnosticFailureText.detail(failure)]
         secondaryLines = VerifyFacts.contextLines(for: entry)
