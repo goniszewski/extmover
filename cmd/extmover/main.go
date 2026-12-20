@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"extmover/internal/mover"
 	"extmover/internal/planner"
 	"extmover/internal/presets"
+	"extmover/internal/profiles"
 	"extmover/internal/registry"
 	"extmover/internal/scanner"
 	"extmover/internal/status"
@@ -80,6 +82,8 @@ func main() {
 		cmdDisks(os.Args[2:])
 	case "presets":
 		os.Exit(runPresets(os.Stdout, os.Args[2:]))
+	case "profile":
+		os.Exit(runProfile(os.Stdout, os.Args[2:]))
 	case "doctor":
 		cmdDoctor(os.Args[2:])
 	case "version":
@@ -1981,6 +1985,323 @@ func runVersion(w io.Writer, args []string) {
 	fmt.Fprintf(w, "  arch:   %s\n", p.Arch)
 }
 
+// runProfile dispatches profile subcommands: validate, plan, apply, export, diff.
+func runProfile(w io.Writer, args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: extmover profile <validate|plan|apply|export|diff> ...")
+		return 1
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "validate":
+		return runProfileValidate(w, rest)
+	case "plan":
+		return runProfilePlan(w, rest)
+	case "apply":
+		return runProfileApply(w, rest)
+	case "export":
+		return runProfileExport(w, rest)
+	case "diff":
+		return runProfileDiff(w, rest)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown profile subcommand: %s\n", sub)
+		fmt.Fprintln(os.Stderr, "usage: extmover profile <validate|plan|apply|export|diff> ...")
+		return 1
+	}
+}
+
+func runProfileValidate(w io.Writer, args []string) int {
+	fs := flag.NewFlagSet("profile validate", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "usage: extmover profile validate <file> [--json]")
+		return 1
+	}
+
+	p, err := profiles.Load(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	errs := profiles.Validate(p)
+	if *asJSON {
+		payload := map[string]any{
+			"valid":  len(errs) == 0,
+			"errors": errs,
+		}
+		if err := contract.Write(w, "profile-validate", payload); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+	} else {
+		if len(errs) == 0 {
+			fmt.Fprintf(w, "Profile %q is valid (%d entries).\n", p.Name, len(p.Entries))
+		} else {
+			fmt.Fprintf(w, "Profile %q has %d error(s):\n", p.Name, len(errs))
+			for _, e := range errs {
+				fmt.Fprintf(w, "  %s: %s\n", e.Field, e.Message)
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return 1
+	}
+	return 0
+}
+
+func runProfilePlan(w io.Writer, args []string) int {
+	fs := flag.NewFlagSet("profile plan", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "usage: extmover profile plan <file> [--json]")
+		return 1
+	}
+
+	p, err := profiles.Load(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	if errs := profiles.Validate(p); len(errs) > 0 {
+		fmt.Fprintln(os.Stderr, "profile is invalid:")
+		for _, e := range errs {
+			fmt.Fprintf(os.Stderr, "  %s: %s\n", e.Field, e.Message)
+		}
+		return 1
+	}
+
+	vols, err := listExternal()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	resolved, err := profiles.Resolve(p, vols)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+
+	if *asJSON {
+		payload := map[string]any{
+			"profile":  p.Name,
+			"volume":   resolved[0].VolumeName,
+			"entries":  resolved,
+		}
+		if err := contract.Write(w, "profile-plan", payload); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		return 0
+	}
+
+	fmt.Fprintf(w, "Profile: %s\n", p.Name)
+	fmt.Fprintf(w, "Volume:  %s (%s)\n", resolved[0].VolumeName, resolved[0].VolumeUUID)
+	fmt.Fprintf(w, "Entries: %d\n\n", len(resolved))
+	for _, r := range resolved {
+		fmt.Fprintf(w, "  %s\n", r.ExpandedSource)
+		fmt.Fprintf(w, "    -> %s\n", r.ResolvedDest)
+		if r.PresetInfo != nil {
+			fmt.Fprintf(w, "    preset: %s (%s)\n", r.PresetInfo.Name, r.PresetInfo.Method)
+			if r.PresetInfo.NativeConfigHint != "" {
+				fmt.Fprintf(w, "    config: %s\n", r.PresetInfo.NativeConfigHint)
+			}
+		}
+		if r.PresetInfo != nil && r.PresetInfo.Warning != "" {
+			fmt.Fprintf(w, "    warning: %s\n", r.PresetInfo.Warning)
+		}
+		fmt.Fprintln(w)
+	}
+	return 0
+}
+
+func runProfileApply(w io.Writer, args []string) int {
+	fs := flag.NewFlagSet("profile apply", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	asJSON := fs.Bool("json", false, "output JSON")
+	dryRun := fs.Bool("dry-run", false, "plan only, do not execute")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "usage: extmover profile apply <file> [--dry-run] [--json]")
+		return 1
+	}
+
+	if *dryRun {
+		return runProfilePlan(w, args)
+	}
+
+	p, err := profiles.Load(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	if errs := profiles.Validate(p); len(errs) > 0 {
+		fmt.Fprintln(os.Stderr, "profile is invalid:")
+		for _, e := range errs {
+			fmt.Fprintf(os.Stderr, "  %s: %s\n", e.Field, e.Message)
+		}
+		return 1
+	}
+
+	vols, err := listExternal()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	resolved, err := profiles.Resolve(p, vols)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+
+	type applyResult struct {
+		Source  string `json:"source"`
+		Dest    string `json:"destination"`
+		OK      bool   `json:"ok"`
+		Error   string `json:"error,omitempty"`
+	}
+	var results []applyResult
+	failures := 0
+
+	for _, r := range resolved {
+		result := applyResult{Source: r.ExpandedSource, Dest: r.ResolvedDest}
+		_, err := mover.Move(mover.MoveOptions{
+			Source:      r.ExpandedSource,
+			Destination: r.ResolvedDest,
+			DiskUUID:    r.VolumeUUID,
+			DiskName:    r.VolumeName,
+		})
+		if err != nil {
+			result.Error = err.Error()
+			failures++
+		} else {
+			result.OK = true
+		}
+		results = append(results, result)
+	}
+
+	if *asJSON {
+		payload := map[string]any{
+			"profile":  p.Name,
+			"results":  results,
+			"failures": failures,
+		}
+		if err := contract.Write(w, "profile-apply", payload); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+	} else {
+		for _, r := range results {
+			if r.OK {
+				fmt.Fprintf(w, "OK    %s -> %s\n", r.Source, r.Dest)
+			} else {
+				fmt.Fprintf(w, "FAIL  %s: %s\n", r.Source, r.Error)
+			}
+		}
+		fmt.Fprintf(w, "\n%d/%d moves succeeded.\n", len(results)-failures, len(results))
+	}
+	if failures > 0 {
+		return 1
+	}
+	return 0
+}
+
+func runProfileExport(w io.Writer, args []string) int {
+	fs := flag.NewFlagSet("profile export", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	asJSON := fs.Bool("json", false, "output JSON")
+	name := fs.String("name", "exported", "profile name")
+	out := fs.String("out", "", "output file (default: stdout)")
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintln(os.Stderr, "usage: extmover profile export [--name <name>] [--out <file>] [--json]")
+		return 1
+	}
+
+	reg, err := registry.Load()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+
+	p := &profiles.Profile{
+		Version: profiles.CurrentVersion,
+		Name:    *name,
+	}
+	// Group entries by volume UUID.
+	volMap := make(map[string]*disks.Volume)
+	vols, _ := listExternal()
+	for i := range vols {
+		volMap[vols[i].UUID] = &vols[i]
+	}
+
+	for _, e := range reg.Entries {
+		p.Entries = append(p.Entries, profiles.Entry{
+			Source: e.Source,
+		})
+		// Use the first entry's volume as the profile volume.
+		if p.Volume.UUID == "" && e.DiskUUID != "" {
+			p.Volume = profiles.VolumeRef{UUID: e.DiskUUID, Name: e.DiskName}
+		}
+	}
+
+	if *asJSON {
+		if err := contract.Write(w, "profile-export", p); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		return 0
+	}
+
+	if *out != "" {
+		if err := profiles.Save(p, *out); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		fmt.Fprintf(w, "Exported %d entries to %s\n", len(p.Entries), *out)
+	} else {
+		data, err := json.MarshalIndent(p, "", "  ")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		fmt.Fprintln(w, string(data))
+	}
+	return 0
+}
+
+func runProfileDiff(w io.Writer, args []string) int {
+	fs := flag.NewFlagSet("profile diff", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	if err := fs.Parse(args); err != nil || fs.NArg() != 2 {
+		fmt.Fprintln(os.Stderr, "usage: extmover profile diff <file-a> <file-b>")
+		return 1
+	}
+
+	a, err := profiles.Load(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	b, err := profiles.Load(fs.Arg(1))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+
+	diffs := profiles.Diff(a, b)
+	if len(diffs) == 0 {
+		fmt.Fprintln(w, "Profiles are identical.")
+		return 0
+	}
+	fmt.Fprintf(w, "Differences (%d):\n", len(diffs))
+	for _, d := range diffs {
+		fmt.Fprintf(w, "  %s\n", d)
+	}
+	return 1 // differences found
+}
+
 func cmdDoctor(args []string) {
 	os.Exit(runDoctor(os.Stdout, args))
 }
@@ -2170,6 +2491,17 @@ Usage:
                               list known safe-to-relocate data locations
                               (Xcode, Homebrew, npm, Docker, etc.);
                               --detected shows only those present on this Mac
+  extmover profile validate <file> [--json]
+                              validate a declarative profile
+  extmover profile plan <file> [--json]
+                              resolve a profile against mounted volumes
+                              (dry-run; shows what would be moved)
+  extmover profile apply <file> [--json]
+                              execute all moves in a profile
+  extmover profile export <file> [--json]
+                              export current registry as a profile
+  extmover profile diff <file-a> <file-b>
+                              show differences between two profiles
   extmover doctor             verify all entries
   extmover version [--json]   show build and JSON contract version
   extmover service install|uninstall  manage Finder Quick Action
