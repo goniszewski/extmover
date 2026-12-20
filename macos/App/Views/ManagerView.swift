@@ -231,7 +231,7 @@ struct ManagerView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(filter.isActive
                  ? "No links match the current filters."
-                 : "No tracked links yet. Move a link with the extmover CLI to see it here.")
+                 : "No tracked links yet. Use Move… above to relocate a file or folder to an external disk.")
                 .foregroundStyle(.secondary)
             if filter.isActive {
                 Button("Reset filters") { filter = ManagerFilter() }
@@ -249,6 +249,10 @@ struct ManagerView: View {
             Text("Extmover Manager").font(.headline)
             LastCheckedLabel(date: app.lastChecked, isRefreshing: app.isRefreshing)
             Spacer()
+            WriteOperationButtons(
+                state: app,
+                selectedEntry: app.status?.entries.first { $0.id == app.selectedEntryID }
+            )
             Button("Refresh") { app.refresh() }
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(app.phase != .ready)
