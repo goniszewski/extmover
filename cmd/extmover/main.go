@@ -27,6 +27,7 @@ import (
 	"extmover/internal/presets"
 	"extmover/internal/profiles"
 	"extmover/internal/registry"
+	"extmover/internal/repair"
 	"extmover/internal/scanner"
 	"extmover/internal/status"
 	"extmover/internal/ui"
@@ -1825,43 +1826,15 @@ type repairApplyPayload struct {
 }
 
 // runRepairApply relinks a broken or stale symlink, then records the repair
-// in the journal with the external path the link now points at. Immediately
-// before any filesystem change the entry is re-evaluated inside the
-// registry transaction, so a plan that has gone stale cannot be acted on.
+// in the journal with the external path the link now points at. The guarded
+// relink itself lives in internal/repair so the manual command and the
+// monitor's opt-in automatic resolution share one preflight and one set of
+// refusals; the live state is re-evaluated inside the registry transaction,
+// so a plan that has gone stale cannot be acted on.
 func runRepairApply(w io.Writer, source string, asJSON bool) int {
 	abs, _ := filepath.Abs(expandHome(source))
-	var repaired *registry.Entry
-	_, err := registry.Mutate(func(r *registry.Registry) error {
-		e := r.FindBySource(abs)
-		if e == nil {
-			return fmt.Errorf("no registry entry for %s", abs)
-		}
-		vols, _ := listExternal()
-		// Fresh preflight, inside the transaction: the live state is
-		// classified from disk here, so only a state that recreate-link can
-		// actually complete reaches mover.Repair.
-		m := status.Evaluate(e, vols)
-		state := status.RepairStateOf(e, m)
-		if reason := repairPreflightRefusal(state, m); reason != "" {
-			return fmt.Errorf("repair refused: %s is %s (%s)", abs, state, reason)
-		}
-		// find current mount point for the disk
-		var mountPoint string
-		for _, v := range vols {
-			if v.UUID == e.DiskUUID {
-				mountPoint = v.MountPoint
-				break
-			}
-		}
-		if err := mover.Repair(e, mountPoint); err != nil {
-			return err
-		}
-		// Repair may re-point the entry at a remounted volume's path; the
-		// journal records the link's destination as it stands after the
-		// transaction persisted.
-		repaired = e
-		return nil
-	})
+	vols, _ := listExternal()
+	repaired, err := repair.Apply(abs, vols)
 	if err != nil {
 		if asJSON {
 			writeRepairApplyJSON(w, repairApplyPayload{Admissible: false, Error: err.Error()})
@@ -1897,25 +1870,6 @@ func writeRepairApplyJSON(w io.Writer, p repairApplyPayload) {
 	if err := contract.Write(w, "repair", p); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 	}
-}
-
-// repairPreflightRefusal names why recreate-link must not run against this
-// live state; "" means the relink may proceed. The refusal always names the
-// state: healthy, offline and ambiguous entries are never relinked, and a
-// false repair_safe means the relink target cannot be verified.
-func repairPreflightRefusal(state status.RepairState, m status.Entry) string {
-	switch state {
-	case status.RepairHealthy:
-		return "nothing to relink"
-	case status.RepairOffline:
-		return "the recorded disk is not mounted, so the relink target cannot be verified"
-	case status.RepairAmbiguous:
-		return "two candidate copies; resolve manually"
-	}
-	if !m.RepairSafe {
-		return "the relink target cannot be verified from this state"
-	}
-	return ""
 }
 
 // runImport registers untracked external symlinks and journals one record
@@ -2312,8 +2266,9 @@ func runMonitor(w io.Writer, args []string) int {
 	watch := fs.Bool("watch", false, "watch continuously")
 	interval := fs.Duration("interval", 30*time.Second, "polling interval (with --watch, polling backend)")
 	backendFlag := fs.String("backend", "auto", "watch backend: auto|polling|fsevents")
+	autoResolve := fs.Bool("auto-resolve", false, "automatically resolve simple conflicts (symlink-missing) via the guarded repair path; all other conflicts are only reported")
 	if err := fs.Parse(args); err != nil {
-		fmt.Fprintln(os.Stderr, "usage: extmover monitor [--json] [--watch] [--interval <dur>] [--backend auto|polling|fsevents]")
+		fmt.Fprintln(os.Stderr, "usage: extmover monitor [--json] [--watch] [--interval <dur>] [--backend auto|polling|fsevents] [--auto-resolve]")
 		return 1
 	}
 
@@ -2342,6 +2297,9 @@ func runMonitor(w io.Writer, args []string) int {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			return 1
 		}
+		if *autoResolve {
+			conflicts = resolveSimpleConflicts(w, conflicts, *asJSON)
+		}
 		return writeMonitorConflicts(w, conflicts, *asJSON)
 	}
 
@@ -2356,10 +2314,63 @@ func runMonitor(w io.Writer, args []string) int {
 	for conflicts := range ch {
 		if len(conflicts) > 0 {
 			fmt.Fprintf(w, "\n--- %s ---\n", time.Now().Format("15:04:05"))
+			if *autoResolve {
+				conflicts = resolveSimpleConflicts(w, conflicts, *asJSON)
+			}
 			writeMonitorConflicts(w, conflicts, *asJSON)
 		}
 	}
 	return 0
+}
+
+// resolveSimpleConflicts applies the opt-in automatic resolution to one
+// batch of detected conflicts and returns the conflicts that remain. The
+// seams are injected by resolveSimpleConflictsWith for tests.
+func resolveSimpleConflicts(w io.Writer, conflicts []monitor.Conflict, asJSON bool) []monitor.Conflict {
+	vols, _ := listExternal()
+	return resolveSimpleConflictsWith(w, conflicts, asJSON, vols, repair.Apply, journalEvent)
+}
+
+// resolveSimpleConflictsWith is resolveSimpleConflicts with injectable
+// seams. Only symlink-missing is simple enough to resolve without a human:
+// recreating the link overwrites nothing, and the guarded repair path
+// re-verifies the live state inside the registry transaction before
+// touching the filesystem. Every other conflict type — replaced,
+// retargeted, external-missing, external-drift — is reported and left for
+// manual resolution, as is any symlink-missing the guarded path refuses.
+// Each successful resolution is journaled like a manual repair.
+func resolveSimpleConflictsWith(w io.Writer, conflicts []monitor.Conflict, asJSON bool, vols []disks.Volume, apply func(string, []disks.Volume) (*registry.Entry, error), record func(journal.Record)) []monitor.Conflict {
+	var remained []monitor.Conflict
+	for _, c := range conflicts {
+		if c.Type != monitor.ConflictSymlinkMissing {
+			remained = append(remained, c)
+			continue
+		}
+		entry, err := apply(c.Entry.Source, vols)
+		if err != nil {
+			fmt.Fprintf(noticeW(w, asJSON), "auto-resolve refused for %s: %v\n", c.Entry.Source, err)
+			remained = append(remained, c)
+			continue
+		}
+		record(journal.Record{
+			Event:        journal.Repair,
+			EntryID:      entry.ID,
+			Source:       entry.Source,
+			ExternalPath: entry.ExternalPath,
+		})
+		fmt.Fprintf(noticeW(w, asJSON), "auto-resolved %s: symlink recreated -> %s\n", entry.Source, entry.ExternalPath)
+	}
+	return remained
+}
+
+// noticeW returns where human-oriented auto-resolution notices go: the
+// output writer in human mode, stderr in JSON mode so the stdout stream
+// stays a clean sequence of contract envelopes.
+func noticeW(w io.Writer, asJSON bool) io.Writer {
+	if asJSON {
+		return os.Stderr
+	}
+	return w
 }
 
 func writeMonitorConflicts(w io.Writer, conflicts []monitor.Conflict, asJSON bool) int {

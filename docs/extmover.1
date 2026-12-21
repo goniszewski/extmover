@@ -69,10 +69,15 @@ entries are aggregated), \--max-nodes caps recorded nodes.
 Declarative profile operations. Profiles use portable volume mappings
 (UUID/name resolved at apply time).
 .TP
-.BR monitor " [\--json] [\--watch] [\--interval <dur>] [\--backend auto|polling|fsevents]"
+.BR monitor " [\--json] [\--watch] [\--interval <dur>] [\--backend auto|polling|fsevents] [\--auto-resolve]"
 Scan for symlink conflicts (replaced, retargeted, missing). \--watch
 detects changes via FSEvents when available (auto), falling back to
-polling; \--backend selects explicitly. Exit 1 when conflicts found.
+polling; \--backend selects explicitly. \--auto-resolve opts in to
+automatic resolution of simple conflicts: only symlink-missing is
+resolved, by recreating the link through the same guarded repair path as
+\fBextmover repair\fR (fresh preflight inside the registry transaction,
+pending-move records suppress relinking); every other conflict type is
+reported and left for manual resolution. Exit 1 when conflicts found.
 .TP
 .BR completion " <bash|zsh|fish>"
 Generate shell completion script.

@@ -73,7 +73,7 @@ _extmover_completion() {
             COMPREPLY=( $(compgen -W "--json --depth --max-nodes" -- "$cur") )
             ;;
         monitor)
-            COMPREPLY=( $(compgen -W "--json --watch --interval --backend" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--json --watch --interval --backend --auto-resolve" -- "$cur") )
             ;;
         profile)
             COMPREPLY=( $(compgen -W "validate plan apply export diff" -- "$cur") )
@@ -146,7 +146,7 @@ _extmover() {
             _arguments '--json[JSON output]' '--depth[levels to record]:levels:' '--max-nodes[node cap]:nodes:'
             ;;
         monitor)
-            _arguments '--json[JSON output]' '--watch[watch continuously]' '--interval[polling interval]:interval:' '--backend[watch backend]:backend:(auto polling fsevents)'
+            _arguments '--json[JSON output]' '--watch[watch continuously]' '--interval[polling interval]:interval:' '--backend[watch backend]:backend:(auto polling fsevents)' '--auto-resolve[automatically resolve symlink-missing conflicts]'
             ;;
         profile)
             _arguments '1:subcommand:(validate plan apply export diff)'
@@ -205,6 +205,7 @@ complete -c extmover -n "__fish_seen_subcommand_from analyze" -l max-nodes -d "N
 complete -c extmover -n "__fish_seen_subcommand_from monitor" -l watch -d "Watch continuously"
 complete -c extmover -n "__fish_seen_subcommand_from monitor" -l interval -d "Polling interval" -r
 complete -c extmover -n "__fish_seen_subcommand_from monitor" -l backend -d "Watch backend" -r -a "auto polling fsevents"
+complete -c extmover -n "__fish_seen_subcommand_from monitor" -l auto-resolve -d "Automatically resolve symlink-missing conflicts"
 complete -c extmover -l json -d "JSON output"
 
 # Profile subcommands
