@@ -35,7 +35,7 @@ Replaces the one-shot `move-and-symlink.zsh` pattern with full tracking: every m
 ### Smart Relocation (P1)
 
 - **App/preset discovery** — `extmover presets` lists 16 known safe-to-relocate locations (Xcode DerivedData, Homebrew cache, npm, Docker, Ollama, Android SDK, etc.) with native-config hints that prefer configuration over symlinks
-- **Declarative profiles** — `extmover profile validate|plan|apply|export|diff` manages versioned JSON profiles with portable volume mappings (UUID/name resolved at apply time)
+- **Declarative profiles** — `extmover profile validate|plan|apply|export|diff` manages versioned JSON profiles with portable volume mappings (UUID/name resolved at apply time); `apply --parallel <n>` runs independent entries concurrently while nested sources always move descendants first
 - **Conflict monitoring** — `extmover monitor` detects when apps replace managed symlinks, with resolution plans that preserve both sides; `--watch` detects changes via native FSEvents within milliseconds (falling back to polling where unavailable), and opt-in `--auto-resolve` recreates missing symlinks through the same guarded repair path as `extmover repair` (all other conflict types stay manual)
 - **Backup safety warnings** — every plan warns that a symlink is not a backup; detects Time Machine configuration and external drive exclusions via `tmutil`
 
@@ -148,7 +148,7 @@ extmover presets [--json] [--detected] [--sizes]
 extmover analyze <path> [--json] [--depth N] [--max-nodes N]
                                         # survey a directory tree's disk
                                         # usage (structured du; read-only)
-extmover profile validate|plan|apply|export|diff <file> [--json]
+extmover profile validate|plan|apply|export|diff <file> [--json] [--parallel <n>]
                                         # declarative profile operations
 extmover monitor [--json] [--watch] [--backend auto|polling|fsevents] [--auto-resolve]
                                         # scan for symlink conflicts; --watch

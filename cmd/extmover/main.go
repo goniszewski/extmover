@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -2551,8 +2552,13 @@ func runProfileApply(w io.Writer, args []string) int {
 	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "output JSON")
 	dryRun := fs.Bool("dry-run", false, "plan only, do not execute")
+	parallel := fs.Int("parallel", 1, "max concurrent moves; independent entries run concurrently, nested sources always move descendants first")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: extmover profile apply <file> [--dry-run] [--json]")
+		fmt.Fprintln(os.Stderr, "usage: extmover profile apply <file> [--dry-run] [--json] [--parallel <n>]")
+		return 1
+	}
+	if *parallel < 1 {
+		fmt.Fprintln(os.Stderr, "error: --parallel must be at least 1")
 		return 1
 	}
 
@@ -2584,31 +2590,15 @@ func runProfileApply(w io.Writer, args []string) int {
 		return 1
 	}
 
-	type applyResult struct {
-		Source string `json:"source"`
-		Dest   string `json:"destination"`
-		OK     bool   `json:"ok"`
-		Error  string `json:"error,omitempty"`
-	}
-	var results []applyResult
-	failures := 0
-
-	for _, r := range resolved {
-		result := applyResult{Source: r.ExpandedSource, Dest: r.ResolvedDest}
+	results, failures := applyResolved(resolved, *parallel, func(r profiles.ResolvedEntry) error {
 		_, err := mover.Move(mover.MoveOptions{
 			Source:      r.ExpandedSource,
 			Destination: r.ResolvedDest,
 			DiskUUID:    r.VolumeUUID,
 			DiskName:    r.VolumeName,
 		})
-		if err != nil {
-			result.Error = err.Error()
-			failures++
-		} else {
-			result.OK = true
-		}
-		results = append(results, result)
-	}
+		return err
+	})
 
 	if *asJSON {
 		payload := map[string]any{
@@ -2634,6 +2624,82 @@ func runProfileApply(w io.Writer, args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// applyResult is the outcome of one profile entry's move.
+type applyResult struct {
+	Source string `json:"source"`
+	Dest   string `json:"destination"`
+	OK     bool   `json:"ok"`
+	Error  string `json:"error,omitempty"`
+}
+
+// applyResolved executes resolved profile entries in dependency order:
+// levels run sequentially, entries within a level run concurrently up to
+// parallel workers. An entry whose dependency did not complete is skipped
+// rather than moved — relocating the ancestor would carry the child's
+// unmoved data inside the parent's move and strand the child's registry
+// entry. Results are returned in input order regardless of execution
+// order. With parallel == 1 entries run inline in schedule order, which
+// for non-nested profiles is exactly the previous sequential behavior.
+// The move function is injectable for tests; production passes mover.Move.
+//
+// Concurrency safety: mover.Move's shared-state touchpoints serialize
+// themselves — registry mutations and journal appends take exclusive
+// flock locks (briefly blocking concurrent movers at the register step,
+// never clobbering), pending-move records and manifests are per-operation
+// ULID files, and the backup caches are mutex-guarded.
+func applyResolved(resolved []profiles.ResolvedEntry, parallel int, move func(profiles.ResolvedEntry) error) (results []applyResult, failures int) {
+	if parallel < 1 {
+		parallel = 1
+	}
+	sched := profiles.PlanSchedule(resolved)
+	results = make([]applyResult, len(resolved))
+	for i, r := range resolved {
+		results[i] = applyResult{Source: r.ExpandedSource, Dest: r.ResolvedDest}
+	}
+	sem := make(chan struct{}, parallel)
+	for _, level := range sched.Levels {
+		var wg sync.WaitGroup
+		for _, i := range level {
+			blocked := ""
+			for _, d := range sched.Deps[i] {
+				if !results[d].OK {
+					blocked = fmt.Sprintf("dependency %s did not complete; skipping to avoid moving a nested tree", resolved[d].ExpandedSource)
+					break
+				}
+			}
+			if blocked != "" {
+				results[i].Error = blocked
+				continue
+			}
+			run := func(i int) {
+				if err := move(resolved[i]); err != nil {
+					results[i].Error = err.Error()
+				} else {
+					results[i].OK = true
+				}
+			}
+			if parallel == 1 {
+				run(i)
+				continue
+			}
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				run(i)
+			}(i)
+		}
+		wg.Wait()
+	}
+	for _, r := range results {
+		if !r.OK {
+			failures++
+		}
+	}
+	return results, failures
 }
 
 func runProfileExport(w io.Writer, args []string) int {

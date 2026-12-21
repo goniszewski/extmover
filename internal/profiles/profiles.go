@@ -297,3 +297,81 @@ func expandHome(path string) string {
 	}
 	return path
 }
+
+// Schedule is the dependency ordering for a profile apply.
+type Schedule struct {
+	// Levels groups entry indexes into execution levels; level 0 runs
+	// first. Entries within one level are mutually independent and may
+	// run concurrently.
+	Levels [][]int
+	// Deps[i] lists the entry indexes that must complete before entry i.
+	Deps [][]int
+}
+
+// PlanSchedule derives the dependency ordering for applying resolved
+// entries. An entry whose source nests another entry's source must move
+// AFTER it: relocating a parent first would carry the child's real data
+// inside the parent's move and strand the child's registry entry, while
+// relocating the child first leaves a symlink that the parent move
+// preserves as-is. Descendants therefore move first, and entries in the
+// same level nest nothing, so they may run concurrently. Nesting is
+// detected on the cleaned, expanded source spellings and is a strict
+// partial order, so the schedule is always acyclic.
+func PlanSchedule(entries []ResolvedEntry) Schedule {
+	n := len(entries)
+	if n == 0 {
+		return Schedule{}
+	}
+	deps := make([][]int, n)
+	for i := 0; i < n; i++ {
+		for j := 0; j < n; j++ {
+			if i != j && nests(entries[i].ExpandedSource, entries[j].ExpandedSource) {
+				deps[i] = append(deps[i], j)
+			}
+		}
+	}
+	level := make([]int, n)
+	computed := make([]bool, n)
+	var compute func(i int) int
+	compute = func(i int) int {
+		if computed[i] {
+			return level[i]
+		}
+		computed[i] = true
+		l := 0
+		for _, d := range deps[i] {
+			if dl := compute(d) + 1; dl > l {
+				l = dl
+			}
+		}
+		level[i] = l
+		return l
+	}
+	maxLevel := 0
+	for i := 0; i < n; i++ {
+		if l := compute(i); l > maxLevel {
+			maxLevel = l
+		}
+	}
+	levels := make([][]int, maxLevel+1)
+	for i := 0; i < n; i++ {
+		levels[level[i]] = append(levels[level[i]], i)
+	}
+	return Schedule{Levels: levels, Deps: deps}
+}
+
+// nests reports whether path lies strictly inside ancestor, comparing
+// cleaned spellings at a path-component boundary so that /foo/bar does
+// not nest /foo/barley.
+func nests(ancestor, path string) bool {
+	a := filepath.Clean(ancestor)
+	p := filepath.Clean(path)
+	if a == p {
+		return false
+	}
+	prefix := a
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	return strings.HasPrefix(p, prefix)
+}

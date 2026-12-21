@@ -141,7 +141,7 @@ extmover move ~/Library/Developer/Xcode/DerivedData --to "External SSD"
 extmover profile export --name my-setup --out profile.json
 extmover profile validate profile.json
 extmover profile plan profile.json
-extmover profile apply profile.json
+extmover profile apply --parallel 4 profile.json
 
 # Monitor for conflicts
 extmover monitor --watch

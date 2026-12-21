@@ -314,3 +314,63 @@ func TestExpandHome(t *testing.T) {
 		}
 	}
 }
+
+func resolvedSources(srcs ...string) []ResolvedEntry {
+	entries := make([]ResolvedEntry, len(srcs))
+	for i, s := range srcs {
+		entries[i] = ResolvedEntry{ExpandedSource: s, ResolvedDest: "/Volumes/Ext/" + filepath.Base(s)}
+	}
+	return entries
+}
+
+func TestPlanScheduleIndependent(t *testing.T) {
+	sched := PlanSchedule(resolvedSources("/Users/x/a", "/Users/x/b", "/Users/x/c"))
+	if len(sched.Levels) != 1 || len(sched.Levels[0]) != 3 {
+		t.Fatalf("Levels = %v, want one level with all three entries", sched.Levels)
+	}
+	for i := range sched.Deps {
+		if len(sched.Deps[i]) != 0 {
+			t.Errorf("Deps[%d] = %v, want none", i, sched.Deps[i])
+		}
+	}
+}
+
+func TestPlanScheduleNestedChain(t *testing.T) {
+	// Parent listed first, as a user naturally would write it: the
+	// schedule must still move the deepest descendant first.
+	sched := PlanSchedule(resolvedSources("/Users/x/a", "/Users/x/a/b", "/Users/x/a/b/c"))
+	if len(sched.Levels) != 3 {
+		t.Fatalf("Levels = %v, want 3 levels", sched.Levels)
+	}
+	if sched.Levels[0][0] != 2 || sched.Levels[1][0] != 1 || sched.Levels[2][0] != 0 {
+		t.Fatalf("Levels = %v, want [[2] [1] [0]] (deepest first)", sched.Levels)
+	}
+	if len(sched.Deps[0]) != 2 || len(sched.Deps[1]) != 1 || len(sched.Deps[2]) != 0 {
+		t.Fatalf("Deps = %v, want parent depending on child and grandchild", sched.Deps)
+	}
+}
+
+func TestPlanScheduleSharedAncestor(t *testing.T) {
+	sched := PlanSchedule(resolvedSources("/Users/x/a", "/Users/x/a/b", "/Users/x/a/c"))
+	if len(sched.Levels) != 2 {
+		t.Fatalf("Levels = %v, want 2 levels", sched.Levels)
+	}
+	if len(sched.Levels[0]) != 2 || sched.Levels[1][0] != 0 {
+		t.Fatalf("Levels = %v, want siblings together in level 0, parent in level 1", sched.Levels)
+	}
+}
+
+func TestPlanSchedulePrefixBoundary(t *testing.T) {
+	// /foo/bar must not be treated as nesting /foo/barley.
+	sched := PlanSchedule(resolvedSources("/foo/bar", "/foo/barley"))
+	if len(sched.Levels) != 1 || len(sched.Levels[0]) != 2 {
+		t.Fatalf("Levels = %v, want one independent level", sched.Levels)
+	}
+}
+
+func TestPlanScheduleEmpty(t *testing.T) {
+	sched := PlanSchedule(nil)
+	if len(sched.Levels) != 0 || len(sched.Deps) != 0 {
+		t.Fatalf("PlanSchedule(nil) = %+v, want empty", sched)
+	}
+}
