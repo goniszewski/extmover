@@ -119,3 +119,62 @@ retains `status: ok` and `state: healthy` and adds `move_recovery`.
 The TUI list should show RECOVERY, with the original and destination in the
 repair preview (`f`). A normal verified move must show no recovery marker,
 badge or JSON object. No auto-cleanup is authorized by the recovery view.
+
+## Native retest on develop head d383192, 2026-12-21
+
+Candidate `d38319278449dc18a545553093a416c7d29da72c` (develop, in sync with
+origin), Mac M4, macOS 27.0.1 (26A434), Go 1.27.3 darwin/arm64, APFS.
+Fresh CLI built from the candidate; every command ran under a disposable
+HOME; the user's real registry and volumes were never touched.
+
+Fixture: uniquely named blank read/write APFS disk image
+`ExtMover-APFS-d383192retest`, volume UUID
+`AA1B5AD6-AE1F-44C1-BDAC-B24E2831D7DB`, mounted at
+`/Volumes/ExtMover-APFS-d383192retest`. UUID and mount point matched
+`diskutil info` and `extmover disks --json`. A `--dry-run --json` plan
+against the image was admissible before any move. The image was ejected and
+deleted after all results were recorded; no fixture content was cleaned
+during inspection to silence warnings.
+
+Results:
+
+- Opt-in interruption test
+  (`EXTMOVER_TEST_APFS_VOLUME_UUID=... go test ./internal/mover -run
+  '^TestInterruptedMoveIsDiscoverableWithoutRegistry$' -count=1 -v`):
+  all three native SIGKILL cuts PASS (before_link, before_registry,
+  after_registry) with native ditto copies on the image. Restart inspection
+  found the pending record on both of two consecutive reads, both copies
+  byte-identical, volume state `mounted_at_expected_path`.
+- Manual after-registry cut (kill in the registry after-save callback),
+  inspected with the freshly built CLI: human repair view showed
+  `Recovery needed: original retained (link: healthy)` with both the
+  original and external copy paths; JSON kept `status: ok` /
+  `state: healthy` and added `move_recovery` plus a `pending_moves` record
+  (`mounted_at_expected_path`, both copies `present_unverified`). No
+  mutating action was offered (recreate-link/restore-source suppressed;
+  forget-entry unavailable). Two consecutive inspections left the file
+  inventory byte-identical (read-only verified). The interrupted cut's two
+  copies hashed identically.
+- Normal reclaim control on the same image (directory fixture containing a
+  file, a symlink and an xattr): move succeeded, source became a symlink,
+  the original was reclaimed with no `.pre-symlink-backup` marker, and
+  repair showed `healthy` with no `move_recovery` key, no `pending_moves`
+  key, no residue and no warnings in either the human or JSON view.
+  Destination fidelity preserved the symlink, the xattr
+  (`com.extmover.retest`) and the file bytes. `restore` returned a real
+  directory with identical bytes (shasum match), symlink and xattr, removed
+  the external copy, and left the registry empty.
+- Full Go suite on the candidate: build, vet and all 15 packages pass.
+
+Still open:
+
+- Physical-drive unplug and remount at a different path (requires a
+  separate disposable physical drive; the only attached physical external
+  holds user data and was not touched). A disk image does not validate
+  device disconnection or power loss.
+- Interactive TUI confirmation that the list shows RECOVERY and the repair
+  preview (`f`) shows the original and destination (the underlying status
+  and UI-model code is covered by Go tests; the visual check is manual).
+- Owners/groups, timestamps, ACLs, resource forks and sparse files were
+  not qualified by this run (the control covered file bytes, mode via
+  ls, a symlink and one xattr).
