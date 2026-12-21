@@ -30,6 +30,22 @@ var tmStatusCache struct {
 	at     time.Time
 }
 
+// exclusionCacheEntry is one cached tmutil isexcluded result for a path.
+type exclusionCacheEntry struct {
+	excluded bool
+	at       time.Time
+}
+
+// exclusionCache caches per-path tmutil isexcluded results for
+// tmutilCacheTTL. Plan operations re-check the same external path and
+// volume root repeatedly, and each uncached check is a subprocess call,
+// so this is the dominant plan-latency cost after the status cache.
+// Protected by mu.
+var exclusionCache struct {
+	mu      sync.Mutex
+	entries map[string]exclusionCacheEntry
+}
+
 // Warning describes a backup-safety concern for a relocated entry.
 type Warning struct {
 	// Source is the original location (now a symlink).
@@ -136,13 +152,27 @@ func checkExternalExcluded() bool {
 	return strings.Contains(out, "[Excluded]")
 }
 
-// seamIsExcluded is a seam for testing path exclusion checks.
+// seamIsExcluded is a seam for testing path exclusion checks. The default
+// implementation caches per-path results for tmutilCacheTTL; tests that
+// replace the seam bypass the cache entirely, and tests that replace
+// seamTmutil underneath it must call InvalidateCache between scenarios.
 var seamIsExcluded = func(path string) (excluded bool, err error) {
+	exclusionCache.mu.Lock()
+	defer exclusionCache.mu.Unlock()
+	if e, ok := exclusionCache.entries[path]; ok && time.Since(e.at) < tmutilCacheTTL {
+		return e.excluded, nil
+	}
 	out, err := seamTmutil("isexcluded", path)
 	if err != nil {
-		return false, err
+		return false, err // errors are not cached: a transient tmutil
+		// failure must not stick for the whole TTL
 	}
-	return strings.Contains(out, "[Excluded]"), nil
+	excluded = strings.Contains(out, "[Excluded]")
+	if exclusionCache.entries == nil {
+		exclusionCache.entries = map[string]exclusionCacheEntry{}
+	}
+	exclusionCache.entries[path] = exclusionCacheEntry{excluded: excluded, at: time.Now()}
+	return excluded, nil
 }
 
 // CheckEntryWarnings generates backup-safety warnings for a relocated
@@ -265,10 +295,14 @@ func EnsureNotExcluded(path string) (string, bool) {
 	return "", false
 }
 
-// InvalidateCache clears the cached Time Machine status. Used by tests
-// to ensure fresh detection after changing seamTmutil.
+// InvalidateCache clears the cached Time Machine status and the per-path
+// exclusion cache. Used by tests to ensure fresh detection after changing
+// seamTmutil.
 func InvalidateCache() {
 	tmStatusCache.mu.Lock()
-	defer tmStatusCache.mu.Unlock()
 	tmStatusCache.at = time.Time{}
+	tmStatusCache.mu.Unlock()
+	exclusionCache.mu.Lock()
+	exclusionCache.entries = nil
+	exclusionCache.mu.Unlock()
 }

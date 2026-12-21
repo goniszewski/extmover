@@ -291,3 +291,69 @@ func TestIsPathExcluded(t *testing.T) {
 		t.Error("expected error for failing path")
 	}
 }
+
+func TestIsPathExcludedCache(t *testing.T) {
+	InvalidateCache()
+	calls := map[string]int{}
+	prev := seamTmutil
+	seamTmutil = func(args ...string) (string, error) {
+		calls[args[1]]++
+		if args[1] == "/Volumes/Ext/excluded" {
+			return "[Excluded]  /Volumes/Ext/excluded", nil
+		}
+		return "[Included]  " + args[1], nil
+	}
+	t.Cleanup(func() { seamTmutil = prev; InvalidateCache() })
+
+	// First call per path invokes tmutil; a repeat within the TTL is cached.
+	if excluded, err := IsPathExcluded("/Volumes/Ext/excluded"); err != nil || !excluded {
+		t.Fatalf("IsPathExcluded = %v, %v; want true, nil", excluded, err)
+	}
+	if excluded, err := IsPathExcluded("/Volumes/Ext/excluded"); err != nil || !excluded {
+		t.Fatalf("cached IsPathExcluded = %v, %v; want true, nil", excluded, err)
+	}
+	if calls["/Volumes/Ext/excluded"] != 1 {
+		t.Errorf("tmutil called %d times for one path, want 1 (cached)", calls["/Volumes/Ext/excluded"])
+	}
+
+	// A different path is a separate cache entry.
+	if excluded, err := IsPathExcluded("/Volumes/Ext/included"); err != nil || excluded {
+		t.Fatalf("IsPathExcluded = %v, %v; want false, nil", excluded, err)
+	}
+	if calls["/Volumes/Ext/included"] != 1 {
+		t.Errorf("tmutil called %d times for the second path, want 1", calls["/Volumes/Ext/included"])
+	}
+
+	// Invalidation forces a fresh query.
+	InvalidateCache()
+	if _, err := IsPathExcluded("/Volumes/Ext/excluded"); err != nil {
+		t.Fatal(err)
+	}
+	if calls["/Volumes/Ext/excluded"] != 2 {
+		t.Errorf("tmutil called %d times after invalidation, want 2", calls["/Volumes/Ext/excluded"])
+	}
+}
+
+func TestIsPathExcludedErrorsNotCached(t *testing.T) {
+	InvalidateCache()
+	callCount := 0
+	prev := seamTmutil
+	seamTmutil = func(args ...string) (string, error) {
+		callCount++
+		if callCount == 1 {
+			return "", errors.New("transient tmutil failure")
+		}
+		return "[Included]  /Volumes/Ext/data", nil
+	}
+	t.Cleanup(func() { seamTmutil = prev; InvalidateCache() })
+
+	if _, err := IsPathExcluded("/Volumes/Ext/data"); err == nil {
+		t.Fatal("first call should surface the tmutil error")
+	}
+	if excluded, err := IsPathExcluded("/Volumes/Ext/data"); err != nil || excluded {
+		t.Fatalf("retry after error = %v, %v; want false, nil (errors are not cached)", excluded, err)
+	}
+	if callCount != 2 {
+		t.Errorf("tmutil called %d times, want 2 (error must not be cached)", callCount)
+	}
+}
