@@ -47,9 +47,10 @@ final class AppState: ObservableObject {
     /// Injectable clock so tests can pin "checked" times.
     var now: () -> Date
 
-    /// The bounded read-only diagnostics child (verify/history). `nil`
-    /// disables every diagnostics control truthfully.
-    private let diagnosticRunner: DiagnosticRunning?
+    /// The bounded read-only diagnostics child (verify/history/analyze).
+    /// `nil` disables every diagnostics control truthfully. Internal
+    /// (like `writeRunner`) so same-module extensions can reach it.
+    let diagnosticRunner: DiagnosticRunning?
     /// The bounded write-operations child (move/restore/repair/undo).
     /// `nil` disables every write control truthfully.
     let writeRunner: WriteRunning?
@@ -57,6 +58,30 @@ final class AppState: ObservableObject {
     private var verifyTasks: [String: Task<Void, Never>] = [:]
     private var historyTasks: [String: Task<Void, Never>] = [:]
     private var planTasks: [String: Task<Void, Never>] = [:]
+
+    // MARK: - Space analysis + suggestions dashboard state
+
+    /// The current disk-usage survey (Space analyzer view). See
+    /// AppState+Analysis.swift for the lifecycle and identity guards.
+    /// Setters are internal (like `writePhase`) so the same-module
+    /// extension in AppState+Analysis.swift can drive them; views only
+    /// read.
+    @Published var analysis: AnalysisPhase = .idle
+    /// Detected relocation candidates with measured sizes (dashboard).
+    @Published var presetSizes: [DetectedPreset]?
+    /// The global journal feed (dashboard activity list), newest last as
+    /// the CLI emitted it.
+    @Published var activityFeed: [JournalRecord]?
+    /// Request identity for the in-flight analysis; renewed on every
+    /// start and cancellation so late answers are dropped.
+    var analysisRequestID = UUID()
+    /// The in-flight analysis task, for cancellation.
+    var analysisTask: Task<Void, Never>?
+    /// Request identities for the dashboard's one-shot loads.
+    var presetSizesRequestID = UUID()
+    var activityFeedRequestID = UUID()
+    var presetSizesTask: Task<Void, Never>?
+    var activityFeedTask: Task<Void, Never>?
 
     // MARK: - Write operation state
 
@@ -717,6 +742,9 @@ struct FixtureDiagnosticRunner: DiagnosticRunning {
         case .verify: key = "verify"
         case .history: key = "history"
         case .repairPlan: key = "plan"
+        case .analyze: key = "analyze"
+        case .historyAll: key = "history"
+        case .presetsWithSizes: key = "presets"
         }
         guard let url = fixtures[key] else {
             return .unavailable(.launchFailed(

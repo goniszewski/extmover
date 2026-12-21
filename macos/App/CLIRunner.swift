@@ -193,16 +193,29 @@ enum WriteCommand: Equatable {
 // MARK: - Optional bounded diagnostic runner
 
 /// Exactly the read-only diagnostic commands this seam can run:
-/// `verify <source> --json`, `history <source> --json`, and the plan form
-/// `repair --plan <source> --json`. The case set is the allowlist — no
-/// other verb and no caller-supplied flag can be expressed, so move,
-/// restore, forget and `--baseline` writes stay unreachable by
-/// construction; the mutating `repair <source>` form is unreachable too,
-/// because the argv always carries `--plan` before the one positional.
+/// `verify <source> --json`, `history <source> --json`, the plan form
+/// `repair --plan <source> --json`, the disk-usage survey
+/// `analyze <path> --json`, the global journal feed `history --json`,
+/// and `presets --detected --sizes --json`. The case set is the
+/// allowlist — no other verb and no caller-supplied flag can be
+/// expressed, so move, restore, forget and `--baseline` writes stay
+/// unreachable by construction; the mutating `repair <source>` form is
+/// unreachable too, because the argv always carries `--plan` before the
+/// one positional.
 enum DiagnosticCommand: Equatable {
     case verify(source: String)
     case history(source: String)
     case repairPlan(source: String)
+    /// `analyze <path> --depth <d> --max-nodes <n> --json` — read-only
+    /// disk-usage survey. Depth and node cap are clamped to sane bounds
+    /// here so a caller can never push the output past the runner's byte
+    /// cap by construction.
+    case analyze(path: String, depth: Int, maxNodes: Int)
+    /// `history --json` — the whole journal, for the activity feed.
+    case historyAll
+    /// `presets --json --detected --sizes` — detected relocation
+    /// candidates with measured sizes, for the suggestions dashboard.
+    case presetsWithSizes
 
     /// The complete argv, assembled here and nowhere else: verb, any
     /// fixed flags, the source as ONE argument, then `--json`. No shell
@@ -215,6 +228,14 @@ enum DiagnosticCommand: Equatable {
         case let .verify(source): return ["verify", source, "--json"]
         case let .history(source): return ["history", source, "--json"]
         case let .repairPlan(source): return ["repair", "--plan", source, "--json"]
+        case let .analyze(path, depth, maxNodes):
+            let d = min(max(depth, 1), 10)
+            let n = min(max(maxNodes, 100), 100_000)
+            return ["analyze", path, "--depth", String(d), "--max-nodes", String(n), "--json"]
+        case .historyAll:
+            return ["history", "--json"]
+        case .presetsWithSizes:
+            return ["presets", "--json", "--detected", "--sizes"]
         }
     }
 
@@ -222,8 +243,23 @@ enum DiagnosticCommand: Equatable {
     /// as an option (leading `-`) is refused before spawn.
     var refusedSource: String? {
         switch self {
-        case let .verify(source), let .history(source), let .repairPlan(source):
+        case let .verify(source), let .history(source), let .repairPlan(source),
+             let .analyze(source, _, _):
             return source.hasPrefix("-") ? source : nil
+        case .historyAll, .presetsWithSizes:
+            return nil // no user-supplied arguments
+        }
+    }
+
+    /// Per-command deadline override. `analyze` walks whole directory
+    /// trees and `presets --sizes` measures large caches, so both get a
+    /// longer leash than the default; everything else keeps the runner's
+    /// own timeout.
+    var timeoutOverride: TimeInterval? {
+        switch self {
+        case .analyze: return 120
+        case .presetsWithSizes: return 120
+        default: return nil
         }
     }
 }
@@ -290,7 +326,8 @@ struct DiagnosticRunner {
     var onProgress: ((ProgressEvent) -> Void)?
 
     func run(_ command: DiagnosticCommand) async -> DiagnosticResult {
-        await runArguments(command.arguments, refusedArgument: command.refusedSource)
+        await runArguments(command.arguments, refusedArgument: command.refusedSource,
+                           timeout: command.timeoutOverride)
     }
 
     /// Runs a write (mutating) command through the same bounded machinery
@@ -298,14 +335,18 @@ struct DiagnosticRunner {
     /// owned-child termination. The allowlist is enforced by
     /// `WriteCommand`'s case set.
     func run(_ command: WriteCommand) async -> DiagnosticResult {
-        await runArguments(command.arguments, refusedArgument: command.refusedArgument)
+        await runArguments(command.arguments, refusedArgument: command.refusedArgument,
+                           timeout: nil)
     }
 
     /// Shared entry point for both diagnostic and write commands. All
     /// command-specific logic (argv assembly, argument refusal) happens
     /// in the command enums; this method only handles process lifecycle.
+    /// `timeout` overrides the runner's own deadline when a command
+    /// declares a longer leash (nil keeps the runner default).
     private func runArguments(_ arguments: [String],
-                              refusedArgument: String?) async -> DiagnosticResult {
+                              refusedArgument: String?,
+                              timeout: TimeInterval?) async -> DiagnosticResult {
         if let refused = refusedArgument {
             return .unavailable(.refusedSource(source: refused))
         }
@@ -317,8 +358,10 @@ struct DiagnosticRunner {
         // itself never cancelled.
         let state = AtomicFlag()
         let progressCallback = onProgress
+        let effectiveTimeout = timeout ?? self.timeout
         let worker = Task.detached(priority: .utility) {
-            await self.perform(arguments: arguments, state: state, onProgress: progressCallback)
+            await self.perform(arguments: arguments, state: state, onProgress: progressCallback,
+                               timeout: effectiveTimeout)
         }
         return await withTaskCancellationHandler {
             await worker.value
@@ -329,7 +372,8 @@ struct DiagnosticRunner {
 
     private func perform(arguments: [String],
                          state: AtomicFlag,
-                         onProgress: ((ProgressEvent) -> Void)?) async -> DiagnosticResult {
+                         onProgress: ((ProgressEvent) -> Void)?,
+                         timeout: TimeInterval) async -> DiagnosticResult {
         if state.isSet { return .unavailable(.cancelled) }
         let process = Process()
         process.executableURL = executableURL

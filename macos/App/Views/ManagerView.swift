@@ -15,7 +15,10 @@ struct ManagerView: View {
     @State private var filter = ManagerFilter()
     /// Dismissed error banners (by identifier).
     @State private var dismissedErrors: Set<String> = []
-    /// Which top-level view is shown: the links list or the transfer view.
+    /// Which top-level view is shown: the links list, the transfer view,
+    /// the home dashboard, or the space analyzer. The links list stays
+    /// the default: existing flows (and their tests) open on it, and the
+    /// dashboard is one tab away.
     @State private var selectedView: ManagerTopLevelView = .links
     /// Disk pending eject confirmation. Nil means no dialog is shown.
     @State private var pendingEject: DiskVolume? = nil
@@ -38,6 +41,13 @@ struct ManagerView: View {
                 Divider()
 
                 switch selectedView {
+                case .dashboard:
+                    DashboardView(state: app) { path in
+                        // Review from the dashboard: switch to the Space
+                        // tab and survey that path there.
+                        selectedView = .analyze
+                        app.runAnalyze(path: path)
+                    }
                 case .links:
                     conflictBanner(status)
                     filterBar
@@ -48,6 +58,8 @@ struct ManagerView: View {
                     ScrollView {
                         TransferView(state: app)
                     }
+                case .analyze:
+                    SpaceAnalyzerView(state: app)
                 }
             } else {
                 gate

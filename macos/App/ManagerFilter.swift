@@ -67,22 +67,28 @@ struct ManagerDiskProjection: Equatable {
 
 /// Top-level view switcher for the Manager window.
 enum ManagerTopLevelView: String, CaseIterable, Identifiable {
+    case dashboard
     case links
     case transfer
+    case analyze
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
+        case .dashboard: return "Home"
         case .links: return "Links"
         case .transfer: return "Transfer"
+        case .analyze: return "Space"
         }
     }
 
     var icon: String {
         switch self {
+        case .dashboard: return "house"
         case .links: return "link"
         case .transfer: return "arrow.right.circle"
+        case .analyze: return "chart.pie"
         }
     }
 }

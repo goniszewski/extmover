@@ -54,17 +54,25 @@ Scan roots for existing symlinks pointing to external volumes.
 .BR disks " [\--json]"
 List mounted external disks with free/total space.
 .TP
-.BR presets " [\--json] [\--detected]"
+.BR presets " [\--json] [\--detected] [\--sizes]"
 List 16 known safe-to-relocate data locations (Xcode, Homebrew, npm,
-Docker, Ollama, etc.). \--detected shows only those present on this Mac.
+Docker, Ollama, etc.). \--detected shows only those present on this Mac;
+\--sizes measures their disk usage (slow on large caches).
+.TP
+.BR analyze " <path> [\--json] [\--depth N] [\--max-nodes N]"
+Survey a directory tree's disk usage as a structured, size-annotated
+tree (like du, but machine-readable). Read-only; symlinks are never
+followed. \--depth bounds recorded levels (sizes stay exact; deeper
+entries are aggregated), \--max-nodes caps recorded nodes.
 .TP
 .BR profile " <validate|plan|apply|export|diff> <file> [\--json]"
 Declarative profile operations. Profiles use portable volume mappings
 (UUID/name resolved at apply time).
 .TP
-.BR monitor " [\--json] [\--watch] [\--interval <dur>]"
+.BR monitor " [\--json] [\--watch] [\--interval <dur>] [\--backend auto|polling|fsevents]"
 Scan for symlink conflicts (replaced, retargeted, missing). \--watch
-polls continuously. Exit 1 when conflicts found.
+detects changes via FSEvents when available (auto), falling back to
+polling; \--backend selects explicitly. Exit 1 when conflicts found.
 .TP
 .BR completion " <bash|zsh|fish>"
 Generate shell completion script.

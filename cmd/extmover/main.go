@@ -43,6 +43,12 @@ var (
 // listExternal is a seam so tests can pin the mounted-volume list.
 var listExternal = disks.ListExternal
 
+// Monitor constructor seams so tests can pin the backend selection.
+var (
+	monitorNew     = monitor.New
+	monitorNewAuto = monitor.NewAuto
+)
+
 // journalEvent appends a lifecycle record to the journal after the
 // operation it describes has already completed. It delegates to
 // journal.Event, the single enforcement point of the journal failure
@@ -84,6 +90,8 @@ func main() {
 		cmdDisks(os.Args[2:])
 	case "presets":
 		os.Exit(runPresets(os.Stdout, os.Args[2:]))
+	case "analyze":
+		os.Exit(runAnalyze(os.Stdout, os.Args[2:]))
 	case "profile":
 		os.Exit(runProfile(os.Stdout, os.Args[2:]))
 	case "completion":
@@ -274,11 +282,11 @@ func runStatus(w io.Writer, args []string) int {
 
 // moveFlags carries the parsed `move` command line.
 type moveFlags struct {
-	source        string
-	toDisk        string
-	dryRun        bool
-	asJSON        bool
-	progressJSON  bool
+	source       string
+	toDisk       string
+	dryRun       bool
+	asJSON       bool
+	progressJSON bool
 }
 
 // runMove performs the move command and returns the process exit code.
@@ -1471,12 +1479,12 @@ func parseRestoreArgs(args []string) (restoreFlags, error) {
 // restorePayload is the "restore" command's part of the v1 JSON contract.
 // Additive tolerance applies: new fields may appear without bumping v.
 type restorePayload struct {
-	Admissible  bool   `json:"admissible"`
-	Error       string `json:"error,omitempty"`
-	EntryID     string `json:"entry_id,omitempty"`
-	Source      string `json:"source,omitempty"`
+	Admissible   bool   `json:"admissible"`
+	Error        string `json:"error,omitempty"`
+	EntryID      string `json:"entry_id,omitempty"`
+	Source       string `json:"source,omitempty"`
 	ExternalPath string `json:"external_path,omitempty"`
-	KeptCopy    bool   `json:"kept_copy"`
+	KeptCopy     bool   `json:"kept_copy"`
 }
 
 // runRestore copies the external copy back and untracks the entry, then
@@ -1512,8 +1520,8 @@ func runRestore(w io.Writer, args []string) int {
 		return 1
 	}
 	if err := mover.Restore(mover.RestoreOptions{
-		Entry:      e,
-		KeepCopy:   rf.keep,
+		Entry:    e,
+		KeepCopy: rf.keep,
 		ProgressFn: func(line string) {
 			if !rf.asJSON {
 				fmt.Fprintln(w, line)
@@ -2031,7 +2039,7 @@ func runDisks(w io.Writer, args []string) {
 
 // presetsPayload is the "presets" command's part of the v1 JSON contract.
 type presetsPayload struct {
-	Presets []presets.Preset         `json:"presets"`
+	Presets  []presets.Preset         `json:"presets"`
 	Detected []presets.DetectedPreset `json:"detected,omitempty"`
 }
 
@@ -2043,13 +2051,19 @@ func runPresets(w io.Writer, args []string) int {
 	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "output JSON")
 	detectedOnly := fs.Bool("detected", false, "show only presets detected on this Mac")
+	sizes := fs.Bool("sizes", false, "measure detected presets' disk usage (slow on large caches)")
 	if err := fs.Parse(args); err != nil {
-		fmt.Fprintln(os.Stderr, "usage: extmover presets [--json] [--detected]")
+		fmt.Fprintln(os.Stderr, "usage: extmover presets [--json] [--detected] [--sizes]")
 		return 1
 	}
 
 	all := presets.All()
 	detected := presets.Detect()
+	if *sizes {
+		for i := range detected {
+			detected[i].SizeBytes = mover.LogicalSize(detected[i].FoundPath)
+		}
+	}
 	detectedIDs := make(map[string]presets.DetectedPreset, len(detected))
 	for _, d := range detected {
 		detectedIDs[d.ID] = d
@@ -2057,7 +2071,7 @@ func runPresets(w io.Writer, args []string) int {
 
 	if *asJSON {
 		payload := presetsPayload{Presets: all}
-		if *detectedOnly {
+		if *detectedOnly || *sizes {
 			payload.Presets = nil
 			payload.Detected = detected
 		}
@@ -2068,7 +2082,7 @@ func runPresets(w io.Writer, args []string) int {
 		return 0
 	}
 
-	if *detectedOnly {
+	if *detectedOnly || *sizes {
 		if len(detected) == 0 {
 			fmt.Fprintln(w, "No known relocation candidates detected on this Mac.")
 			return 0
@@ -2076,6 +2090,9 @@ func runPresets(w io.Writer, args []string) int {
 		for _, d := range detected {
 			fmt.Fprintf(w, "%s  (%s)\n", d.Name, d.Category)
 			fmt.Fprintf(w, "  Path:   %s\n", d.FoundPath)
+			if *sizes {
+				fmt.Fprintf(w, "  Size:   %s\n", humanBytes(d.SizeBytes))
+			}
 			fmt.Fprintf(w, "  Method: %s\n", d.Method)
 			if d.Regenerable {
 				fmt.Fprintf(w, "  Safe:   regenerable — can be recreated by the tool\n")
@@ -2109,6 +2126,156 @@ func runPresets(w io.Writer, args []string) int {
 	return 0
 }
 
+// analyzePayload is the "analyze" command's part of the v1 JSON contract:
+// a structured, size-annotated directory tree (like du, but machine-
+// readable) for the "what's taking space?" views.
+type analyzePayload struct {
+	Path         string          `json:"path"`
+	LogicalBytes int64           `json:"logical_bytes"`
+	FileCount    int64           `json:"file_count"`
+	DirCount     int64           `json:"dir_count"`
+	SymlinkCount int64           `json:"symlink_count"`
+	Truncated    bool            `json:"truncated,omitempty"`
+	Errs         []string        `json:"errs,omitempty"`
+	Tree         *mover.TreeNode `json:"tree"`
+}
+
+// analyzeFlags is the parsed form of `extmover analyze` arguments.
+type analyzeFlags struct {
+	asJSON   bool
+	depth    int
+	maxNodes int
+	path     string
+}
+
+// parseAnalyzeArgs extracts the supported flags so both
+// `analyze --json <path>` and the documented `analyze <path> --json` form
+// work (the standard flag package stops at the first positional), following
+// the same pattern as parseVerifyArgs.
+func parseAnalyzeArgs(args []string) (analyzeFlags, error) {
+	af := analyzeFlags{depth: 3, maxNodes: 50000}
+	fs := flag.NewFlagSet("analyze", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.BoolVar(&af.asJSON, "json", false, "output JSON")
+	fs.IntVar(&af.depth, "depth", 3, "levels below the root to record as nodes")
+	fs.IntVar(&af.maxNodes, "max-nodes", 50000, "cap on recorded nodes")
+
+	var flagArgs, positionals []string
+	seen := map[string]bool{}
+	takesValue := map[string]bool{"depth": true, "max-nodes": true}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		name := strings.TrimLeft(strings.SplitN(arg, "=", 2)[0], "-")
+		known := name == "json" || name == "depth" || name == "max-nodes"
+		switch {
+		case arg == "--":
+			positionals = append(positionals, args[i+1:]...)
+			i = len(args)
+		case known && (arg == "--"+name || arg == "-"+name || strings.HasPrefix(arg, "--"+name+"=") || strings.HasPrefix(arg, "-"+name+"=")):
+			if seen[name] {
+				return af, fmt.Errorf("option --%s specified more than once", name)
+			}
+			seen[name] = true
+			if takesValue[name] && !strings.Contains(arg, "=") {
+				if i+1 >= len(args) {
+					return af, fmt.Errorf("option --%s requires a value", name)
+				}
+				i++
+				flagArgs = append(flagArgs, "--"+name, args[i])
+			} else {
+				flagArgs = append(flagArgs, "--"+strings.TrimLeft(arg, "-"))
+			}
+		case strings.HasPrefix(arg, "-"):
+			return af, fmt.Errorf("unknown option %q", arg)
+		default:
+			positionals = append(positionals, arg)
+		}
+	}
+
+	if err := fs.Parse(flagArgs); err != nil {
+		return af, err
+	}
+	if len(positionals) == 0 {
+		return af, fmt.Errorf("missing path")
+	}
+	if len(positionals) > 1 {
+		return af, fmt.Errorf("expected one path, got %d", len(positionals))
+	}
+	if af.depth < 1 {
+		return af, fmt.Errorf("--depth must be at least 1")
+	}
+	if af.maxNodes < 1 {
+		return af, fmt.Errorf("--max-nodes must be at least 1")
+	}
+	af.path = positionals[0]
+	return af, nil
+}
+
+// runAnalyze surveys a directory tree's disk usage. It is strictly
+// read-only: no files, symlinks, or registry entries are modified.
+func runAnalyze(w io.Writer, args []string) int {
+	af, err := parseAnalyzeArgs(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "usage: extmover analyze <path> [--json] [--depth N] [--max-nodes N]")
+		return 1
+	}
+	root, err := filepath.Abs(expandHome(af.path))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+
+	res, err := mover.Survey(root, mover.SurveyOptions{MaxDepth: af.depth, MaxNodes: af.maxNodes})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+
+	if af.asJSON {
+		payload := analyzePayload{
+			Path:         root,
+			LogicalBytes: res.LogicalBytes,
+			FileCount:    res.FileCount,
+			DirCount:     res.DirCount,
+			SymlinkCount: res.SymlinkCount,
+			Truncated:    res.Truncated,
+			Errs:         res.Errs,
+			Tree:         res.Root,
+		}
+		if err := contract.Write(w, "analyze", payload); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		return 0
+	}
+
+	printAnalyzeNode(w, res.Root, 0)
+	fmt.Fprintf(w, "\nTotal: %s — %d files, %d directories, %d symlinks\n",
+		humanBytes(res.LogicalBytes), res.FileCount, res.DirCount, res.SymlinkCount)
+	if res.Truncated {
+		fmt.Fprintln(w, "(some entries aggregated into \"more items\"; raise --depth or --max-nodes to expand)")
+	}
+	for _, e := range res.Errs {
+		fmt.Fprintf(w, "warning: %s\n", e)
+	}
+	return 0
+}
+
+// printAnalyzeNode renders one survey node and its recorded children as an
+// indented du-style tree.
+func printAnalyzeNode(w io.Writer, n *mover.TreeNode, depth int) {
+	indent := strings.Repeat("  ", depth)
+	fmt.Fprintf(w, "%s%s  %s\n", indent, humanBytes(n.SizeBytes), n.Path)
+	for _, c := range n.Children {
+		printAnalyzeNode(w, c, depth+1)
+	}
+	if n.OtherCount > 0 {
+		fmt.Fprintf(w, "%s  %s  … %d more items (raise --depth/--max-nodes)\n",
+			indent, humanBytes(n.OtherBytes), n.OtherCount)
+	}
+}
+
 func cmdVersion(args []string) {
 	runVersion(os.Stdout, args)
 }
@@ -2135,20 +2302,39 @@ func runVersion(w io.Writer, args []string) {
 }
 
 // runMonitor scans registered entries for symlink conflicts. With --watch,
-// polls continuously until interrupted. All output is read-only; the
-// monitor never modifies files or the registry.
+// watches continuously until interrupted — via FSEvents when available
+// (--backend auto, the default), or via polling. All output is read-only;
+// the monitor never modifies files or the registry.
 func runMonitor(w io.Writer, args []string) int {
 	fs := flag.NewFlagSet("monitor", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "output JSON")
-	watch := fs.Bool("watch", false, "poll continuously")
-	interval := fs.Duration("interval", 30*time.Second, "polling interval (with --watch)")
+	watch := fs.Bool("watch", false, "watch continuously")
+	interval := fs.Duration("interval", 30*time.Second, "polling interval (with --watch, polling backend)")
+	backendFlag := fs.String("backend", "auto", "watch backend: auto|polling|fsevents")
 	if err := fs.Parse(args); err != nil {
-		fmt.Fprintln(os.Stderr, "usage: extmover monitor [--json] [--watch] [--interval <dur>]")
+		fmt.Fprintln(os.Stderr, "usage: extmover monitor [--json] [--watch] [--interval <dur>] [--backend auto|polling|fsevents]")
 		return 1
 	}
 
-	m := monitor.New(monitor.WithInterval(*interval))
+	var m *monitor.Monitor
+	var backend monitor.Backend
+	switch *backendFlag {
+	case "auto":
+		m, backend = monitorNewAuto(monitor.WithInterval(*interval))
+	case "polling":
+		m = monitorNew(monitor.WithInterval(*interval))
+		backend = monitor.BackendPolling
+	case "fsevents":
+		m, backend = monitorNewAuto(monitor.WithInterval(*interval))
+		if backend != monitor.BackendFSEvents {
+			fmt.Fprintln(os.Stderr, "error: FSEvents backend is not available on this platform (needs macOS and a cgo-enabled build)")
+			return 1
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "unknown backend %q: expected auto, polling, or fsevents\n", *backendFlag)
+		return 1
+	}
 
 	if !*watch {
 		conflicts, err := m.ScanOnce()
@@ -2159,12 +2345,14 @@ func runMonitor(w io.Writer, args []string) int {
 		return writeMonitorConflicts(w, conflicts, *asJSON)
 	}
 
-	// Watch mode: poll until interrupted.
+	// Watch mode: watch until interrupted.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	fmt.Fprintf(w, "Monitoring %s (interval: %s). Press Ctrl-C to stop.\n", "registered entries", *interval)
 	ch := m.Start(ctx)
+	// Start resolves a runtime fallback to polling synchronously, so the
+	// backend reported here is the one actually running.
+	fmt.Fprintf(w, "Monitoring registered entries (backend: %s). Press Ctrl-C to stop.\n", m.Backend())
 	for conflicts := range ch {
 		if len(conflicts) > 0 {
 			fmt.Fprintf(w, "\n--- %s ---\n", time.Now().Format("15:04:05"))
@@ -2316,9 +2504,9 @@ func runProfilePlan(w io.Writer, args []string) int {
 
 	if *asJSON {
 		payload := map[string]any{
-			"profile":  p.Name,
-			"volume":   resolved[0].VolumeName,
-			"entries":  resolved,
+			"profile": p.Name,
+			"volume":  resolved[0].VolumeName,
+			"entries": resolved,
 		}
 		if err := contract.Write(w, "profile-plan", payload); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
@@ -2386,10 +2574,10 @@ func runProfileApply(w io.Writer, args []string) int {
 	}
 
 	type applyResult struct {
-		Source  string `json:"source"`
-		Dest    string `json:"destination"`
-		OK      bool   `json:"ok"`
-		Error   string `json:"error,omitempty"`
+		Source string `json:"source"`
+		Dest   string `json:"destination"`
+		OK     bool   `json:"ok"`
+		Error  string `json:"error,omitempty"`
 	}
 	var results []applyResult
 	failures := 0
@@ -2756,10 +2944,15 @@ Usage:
                               after a fresh preflight re-check
   extmover import [<root>...] scan for existing symlinks
   extmover disks [--json]     list external disks
-  extmover presets [--json] [--detected]
+  extmover presets [--json] [--detected] [--sizes]
                               list known safe-to-relocate data locations
                               (Xcode, Homebrew, npm, Docker, etc.);
-                              --detected shows only those present on this Mac
+                              --detected shows only those present on this Mac;
+                              --sizes measures their disk usage (slow on
+                              large caches)
+  extmover analyze <path> [--json] [--depth N] [--max-nodes N]
+                              survey a directory tree's disk usage
+                              (structured du; read-only)
   extmover profile validate <file> [--json]
                               validate a declarative profile
   extmover profile plan <file> [--json]
@@ -2773,9 +2966,10 @@ Usage:
                               show differences between two profiles
   extmover completion <bash|zsh|fish>
                               generate shell completion script
-  extmover monitor [--json] [--watch]
+  extmover monitor [--json] [--watch] [--backend auto|polling|fsevents]
                               scan for symlink conflicts (replaced,
-                              retargeted, missing); --watch polls continuously
+                              retargeted, missing); --watch detects changes
+                              via FSEvents when available (auto), else polls
   extmover doctor             verify all entries
   extmover version [--json]   show build and JSON contract version
   extmover service install|uninstall  manage Finder Quick Action

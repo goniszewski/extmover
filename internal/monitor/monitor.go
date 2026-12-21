@@ -5,9 +5,16 @@
 // heals by deleting data; resolution is always explicit.
 //
 // The monitor is strictly opt-in: nothing runs unless Start is called.
-// It polls at a configurable interval and reports conflicts via a channel.
-// FSEvents-based monitoring can be added later without changing the
-// Conflict type or resolution API.
+// Two interchangeable backends detect changes (see Backend):
+//
+//   - polling (default): scans the registry at a configurable interval.
+//   - FSEvents (macOS, via NewAuto): subscribes to native filesystem
+//     events on the entries' parent directories and /Volumes, rescanning
+//     within milliseconds of a change. Falls back to polling whenever
+//     FSEvents is unavailable or a stream cannot be created.
+//
+// Both backends share ScanOnce and the Conflict type, so detection and
+// resolution logic is identical no matter which backend fired.
 package monitor
 
 import (
@@ -52,11 +59,15 @@ type Conflict struct {
 	DetectedAt    time.Time       `json:"detected_at"`
 }
 
-// Monitor polls registered entries for symlink health. It is opt-in:
-// creating a Monitor has no side effects; Start begins polling.
+// Monitor watches registered entries for symlink health. It is opt-in:
+// creating a Monitor has no side effects; Start begins watching. The
+// backend (polling or FSEvents) is chosen at construction — New always
+// polls, NewAuto prefers FSEvents — and Start falls back to polling if an
+// FSEvents stream cannot be created.
 type Monitor struct {
 	interval time.Duration
 	loadReg  func() (*registry.Registry, error)
+	backend  Backend
 }
 
 // Option configures a Monitor.
@@ -72,11 +83,12 @@ func WithRegistryLoader(fn func() (*registry.Registry, error)) Option {
 	return func(m *Monitor) { m.loadReg = fn }
 }
 
-// New creates a Monitor. No goroutines are started.
+// New creates a polling Monitor. No goroutines are started.
 func New(opts ...Option) *Monitor {
 	m := &Monitor{
 		interval: 30 * time.Second,
 		loadReg:  registry.Load,
+		backend:  BackendPolling,
 	}
 	for _, o := range opts {
 		o(m)
@@ -101,48 +113,65 @@ func (m *Monitor) ScanOnce() ([]Conflict, error) {
 	}
 	return conflicts, nil}
 
-// Start begins polling at the configured interval. It returns a channel
+// Start begins watching with the configured backend. It returns a channel
 // that receives conflict batches. The channel is closed when ctx is
-// cancelled. Start is non-blocking; the polling runs in a goroutine.
+// cancelled. Start is non-blocking; the watching runs in a goroutine.
+//
+// With the FSEvents backend, Start tries to create the event stream
+// synchronously; if that fails (a watch root vanished, FSEvents refused),
+// the monitor falls back to polling and Backend reports BackendPolling
+// after Start returns.
 //
 // The monitor is strictly read-only. It never modifies files, symlinks,
 // or the registry.
 func (m *Monitor) Start(ctx context.Context) <-chan []Conflict {
 	ch := make(chan []Conflict, 1)
-	go func() {
-		defer close(ch)
-		ticker := time.NewTicker(m.interval)
-		defer ticker.Stop()
-
-		// Scan immediately on start.
-		if conflicts, err := m.ScanOnce(); err == nil && len(conflicts) > 0 {
-			select {
-			case ch <- conflicts:
-			case <-ctx.Done():
-				return
-			}
+	if m.backend == BackendFSEvents {
+		if w, sig, err := m.buildWatcher(); err == nil {
+			go m.eventLoop(ctx, ch, w, sig)
+			return ch
 		}
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				conflicts, err := m.ScanOnce()
-				if err != nil {
-					continue // transient registry error; keep polling
-				}
-				if len(conflicts) > 0 {
-					select {
-					case ch <- conflicts:
-					case <-ctx.Done():
-						return
-					}
-				}
-			}
-		}
-	}()
+		// Graceful fallback: FSEvents could not start; poll instead.
+		m.backend = BackendPolling
+	}
+	go m.pollLoop(ctx, ch)
 	return ch
+}
+
+// pollLoop is the polling backend: scan immediately, then at every
+// interval tick. It runs until ctx is cancelled.
+func (m *Monitor) pollLoop(ctx context.Context, ch chan []Conflict) {
+	defer close(ch)
+	ticker := time.NewTicker(m.interval)
+	defer ticker.Stop()
+
+	// Scan immediately on start.
+	if conflicts, err := m.ScanOnce(); err == nil && len(conflicts) > 0 {
+		select {
+		case ch <- conflicts:
+		case <-ctx.Done():
+			return
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			conflicts, err := m.ScanOnce()
+			if err != nil {
+				continue // transient registry error; keep polling
+			}
+			if len(conflicts) > 0 {
+				select {
+				case ch <- conflicts:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}
 }
 
 // checkEntry examines one registry entry for conflicts. Returns nil if

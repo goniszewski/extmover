@@ -36,8 +36,14 @@ Replaces the one-shot `move-and-symlink.zsh` pattern with full tracking: every m
 
 - **App/preset discovery** — `extmover presets` lists 16 known safe-to-relocate locations (Xcode DerivedData, Homebrew cache, npm, Docker, Ollama, Android SDK, etc.) with native-config hints that prefer configuration over symlinks
 - **Declarative profiles** — `extmover profile validate|plan|apply|export|diff` manages versioned JSON profiles with portable volume mappings (UUID/name resolved at apply time)
-- **Conflict monitoring** — `extmover monitor` detects when apps replace managed symlinks, with resolution plans that preserve both sides; `--watch` polls continuously
+- **Conflict monitoring** — `extmover monitor` detects when apps replace managed symlinks, with resolution plans that preserve both sides; `--watch` detects changes via native FSEvents within milliseconds (falling back to polling where unavailable)
 - **Backup safety warnings** — every plan warns that a symlink is not a backup; detects Time Machine configuration and external drive exclusions via `tmutil`
+
+### Disk Space Intelligence (P3)
+
+- **Real-time monitoring** — FSEvents-backed conflict detection (`internal/fsevents`, optional cgo wrapper with polling fallback; see ADR-0011) reports symlink replacements within milliseconds, and `/Volumes` watching makes mount/unmount changes instant
+- **Disk space analyzer** — `extmover analyze <path> --json` returns a structured, size-annotated directory tree (symlinks never followed, sizes exact even when depth-limited); the Manager window's Space tab renders it as an interactive treemap with drill-down, preset "safe to move" badges, and one-click Move pre-fill
+- **Suggestions dashboard** — the Manager window's Home tab shows measurable reclaim potential (`presets --detected --sizes`), ranked suggestions with Review buttons, the journal activity feed, and disk health
 
 ### Automation & Release (P2)
 
@@ -136,10 +142,17 @@ extmover repair [--plan] [<src>] [--json]
                                         # after a fresh preflight
 extmover import [<root>...]             # scan roots for unregistered symlinks
 extmover disks [--json]                 # list mounted externals
-extmover presets [--json] [--detected]  # list safe-to-relocate locations
+extmover presets [--json] [--detected] [--sizes]
+                                        # list safe-to-relocate locations;
+                                        # --sizes measures their disk usage
+extmover analyze <path> [--json] [--depth N] [--max-nodes N]
+                                        # survey a directory tree's disk
+                                        # usage (structured du; read-only)
 extmover profile validate|plan|apply|export|diff <file> [--json]
                                         # declarative profile operations
-extmover monitor [--json] [--watch]     # scan for symlink conflicts
+extmover monitor [--json] [--watch] [--backend auto|polling|fsevents]
+                                        # scan for symlink conflicts; --watch
+                                        # detects via FSEvents when available
 extmover completion bash|zsh|fish       # generate shell completion
 extmover doctor                         # validate all entries (exit 1 on issues)
 extmover version [--json]               # build info and JSON contract version

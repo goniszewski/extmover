@@ -34,7 +34,7 @@ _extmover_completion() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    commands="list status move plan undo verify history restore repair import disks presets profile doctor version service completion help"
+    commands="list status move plan undo verify history restore repair import disks presets analyze profile doctor version service completion help monitor"
 
     if [ $COMP_CWORD -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
@@ -67,7 +67,13 @@ _extmover_completion() {
             COMPREPLY=( $(compgen -W "--json" -- "$cur") )
             ;;
         presets)
-            COMPREPLY=( $(compgen -W "--json --detected" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--json --detected --sizes" -- "$cur") )
+            ;;
+        analyze)
+            COMPREPLY=( $(compgen -W "--json --depth --max-nodes" -- "$cur") )
+            ;;
+        monitor)
+            COMPREPLY=( $(compgen -W "--json --watch --interval --backend" -- "$cur") )
             ;;
         profile)
             COMPREPLY=( $(compgen -W "validate plan apply export diff" -- "$cur") )
@@ -102,6 +108,8 @@ _extmover() {
         'import:scan for existing symlinks'
         'disks:list external disks'
         'presets:list safe-to-relocate locations'
+        'analyze:survey disk usage of a directory tree'
+        'monitor:watch for symlink conflicts'
         'profile:declarative profile operations'
         'doctor:verify all entries'
         'version:show build and contract version'
@@ -132,7 +140,13 @@ _extmover() {
             _arguments '--plan[read-only preview]' '--json[JSON output]'
             ;;
         presets)
-            _arguments '--json[JSON output]' '--detected[only detected presets]'
+            _arguments '--json[JSON output]' '--detected[only detected presets]' '--sizes[measure detected sizes]'
+            ;;
+        analyze)
+            _arguments '--json[JSON output]' '--depth[levels to record]:levels:' '--max-nodes[node cap]:nodes:'
+            ;;
+        monitor)
+            _arguments '--json[JSON output]' '--watch[watch continuously]' '--interval[polling interval]:interval:' '--backend[watch backend]:backend:(auto polling fsevents)'
             ;;
         profile)
             _arguments '1:subcommand:(validate plan apply export diff)'
@@ -168,6 +182,8 @@ complete -c extmover -n __fish_use_subcommand -a "repair" -d "Repair center for 
 complete -c extmover -n __fish_use_subcommand -a "import" -d "Scan for existing symlinks"
 complete -c extmover -n __fish_use_subcommand -a "disks" -d "List external disks"
 complete -c extmover -n __fish_use_subcommand -a "presets" -d "List safe-to-relocate locations"
+complete -c extmover -n __fish_use_subcommand -a "analyze" -d "Survey a directory tree's disk usage"
+complete -c extmover -n __fish_use_subcommand -a "monitor" -d "Watch for symlink conflicts"
 complete -c extmover -n __fish_use_subcommand -a "profile" -d "Declarative profile operations"
 complete -c extmover -n __fish_use_subcommand -a "doctor" -d "Verify all entries"
 complete -c extmover -n __fish_use_subcommand -a "version" -d "Show build and contract version"
@@ -183,6 +199,12 @@ complete -c extmover -n "__fish_seen_subcommand_from verify" -l baseline -d "Rec
 complete -c extmover -n "__fish_seen_subcommand_from restore" -l keep -d "Keep external copy"
 complete -c extmover -n "__fish_seen_subcommand_from repair" -l plan -d "Read-only preview"
 complete -c extmover -n "__fish_seen_subcommand_from presets" -l detected -d "Only detected presets"
+complete -c extmover -n "__fish_seen_subcommand_from presets" -l sizes -d "Measure detected sizes"
+complete -c extmover -n "__fish_seen_subcommand_from analyze" -l depth -d "Levels to record" -r
+complete -c extmover -n "__fish_seen_subcommand_from analyze" -l max-nodes -d "Node cap" -r
+complete -c extmover -n "__fish_seen_subcommand_from monitor" -l watch -d "Watch continuously"
+complete -c extmover -n "__fish_seen_subcommand_from monitor" -l interval -d "Polling interval" -r
+complete -c extmover -n "__fish_seen_subcommand_from monitor" -l backend -d "Watch backend" -r -a "auto polling fsevents"
 complete -c extmover -l json -d "JSON output"
 
 # Profile subcommands

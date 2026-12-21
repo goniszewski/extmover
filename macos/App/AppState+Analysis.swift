@@ -1,0 +1,174 @@
+import Foundation
+
+/// Space analysis and suggestions-dashboard state for AppState. Every
+/// command here is read-only and runs through the bounded diagnostic
+/// seam (`DiagnosticRunning`), so a survey can never mutate the
+/// registry or filesystem, and a slow walk is bounded by the runner's
+/// deadline, output cap, and cancellation.
+///
+/// Identity guards mirror the entry-diagnostics pattern: every start
+/// renews a request ID, and a finishing answer applies only while its
+/// request is still current — a superseded or cancelled survey's late
+/// answer is dropped, never rendered.
+extension AppState {
+
+    /// One disk-usage survey's lifecycle.
+    enum AnalysisPhase: Equatable {
+        case idle
+        case running(path: String)
+        case loaded(AnalyzeReport)
+        case failed(String, path: String)
+    }
+
+    /// True when the analysis controls can actually run their child.
+    var canRunAnalysis: Bool {
+        phase == .ready && diagnosticRunner != nil
+    }
+
+    /// Starts a read-only disk-usage survey of `path`. Supersedes any
+    /// running survey (its late answer is dropped by the request
+    /// identity guard). Drill-down is just another call with the tapped
+    /// segment's path.
+    func runAnalyze(path: String, depth: Int = 3, maxNodes: Int = 20_000) {
+        guard canRunAnalysis, let runner = diagnosticRunner else { return }
+        analysisTask?.cancel()
+        analysisTask = nil
+        analysisRequestID = UUID()
+        let requestID = analysisRequestID
+        analysis = .running(path: path)
+        analysisTask = Task { [weak self] in
+            let result = await runner.run(.analyze(path: path, depth: depth, maxNodes: maxNodes))
+            guard !Task.isCancelled else { return }
+            await self?.finishAnalyze(path: path, requestID: requestID, result: result)
+        }
+    }
+
+    /// Cancels a running survey and records the idle state.
+    func cancelAnalysis() {
+        analysisTask?.cancel()
+        analysisTask = nil
+        analysisRequestID = UUID()
+        if case .running = analysis {
+            analysis = .idle
+        }
+    }
+
+    /// Applies a survey answer only while it is still current: same
+    /// request identity. Anything else is dropped.
+    private func finishAnalyze(path: String, requestID: UUID, result: DiagnosticResult) {
+        guard analysisRequestID == requestID else { return }
+        switch result {
+        case let .captured(capture):
+            if capture.exitStatus == 0, let report = try? Contract.decodeAnalyze(capture.stdout) {
+                analysis = .loaded(report)
+            } else {
+                let stderr = String(decoding: capture.stderr, as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                analysis = .failed(stderr.isEmpty ? "The survey produced no readable answer (exit \(capture.exitStatus))." : stderr,
+                                   path: path)
+            }
+        case let .unavailable(failure):
+            analysis = .failed(describeUnavailable(failure), path: path)
+        }
+        analysisTask = nil
+    }
+
+    /// Loads detected relocation candidates with measured sizes for the
+    /// suggestions dashboard. One-shot: failure leaves the previous
+    /// value (or nil) untouched and is surfaced by the dashboard as an
+    /// empty state, never as a fake zero.
+    func loadPresetSizes() {
+        guard canRunAnalysis, let runner = diagnosticRunner else { return }
+        presetSizesTask?.cancel()
+        presetSizesRequestID = UUID()
+        let requestID = presetSizesRequestID
+        presetSizesTask = Task { [weak self] in
+            let result = await runner.run(.presetsWithSizes)
+            guard !Task.isCancelled else { return }
+            await self?.finishPresetSizes(requestID: requestID, result: result)
+        }
+    }
+
+    private func finishPresetSizes(requestID: UUID, result: DiagnosticResult) {
+        guard presetSizesRequestID == requestID else { return }
+        if case let .captured(capture) = result,
+           capture.exitStatus == 0,
+           let report = try? Contract.decodePresets(capture.stdout) {
+            presetSizes = report.detected
+        }
+        presetSizesTask = nil
+    }
+
+    /// Loads the global journal feed for the dashboard's activity list.
+    func loadActivityFeed() {
+        guard canRunAnalysis, let runner = diagnosticRunner else { return }
+        activityFeedTask?.cancel()
+        activityFeedRequestID = UUID()
+        let requestID = activityFeedRequestID
+        activityFeedTask = Task { [weak self] in
+            let result = await runner.run(.historyAll)
+            guard !Task.isCancelled else { return }
+            await self?.finishActivityFeed(requestID: requestID, result: result)
+        }
+    }
+
+    private func finishActivityFeed(requestID: UUID, result: DiagnosticResult) {
+        guard activityFeedRequestID == requestID else { return }
+        if case let .captured(capture) = result,
+           capture.exitStatus == 0,
+           let report = try? Contract.decodeHistory(capture.stdout) {
+            activityFeed = report.events
+        }
+        activityFeedTask = nil
+    }
+
+    /// Renders a bounded-runner non-answer as user-readable text.
+    private func describeUnavailable(_ failure: DiagnosticUnavailable) -> String {
+        switch failure {
+        case let .launchFailed(path, _): return "CLI not found at \(path)"
+        case let .refusedSource(source): return "Refused argument: \(source)"
+        case .timedOut: return "The survey timed out."
+        case let .outputOverflow(limit): return "Survey output exceeded \(limit) bytes."
+        case .cancelled: return "The survey was cancelled."
+        }
+    }
+
+    // MARK: - Suggestions (pure derivation from loaded state)
+
+    /// One ranked relocation suggestion for the dashboard.
+    struct SpaceSuggestion: Equatable, Identifiable {
+        let id: String
+        let name: String
+        let path: String
+        let sizeBytes: Int64
+        let category: String
+        let regenerable: Bool
+        let method: String
+    }
+
+    /// Detected candidates ranked by measured size, largest first.
+    /// Candidates without a measured size sort last (their size is
+    /// unknown, never assumed zero).
+    var suggestions: [SpaceSuggestion] {
+        guard let detected = presetSizes else { return [] }
+        return detected
+            .map { SpaceSuggestion(id: $0.id, name: $0.name, path: $0.foundPath,
+                                   sizeBytes: $0.sizeBytes ?? 0,
+                                   category: $0.category,
+                                   regenerable: $0.regenerable,
+                                   method: $0.method) }
+            .sorted { a, b in
+                if a.sizeBytes != b.sizeBytes { return a.sizeBytes > b.sizeBytes }
+                return a.name < b.name
+            }
+    }
+
+    /// The dashboard's headline number: bytes in known safe-to-relocate
+    /// locations detected on this Mac. Nil when sizes were never
+    /// loaded — the dashboard must show "not measured", not "0 GB".
+    var potentialFreeBytes: Int64? {
+        guard let detected = presetSizes else { return nil }
+        let total = detected.reduce(Int64(0)) { $0 + ($1.sizeBytes ?? 0) }
+        return total > 0 ? total : nil
+    }
+}

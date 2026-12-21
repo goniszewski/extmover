@@ -34,10 +34,14 @@ final class FakeDiagnosticRunner: DiagnosticRunning, @unchecked Sendable {
     }
 
     init(verify: DiagnosticResult? = nil, history: DiagnosticResult? = nil,
-         plan: DiagnosticResult? = nil) {
+         plan: DiagnosticResult? = nil, analyze: DiagnosticResult? = nil,
+         presets: DiagnosticResult? = nil, historyAll: DiagnosticResult? = nil) {
         if let verify { results["verify"] = verify }
         if let history { results["history"] = history }
         if let plan { results["plan"] = plan }
+        if let analyze { results["analyze"] = analyze }
+        if let presets { results["presets"] = presets }
+        if let historyAll { results["historyAll"] = historyAll }
     }
 
     /// Holds every run of the named kind ("verify" / "history") until
@@ -95,6 +99,9 @@ final class FakeDiagnosticRunner: DiagnosticRunning, @unchecked Sendable {
         case .verify: return "verify"
         case .history: return "history"
         case .repairPlan: return "plan"
+        case .analyze: return "analyze"
+        case .historyAll: return "historyAll"
+        case .presetsWithSizes: return "presets"
         }
     }
 }
