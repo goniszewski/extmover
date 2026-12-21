@@ -84,6 +84,7 @@ func assertDriftError(t *testing.T, err error, src string) *DriftError {
 // staging sibling is left behind.
 func TestRestoreRefusesManifestDrift(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
 	fx := makeFidelityFixture(t, filepath.Join(home, "src", "item"))
 	dst := filepath.Join(home, "Volumes", "TestDisk", "item")
 	entry, err := Move(MoveOptions{Source: fx.root, Destination: dst})
@@ -121,6 +122,7 @@ func TestRestoreRefusesManifestDrift(t *testing.T) {
 // baseline (what `verify --baseline` does) lets the same restore succeed.
 func TestRestoreDriftAcceptPathReBaselines(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
 	fx := makeFidelityFixture(t, filepath.Join(home, "src", "item"))
 	dst := filepath.Join(home, "Volumes", "TestDisk", "item")
 	entry, err := Move(MoveOptions{Source: fx.root, Destination: dst})
@@ -150,6 +152,7 @@ func TestRestoreDriftAcceptPathReBaselines(t *testing.T) {
 // registry file byte-identical.
 func TestUndoRefusesManifestDrift(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
 	regPath := filepath.Join(home, "registry.json")
 	swapCommit(t, regPath)
 
@@ -202,6 +205,7 @@ func TestUndoRefusesManifestDrift(t *testing.T) {
 // undo carries that state home and untracks the entry.
 func TestUndoDriftAcceptPathReBaselines(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
 	regPath := filepath.Join(home, "registry.json")
 	swapCommit(t, regPath)
 
@@ -242,6 +246,7 @@ func TestUndoDriftAcceptPathReBaselines(t *testing.T) {
 // with exactly one stderr warning line naming the missing manifest.
 func TestRestoreNoStoredManifestWarnsAndProceeds(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
 	fx := makeFidelityFixture(t, filepath.Join(home, "src", "item"))
 	dst := filepath.Join(home, "Volumes", "TestDisk", "item")
 	entry, err := Move(MoveOptions{Source: fx.root, Destination: dst})
@@ -279,6 +284,7 @@ func TestRestoreNoStoredManifestWarnsAndProceeds(t *testing.T) {
 // pre-F08 compat case.
 func TestUndoNoStoredManifestWarnsAndProceeds(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
 	regPath := filepath.Join(home, "registry.json")
 	swapCommit(t, regPath)
 
@@ -319,6 +325,7 @@ func TestUndoNoStoredManifestWarnsAndProceeds(t *testing.T) {
 func TestRestoreRefusesForeignManifest(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	home := t.TempDir()
+	t.Setenv("HOME", home)
 	fx := makeFidelityFixture(t, filepath.Join(home, "src", "item"))
 	dst := filepath.Join(home, "Volumes", "TestDisk", "item")
 	entry, err := Move(MoveOptions{Source: fx.root, Destination: dst})

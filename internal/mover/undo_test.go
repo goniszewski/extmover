@@ -120,6 +120,7 @@ func TestUndoRoundTripPreservesFidelity(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			home := t.TempDir()
+			t.Setenv("HOME", home)
 			regPath := filepath.Join(home, "registry.json")
 			swapCommit(t, regPath)
 
@@ -198,6 +199,7 @@ func TestUndoRoundTripPreservesFidelity(t *testing.T) {
 // precedes the undo.
 func TestUndoCarriesPostMoveEditsHome(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
 	regPath := filepath.Join(home, "registry.json")
 	swapCommit(t, regPath)
 
@@ -233,6 +235,7 @@ func TestUndoCarriesPostMoveEditsHome(t *testing.T) {
 // else — symlink, external copy, registry — is touched.
 func TestUndoChecksumRefusalLeavesEverythingIntact(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
 	regPath := filepath.Join(home, "registry.json")
 	swapCommit(t, regPath)
 
@@ -344,6 +347,7 @@ func TestUndoRefusesChangedTarget(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			home := t.TempDir()
+			t.Setenv("HOME", home)
 			regPath := filepath.Join(home, "registry.json")
 			swapCommit(t, regPath)
 
@@ -394,6 +398,7 @@ func TestUndoRefusesMidMoveMarkers(t *testing.T) {
 	for _, suffix := range markers {
 		t.Run(suffix, func(t *testing.T) {
 			home := t.TempDir()
+			t.Setenv("HOME", home)
 			regPath := filepath.Join(home, "registry.json")
 			swapCommit(t, regPath)
 
@@ -432,6 +437,7 @@ func TestUndoRefusesMidMoveMarkers(t *testing.T) {
 // registry byte-for-byte untouched.
 func TestUndoRefusesNewerMoveRegisteredMidFlight(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
 	regPath := filepath.Join(home, "registry.json")
 	swapCommit(t, regPath)
 
@@ -496,6 +502,7 @@ func TestUndoRefusesNewerMoveRegisteredMidFlight(t *testing.T) {
 // state is untouched.
 func TestUndoTransactionalityOnUnreadableRegistry(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
 	regPath := filepath.Join(home, "registry.json")
 	swapCommit(t, regPath)
 
@@ -543,6 +550,7 @@ func TestPlanUndoChecks(t *testing.T) {
 	}
 	base := func(t *testing.T) (*registry.Entry, *registry.Registry, string) {
 		home := t.TempDir()
+		t.Setenv("HOME", home)
 		fx := makeFidelityFixture(t, filepath.Join(home, "src", "item"))
 		dst := filepath.Join(home, "Volumes", "TestDisk", "item")
 		entry, err := Move(MoveOptions{Source: fx.root, Destination: dst, DiskUUID: "U-1", DiskName: "TestDisk"})
@@ -637,6 +645,7 @@ func TestPlanUndoChecks(t *testing.T) {
 func TestUndoRefusesForeignManifest(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	home := t.TempDir()
+	t.Setenv("HOME", home)
 	regPath := filepath.Join(home, "registry.json")
 	swapCommit(t, regPath)
 

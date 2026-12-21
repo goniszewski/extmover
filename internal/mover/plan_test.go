@@ -48,6 +48,7 @@ func checkByName(p Plan) map[string]PlanCheck {
 
 func TestPlanMoveValidPlan(t *testing.T) {
 	root := t.TempDir()
+	t.Setenv("HOME", root)
 	src, volMount, dst := planFixture(t, root)
 
 	p := PlanMove(PlanOptions{Source: src, Destination: dst, Volume: planVol(volMount)})
@@ -93,6 +94,7 @@ func TestPlanMoveValidPlan(t *testing.T) {
 func TestPlanMoveDetectsBlockingStates(t *testing.T) {
 	t.Run("missing source", func(t *testing.T) {
 		root := t.TempDir()
+		t.Setenv("HOME", root)
 		_, volMount, dst := planFixture(t, root)
 		p := PlanMove(PlanOptions{Source: filepath.Join(root, "source", "gone"), Destination: dst, Volume: planVol(volMount)})
 		if p.Admissible || p.SourceKind != "missing" {
@@ -105,6 +107,7 @@ func TestPlanMoveDetectsBlockingStates(t *testing.T) {
 
 	t.Run("source already a symlink", func(t *testing.T) {
 		root := t.TempDir()
+		t.Setenv("HOME", root)
 		payload := filepath.Join(root, "ext", "item")
 		writeFile(t, payload, "data")
 		link := filepath.Join(root, "item")
@@ -122,6 +125,7 @@ func TestPlanMoveDetectsBlockingStates(t *testing.T) {
 
 	t.Run("unreadable source subtree", func(t *testing.T) {
 		root := t.TempDir()
+		t.Setenv("HOME", root)
 		src, volMount, dst := planFixture(t, root)
 		sealed := filepath.Join(src, "sub")
 		if err := os.Chmod(sealed, 0o000); err != nil {
@@ -144,6 +148,7 @@ func TestPlanMoveDetectsBlockingStates(t *testing.T) {
 
 	t.Run("unreadable file", func(t *testing.T) {
 		root := t.TempDir()
+		t.Setenv("HOME", root)
 		src, volMount, dst := planFixture(t, root)
 		sealed := filepath.Join(src, "doc.txt")
 		if err := os.Chmod(sealed, 0o000); err != nil {
@@ -162,6 +167,7 @@ func TestPlanMoveDetectsBlockingStates(t *testing.T) {
 
 	t.Run("destination collision", func(t *testing.T) {
 		root := t.TempDir()
+		t.Setenv("HOME", root)
 		src, volMount, dst := planFixture(t, root)
 		writeFile(t, dst, "occupied")
 
@@ -176,6 +182,7 @@ func TestPlanMoveDetectsBlockingStates(t *testing.T) {
 
 	t.Run("destination escapes declared mount point", func(t *testing.T) {
 		root := t.TempDir()
+		t.Setenv("HOME", root)
 		src, volMount, _ := planFixture(t, root)
 		p := PlanMove(PlanOptions{Source: src, Destination: filepath.Join(root, "elsewhere", "item"), Volume: planVol(volMount)})
 		if p.Admissible {
@@ -188,6 +195,7 @@ func TestPlanMoveDetectsBlockingStates(t *testing.T) {
 
 	t.Run("declared mount point hosts the internal volume", func(t *testing.T) {
 		root := t.TempDir()
+		t.Setenv("HOME", root)
 		src, _, _ := planFixture(t, root)
 		internal := "/Volumes/InternalDisk"
 
@@ -207,6 +215,7 @@ func TestPlanMoveDetectsBlockingStates(t *testing.T) {
 
 func TestPlanMoveCapacity(t *testing.T) {
 	root := t.TempDir()
+	t.Setenv("HOME", root)
 	src, volMount, dst := planFixture(t, root)
 
 	t.Run("insufficient space refuses", func(t *testing.T) {
@@ -255,6 +264,7 @@ func TestPlanMoveCapacity(t *testing.T) {
 
 func TestPlanMoveSymlinkAncestorWarnsButAdmits(t *testing.T) {
 	root := t.TempDir()
+	t.Setenv("HOME", root)
 	_, volMount, _ := planFixture(t, root)
 
 	// A source reached through a symlinked directory (the macOS /tmp case)
@@ -380,6 +390,7 @@ func TestMoveUsesSamePreflight(t *testing.T) {
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
 			root := t.TempDir()
+			t.Setenv("HOME", root)
 			src, volMount, dst := planFixture(t, root)
 			tt.mutate(t, root, src, volMount, dst)
 			before := snapshotTree(t, root)
@@ -439,6 +450,7 @@ func TestMoveUsesSamePreflight(t *testing.T) {
 // historic sentinel error is still matched through a plan refusal.
 func TestMoveSymlinkSourceSentinelMatches(t *testing.T) {
 	root := t.TempDir()
+	t.Setenv("HOME", root)
 	payload := filepath.Join(root, "ext", "item")
 	writeFile(t, payload, "data")
 	link := filepath.Join(root, "item")
