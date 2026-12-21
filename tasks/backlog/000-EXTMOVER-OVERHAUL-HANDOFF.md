@@ -1,6 +1,7 @@
 # ExtMover Overhaul — Persistent Backlog
 
-Last updated: 2026-10-09 (revision 2 — CI/CD, caching, man page, tech debt fixes)
+Last updated: 2026-12-21 (revision 3 — P3 backlog cleared: FSEvents,
+SwiftUI GUI, preset sizes, parallel apply, TM caching, auto-resolution)
 Session: P0+P1 complete, P2 release engineering substantially complete
 
 ## Completed This Session
@@ -47,20 +48,23 @@ Session: P0+P1 complete, P2 release engineering substantially complete
   especially the pending-move recovery paths.
 
 ### P3 — Future Enhancements
-- [ ] **FSEvents-based monitoring** — Replace polling monitor with
-  FSEvents for lower latency conflict detection. The monitor API is
-  designed to allow this without breaking changes.
-- [ ] **Native SwiftUI GUI** — Deferred until engine/API stabilizes.
-  The contract package (`internal/contract`) provides the JSON API.
-- [ ] **Parallel profile apply** — Execute independent profile entries
-  concurrently with dependency ordering.
-- [ ] **Time Machine status caching** — Cache tmutil results with TTL
-  to reduce plan latency.
-- [ ] **Preset size measurement** — Measure detected preset sizes to
-  help users prioritize relocations.
-- [ ] **Conflict auto-resolution** — Opt-in automatic resolution of
-  simple conflicts (e.g., symlink-missing → recreate). Currently all
-  resolution is manual.
+- [x] **FSEvents-based monitoring** — Done 2026-12-20 (ADR-0011):
+  `internal/fsevents` optional cgo backend, `monitor --backend`,
+  ~12ms wrapper / ~164ms end-to-end detection latency, polling fallback.
+- [x] **Native SwiftUI GUI** — Done (ADR-0010 + 2026-12-20 feature
+  work): menu bar panel, Manager window, Space analyzer treemap,
+  suggestions dashboard.
+- [x] **Parallel profile apply** — Done 2026-12-21 (ADR-0013):
+  `profile apply --parallel <n>`, descendants-first dependency ordering
+  from source nesting, dependency-failure skip.
+- [x] **Time Machine status caching** — Done 2026-12-21: per-path
+  `tmutil isexcluded` results cached for the existing 30s TTL (the
+  status cache already existed); errors not cached.
+- [x] **Preset size measurement** — Done 2026-12-20:
+  `presets --sizes` feeds the dashboard and analyzer badges.
+- [x] **Conflict auto-resolution** — Done 2026-12-21 (ADR-0012):
+  `monitor --auto-resolve` resolves only symlink-missing via the shared
+  guarded `internal/repair` path; all other types stay manual.
 
 ### Known Issues / Technical Debt
 - [x] **Backup warnings add tmutil latency** — Fixed: 30-second TTL cache
