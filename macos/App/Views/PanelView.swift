@@ -218,18 +218,49 @@ struct PanelView: View {
 
     @ViewBuilder
     private var diskCards: some View {
-        if let volumes = app.disks?.disks, !volumes.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(volumes, id: \.uuid) { volume in
-                    DiskCapacityCard(
-                        volume: volume,
-                        trackedLinks: trackedLinks(on: volume),
-                        movedBytes: movedBytes(on: volume),
-                        onEject: { pendingEject = volume }
-                    )
+        if let volumes = app.disks?.disks {
+            if volumes.isEmpty {
+                noDiskLine
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(volumes, id: \.uuid) { volume in
+                        DiskCapacityCard(
+                            volume: volume,
+                            trackedLinks: trackedLinks(on: volume),
+                            movedBytes: movedBytes(on: volume),
+                            onEject: { pendingEject = volume }
+                        )
+                    }
                 }
             }
         }
+    }
+
+    /// The no-disk state keeps its volume slot: when the CLI reports no
+    /// external disks (none attached or every disk asleep) the panel still
+    /// says so in one concise line, followed by the tracked-link count
+    /// that survives on asleep disks. An empty registry adds no link
+    /// count. This line was a deliberate fix (1c8e26c) that the disk-card
+    /// redesign accidentally dropped; the cards above cover the
+    /// with-disks state, this covers the no-disk state.
+    private var noDiskLine: some View {
+        let headline = "No external disks mounted"
+        let links = app.status?.entries.count ?? 0
+        let detail: String? = {
+            guard links > 0 else { return nil }
+            return links == 1 ? "1 tracked link" : "\(links) tracked links"
+        }()
+        return HStack {
+            Label(headline, systemImage: "externaldrive")
+            Spacer()
+            if let detail {
+                Text(detail)
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(detail.map { "\(headline), \($0)" } ?? headline)
     }
 
     private func trackedLinks(on volume: DiskVolume) -> Int {

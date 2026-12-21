@@ -186,16 +186,22 @@ final class Q01PanelStatusPriorityTests: XCTestCase {
 
     /// Every ready scenario reads the same way: the concise attention
     /// verdict first, the secondary volume information after it, and the
-    /// keyboard-reachable Open Manager footer last. The volume line is one
-    /// combined element ("N disks, M tracked links"), so its parts are
-    /// matched as substrings of a single label that follows the verdict.
+    /// keyboard-reachable Open Manager footer last. Since the disk-card
+    /// redesign (cab1f32) the volume information is one card per mounted
+    /// disk, each reading "name: X% free, N links"; the expectations below
+    /// match those card labels exactly and still pin the ordering — every
+    /// card must follow the verdict.
     func testEveryReadyScenarioLeadsWithAttentionBeforeVolumeInformation() throws {
         let expectations: [String: (verdict: String, volume: [String])] = [
-            "healthy": ("All 3 links healthy", ["1 disk", "3 tracked links"]),
-            "sleeping": ("5 links healthy, 3 sleeping entries", ["1 disk", "2 tracked links"]),
-            "broken": ("2 broken links", ["1 disk", "4 tracked links"]),
-            "wide": ("12 broken links · 34 sleeping", ["3 disks", "111 tracked links"]),
-            "mountednolinks": ("All 0 links healthy", ["1 disk", "0 tracked links"]),
+            "healthy": ("All 3 links healthy", ["Backup SSD: 50% free, 3 links"]),
+            "sleeping": ("5 links healthy, 3 sleeping entries", ["Backup SSD: 50% free, 2 links"]),
+            "broken": ("2 broken links", ["Backup SSD: 50% free, 4 links"]),
+            "wide": ("12 broken links · 34 sleeping", [
+                "Backup SSD: 50% free, 111 links",
+                "A Very Long External Volume Name Indeed: 50% free, 0 links",
+                "Third: 50% free, 0 links",
+            ]),
+            "mountednolinks": ("All 0 links healthy", ["Backup SSD: 50% free, 0 links"]),
         ]
         for (name, pair) in scenarios.sorted(by: { $0.key < $1.key })
         where expectations[name] != nil {
@@ -292,7 +298,8 @@ final class Q01PanelStatusPriorityTests: XCTestCase {
         let labels = try panelLabels(app)
         XCTAssertTrue(labels.contains { $0.contains("Contract version mismatch") },
                       "the gate card is shown: \(labels)")
-        XCTAssertFalse(labels.contains("1 disk"), "no volume information while gated")
+        XCTAssertFalse(labels.contains { $0.contains("% free") },
+                       "no volume information while gated")
         XCTAssertFalse(labels.contains { $0.contains("healthy") }, "no verdict while gated")
     }
 

@@ -244,7 +244,11 @@ final class Q03ManagerPathReadabilityTests: XCTestCase {
             XCTAssertTrue(row.label.contains("alpha-source-name.ext") || row.label.contains("beta-source-name.ext"),
                           "row must name its entry: \(row.label)")
         }
-        XCTAssertTrue(elements.contains { $0.label.contains("showing 2 of 2 entries") },
+        // The count header is the SectionHeader added in the cab1f32
+        // redesign: its accessibility label reads "Links: N of M · bytes".
+        // The byte total is locale-formatted, so the exact-count assertion
+        // pins the stable "N of M" part.
+        XCTAssertTrue(elements.contains { $0.label.contains("Links: 2 of 2") },
                       "count header keeps exact counts: \(elements.map(\.label))")
     }
 

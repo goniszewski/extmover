@@ -37,7 +37,14 @@ final class Q03RefreshMountCoalescingBoundaryTests: XCTestCase {
         let app = AppState(runner: runner, debounceInterval: 0.1)
         app.startIfNeeded()
         let before = app.refreshCount
-        XCTAssertEqual(runner.calls.count, 3, "precondition: handshake spawned version+status+disks")
+        // The handshake's read round: version, then the status+disks
+        // refresh, then the one-shot presets guidance load (added with the
+        // native-config guidance cards). The presets call may fail
+        // silently — loadPresets is non-fatal by design — but it is
+        // still spawned and recorded here.
+        XCTAssertEqual(runner.calls.map { $0.first ?? "" },
+                       ["version", "status", "disks", "presets"],
+                       "precondition: handshake spawned version+status+disks+presets")
 
         let watcher = MountWatcher(center: center) { app.requestRefresh() }
         defer { withExtendedLifetime(watcher) {} }

@@ -268,7 +268,7 @@ final class ManagerDiagnosticsTests: XCTestCase {
                                                                 source: TestEnvelopes.photosSource,
                                                                 report: match, checkedAt: pinnedNow))
         XCTAssertEqual(matchFacts.headline, "Matches stored manifest")
-        XCTAssertEqual(matchFacts.tint, Color.green)
+        XCTAssertEqual(matchFacts.tint, DesignSystem.success)
         // Before the Q03 hierarchy split this asserted `lines.contains(…)`
         // over the mixed detail+metadata array; the match count is now the
         // exact primary detail, the manifest timestamp secondary metadata.
@@ -458,7 +458,7 @@ final class ManagerDiagnosticsTests: XCTestCase {
         let healthy = try planFacts(TestEnvelopes.repairPlanJSON(
             state: "healthy", status: "ok", actions: healthyActions))
         XCTAssertEqual(healthy.headline, "Healthy")
-        XCTAssertEqual(healthy.tint, Color.green)
+        XCTAssertEqual(healthy.tint, DesignSystem.success)
         XCTAssertNil(healthy.guidance, "a healthy entry is never offered a repair")
         XCTAssertFalse(healthy.primaryLines.contains { $0.contains("recreate-link") })
 
@@ -473,7 +473,7 @@ final class ManagerDiagnosticsTests: XCTestCase {
         let relink = try planFacts(TestEnvelopes.repairPlanJSON(
             state: "link-broken", status: "broken_symlink"))
         XCTAssertEqual(relink.headline, "Link broken")
-        XCTAssertEqual(relink.tint, Color.orange)
+        XCTAssertEqual(relink.tint, DesignSystem.warning)
         XCTAssertTrue(relink.primaryLines.contains {
             $0.contains("recreate-link · \(TestEnvelopes.photosSource) -> /Volumes/extmover-fixture/extmover/Photos")
         }, "the proposed source and destination render exactly: \(relink.primaryLines)")
@@ -651,8 +651,14 @@ final class ManagerDiagnosticsTests: XCTestCase {
         let entry = photosEntry(in: app)
         app.selectEntry(entry)
         app.runRepairPlan(for: entry)
-        XCTAssertTrue(pump { if case .completed = app.diagnostics[entry.id]?.plan { return true }; return false },
-                      "the canned plan never landed")
+        // The history read and the plan preview are independent async
+        // tasks; wait for BOTH so the call log is complete before any
+        // assertion about it below.
+        XCTAssertTrue(pump {
+            if case .completed = app.diagnostics[entry.id]?.plan,
+               case .loaded = app.diagnostics[entry.id]?.history { return true }
+            return false
+        }, "the canned plan and history never landed")
 
         let (window, hosting) = try smallManagerWindow(app)
         defer { window.orderOut(nil) }
@@ -680,6 +686,10 @@ final class ManagerDiagnosticsTests: XCTestCase {
         renderer.scale = 2
         XCTAssertNotNil(renderer.nsImage, "the manager with a completed plan renders at 620 pt")
 
+        // Re-collect after the ImageRenderer pass: rendering re-creates
+        // the accessibility nodes, and pressing a stale node silently
+        // no-ops — which made this test flaky under load.
+        elements = try smallManagerElements(hosting)
         let press = NSSelectorFromString("accessibilityPerformPress")
         let preview = try XCTUnwrap(
             elements.first { $0.label.contains("Preview repair plan") },
@@ -688,11 +698,18 @@ final class ManagerDiagnosticsTests: XCTestCase {
         preview.node.perform(press)
         XCTAssertTrue(pump { diagnostics.recordedCalls.count == 3 },
                       "the AX press must run the preview: \(diagnostics.recordedCalls.map { $0.arguments })")
-        XCTAssertEqual(diagnostics.recordedCalls.map { $0.arguments }, [
-            ["history", TestEnvelopes.photosSource, "--json"],
-            ["repair", "--plan", TestEnvelopes.photosSource, "--json"],
-            ["repair", "--plan", TestEnvelopes.photosSource, "--json"],
-        ], "only the history read and the whitelisted plan argv may ever run")
+        // The history read and the plan preview are independent async
+        // tasks, so their relative order is not a product guarantee. What
+        // IS guaranteed — and asserted here — is that nothing but the
+        // whitelisted read-only argv ever ran: one journal read and two
+        // plan previews, no mutating command.
+        let argv = diagnostics.recordedCalls.map { $0.arguments }
+        XCTAssertEqual(argv.count, 3,
+                       "exactly the history read and two plan previews may run: \(argv)")
+        XCTAssertEqual(argv.filter { $0 == ["history", TestEnvelopes.photosSource, "--json"] }.count, 1,
+                       "exactly one journal read: \(argv)")
+        XCTAssertEqual(argv.filter { $0 == ["repair", "--plan", TestEnvelopes.photosSource, "--json"] }.count, 2,
+                       "exactly two read-only plan previews and no mutating argv: \(argv)")
 
         elements = try smallManagerElements(hosting)
         XCTAssertTrue(elements.contains { $0.label.contains("Repair plan") },
@@ -707,6 +724,11 @@ final class ManagerDiagnosticsTests: XCTestCase {
         let app = appWith(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
         app.selectEntry(entry)
+        // Wait for the history read to land before spawning the plan, so
+        // the exact call-order assertion below is deterministic rather
+        // than dependent on async task scheduling.
+        XCTAssertTrue(pump { if case .loaded = app.diagnostics[entry.id]?.history { return true }; return false },
+                      "the canned history never landed")
 
         let (window, hosting) = try smallManagerWindow(app)
         defer { window.orderOut(nil) }
