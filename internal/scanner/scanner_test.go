@@ -148,3 +148,37 @@ func TestScanSkipsMissingRoot(t *testing.T) {
 		t.Fatalf("Scan returned candidates for a missing root: %+v", cands)
 	}
 }
+
+// TestScanFindsNestedSubPathLink pins the reported import scenario: a link
+// nested one directory below the scan root (Downloads/archives) whose
+// target is a strict descendant of the volume mount point, spelled with a
+// trailing slash (mac_mini_ext/Downloads-archive/), is imported with the
+// cleaned target path.
+func TestScanFindsNestedSubPathLink(t *testing.T) {
+	home, volMount, vols := scanFixture(t)
+	downloads := filepath.Join(home, "Downloads")
+	if err := os.MkdirAll(downloads, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(volMount, "proj") + "/"
+	if err := os.Symlink(target, filepath.Join(downloads, "archives")); err != nil {
+		t.Fatal(err)
+	}
+
+	cands, err := Scan([]string{home}, vols, &registry.Registry{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cands) != 1 {
+		t.Fatalf("Scan returned %d candidates, want the nested sub-path link: %+v", len(cands), cands)
+	}
+	if want := filepath.Join(downloads, "archives"); cands[0].Source != want {
+		t.Fatalf("Source = %q, want %q", cands[0].Source, want)
+	}
+	if want := filepath.Join(volMount, "proj"); cands[0].ExternalPath != want {
+		t.Fatalf("ExternalPath = %q, want cleaned %q", cands[0].ExternalPath, want)
+	}
+	if cands[0].DiskUUID != "V-1" {
+		t.Fatalf("DiskUUID = %q, want V-1", cands[0].DiskUUID)
+	}
+}
