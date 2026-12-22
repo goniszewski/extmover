@@ -59,6 +59,18 @@ final class ManagerWindowController {
         window.title = Self.windowTitle
         // Only Quit ends the app; a closed Manager must stay reusable.
         window.isReleasedWhenClosed = false
+        // The Manager is a browsing window: open it large enough for the
+        // toolbar, filter bar, category chips and list to breathe, and
+        // never allow shrinking below a usable floor. The default is
+        // clamped to the visible screen frame so small displays still get
+        // a fully on-screen window.
+        let visible = NSApp.keyWindow?.screen?.visibleFrame
+            ?? NSScreen.screens.first?.visibleFrame
+        let maxWidth = max(640, (visible?.width ?? 1440) - 80)
+        let maxHeight = max(480, (visible?.height ?? 900) - 80)
+        window.setContentSize(NSSize(width: min(820, maxWidth),
+                                     height: min(780, maxHeight)))
+        window.contentMinSize = NSSize(width: 640, height: 480)
         window.center()
         self.window = window
         return window
