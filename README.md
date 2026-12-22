@@ -29,7 +29,15 @@ The screenshots use synthetic demo data (fictional user `demo`, disk "Samsung T7
 
 ## Quick start
 
-### Download (prebuilt)
+### One-line install
+
+```sh
+curl -fsSL https://github.com/goniszewski/extmover/releases/latest/download/install.sh | sh
+```
+
+Downloads the release CLI, **verifies its SHA-256 against the release's `SHA256SUMS` before installing anything**, and installs to `~/bin` (override with `INSTALL_DIR=/some/dir`; pin a version with `VERSION=v0.1.0`). A checksum mismatch refuses the install. Then `extmover` launches the TUI. The script is versioned in this repo ([install.sh](install.sh)) so it can be audited before piping it to `sh`; the trust root is the HTTPS connection to GitHub, same as any `curl | sh` installer.
+
+### Manual download
 
 Grab the artifacts from the [latest release](https://github.com/goniszewski/extmover/releases/latest) — no Xcode or Go needed:
 
