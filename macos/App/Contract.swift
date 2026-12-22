@@ -148,10 +148,17 @@ struct DiskVolume: Equatable, Identifiable {
     var totalBytes: Int64
 
     var id: String { uuid }
+
+    /// Bytes occupied on the volume (total minus free), floored at zero.
+    var usedBytes: Int64 { max(totalBytes - freeBytes, 0) }
 }
 
 struct DiskReport: Equatable {
     var disks: [DiskVolume]
+    /// The Mac's internal storage (the volume hosting "/"). Additive v1
+    /// field: nil when the bundled CLI predates it — the dashboard then
+    /// simply omits the internal card and the headline fraction.
+    var internalVolume: DiskVolume? = nil
     var generatedAt: Date
 }
 
@@ -234,6 +241,7 @@ extension DiskVolume: Decodable {
 extension DiskReport: Decodable {
     enum CodingKeys: String, CodingKey {
         case disks
+        case internalVolume = "internal"
         case generatedAt = "generated_at"
     }
 }

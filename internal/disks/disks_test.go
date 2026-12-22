@@ -143,6 +143,24 @@ func TestVolume_JSONTags(t *testing.T) {
 	}
 }
 
+// TestInternal verifies the internal-storage read against the real root
+// filesystem: always succeeds, sane space numbers, never a /Volumes path.
+func TestInternal(t *testing.T) {
+	v := Internal()
+	if v.MountPoint != "/" {
+		t.Errorf("MountPoint = %q, want /", v.MountPoint)
+	}
+	if v.Name == "" {
+		t.Error("Name is empty, want a volume name or the Internal fallback")
+	}
+	if v.TotalBytes <= 0 {
+		t.Errorf("TotalBytes = %d, want > 0 for the root filesystem", v.TotalBytes)
+	}
+	if v.FreeBytes < 0 || v.FreeBytes > v.TotalBytes {
+		t.Errorf("FreeBytes = %d out of range [0, %d]", v.FreeBytes, v.TotalBytes)
+	}
+}
+
 // Ensure filepath is imported (used by test helpers in some build configs).
 var _ = filepath.Join
 var _ = os.TempDir

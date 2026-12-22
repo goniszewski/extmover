@@ -64,6 +64,28 @@ func ListExternal() ([]Volume, error) {
 	return vols, nil
 }
 
+// Internal returns the volume hosting the root filesystem — the Mac's
+// internal storage. It is never a move target (ListExternal excludes it);
+// it exists so consumers can show internal capacity next to the external
+// volumes. Best-effort: the space numbers come from statfs on "/" and the
+// name/UUID from diskutil when available, so the call always succeeds.
+func Internal() Volume {
+	free, total := statfsSpace("/")
+	v := Volume{
+		Name:       "Internal",
+		MountPoint: "/",
+		FreeBytes:  free,
+		TotalBytes: total,
+	}
+	if info, err := diskutilInfo("/"); err == nil {
+		if name := info["VolumeName"]; name != "" {
+			v.Name = name
+		}
+		v.UUID = info["VolumeUUID"]
+	}
+	return v
+}
+
 func FindByUUID(uuid string) (*Volume, error) {
 	vols, err := ListExternal()
 	if err != nil {

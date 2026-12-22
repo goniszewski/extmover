@@ -17,5 +17,12 @@
       "free_bytes": 4096,
       "total_bytes": 8192
     }
-  ]
+  ],
+  "internal": {
+    "uuid": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+    "name": "Macintosh HD",
+    "mount_point": "/",
+    "free_bytes": 250000000000,
+    "total_bytes": 500000000000
+  }
 }

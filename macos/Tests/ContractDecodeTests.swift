@@ -85,6 +85,32 @@ final class ContractDecodeTests: XCTestCase {
         XCTAssertEqual(disks.disks[0].totalBytes, 8347648)
     }
 
+    func testGoldenDisksEnvelopeDecodesInternalStorage() throws {
+        let disks = try Contract.decodeDisks(Fixtures.data("disks_v1"))
+        let internalVolume = try XCTUnwrap(disks.internalVolume)
+        XCTAssertEqual(internalVolume.name, "Macintosh HD")
+        XCTAssertEqual(internalVolume.mountPoint, "/")
+        XCTAssertEqual(internalVolume.freeBytes, 250_000_000_000)
+        XCTAssertEqual(internalVolume.totalBytes, 500_000_000_000)
+        XCTAssertEqual(internalVolume.usedBytes, 250_000_000_000)
+        // The internal volume never appears among the move targets.
+        XCTAssertFalse(disks.disks.contains { $0.mountPoint == "/" })
+    }
+
+    func testDisksEnvelopeWithoutInternalDecodesAdditively() throws {
+        // A CLI that predates the additive "internal" field: the report
+        // decodes with internalVolume nil, never a decode failure.
+        let json = """
+        {"v":1,"cmd":"disks","generated_at":"2026-09-15T21:12:20Z","disks":[
+          {"uuid":"U1","name":"ext","mount_point":"/Volumes/ext",
+           "free_bytes":100,"total_bytes":200}
+        ]}
+        """
+        let disks = try Contract.decodeDisks(Data(json.utf8))
+        XCTAssertNil(disks.internalVolume)
+        XCTAssertEqual(disks.disks.count, 1)
+    }
+
     // MARK: - Verify (diagnostic contracts)
 
     /// Golden match envelope captured from the real CLI. The fixture also

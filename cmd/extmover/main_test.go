@@ -110,6 +110,25 @@ func pinVolumes(t *testing.T, vols []disks.Volume) {
 	t.Cleanup(func() { listExternal = orig })
 }
 
+func pinInternal(t *testing.T, vol disks.Volume) {
+	t.Helper()
+	orig := internalVolume
+	internalVolume = func() disks.Volume { return vol }
+	t.Cleanup(func() { internalVolume = orig })
+}
+
+// fixtureInternalVolume is the pinned internal-storage read: the root
+// volume, never a move target.
+func fixtureInternalVolume() disks.Volume {
+	return disks.Volume{
+		UUID:       "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+		Name:       "Macintosh HD",
+		MountPoint: "/",
+		FreeBytes:  250000000000,
+		TotalBytes: 500000000000,
+	}
+}
+
 func inTempHome(t *testing.T) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
@@ -208,10 +227,50 @@ func TestListJSONEnvelopeMatchesGolden(t *testing.T) {
 func TestDisksJSONEnvelopeMatchesGolden(t *testing.T) {
 	pinClock(t)
 	pinVolumes(t, fixtureVolumes())
+	pinInternal(t, fixtureInternalVolume())
 
 	var buf bytes.Buffer
 	runDisks(&buf, []string{"--json"})
 	compareGolden(t, "disks_v1.json", buf.Bytes())
+}
+
+func TestDisksJSONCarriesInternalStorage(t *testing.T) {
+	pinClock(t)
+	pinVolumes(t, fixtureVolumes())
+	pinInternal(t, fixtureInternalVolume())
+
+	var buf bytes.Buffer
+	runDisks(&buf, []string{"--json"})
+
+	var envelope struct {
+		V        int             `json:"v"`
+		Cmd      string          `json:"cmd"`
+		Disks    []disks.Volume  `json:"disks"`
+		Internal *disks.Volume   `json:"internal"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &envelope); err != nil {
+		t.Fatalf("disks output is not an envelope: %v", err)
+	}
+	if envelope.V != 1 || envelope.Cmd != "disks" {
+		t.Fatalf("envelope = v%d cmd %q, want v1 disks", envelope.V, envelope.Cmd)
+	}
+	if len(envelope.Disks) != len(fixtureVolumes()) {
+		t.Fatalf("external disks = %d, want %d", len(envelope.Disks), len(fixtureVolumes()))
+	}
+	got := envelope.Internal
+	if got == nil {
+		t.Fatal("internal storage missing from the disks envelope")
+	}
+	want := fixtureInternalVolume()
+	if *got != want {
+		t.Fatalf("internal = %+v, want %+v", *got, want)
+	}
+	// The internal volume must never leak into the move-target list.
+	for _, v := range envelope.Disks {
+		if v.MountPoint == "/" {
+			t.Fatalf("internal volume leaked into external disks: %+v", v)
+		}
+	}
 }
 
 // TestListJSONEntriesUnchangedInsideEnvelope pins the migration rule: the

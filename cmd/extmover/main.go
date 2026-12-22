@@ -45,6 +45,9 @@ var (
 // listExternal is a seam so tests can pin the mounted-volume list.
 var listExternal = disks.ListExternal
 
+// internalVolume is a seam so tests can pin the internal-storage read.
+var internalVolume = disks.Internal
+
 // Monitor constructor seams so tests can pin the backend selection.
 var (
 	monitorNew     = monitor.New
@@ -131,8 +134,11 @@ type listPayload struct {
 }
 
 // disksPayload is the "disks" command's part of the v1 JSON contract.
+// Internal is additive: the Mac's internal storage (never a move target),
+// omitted by older CLIs and ignored by older consumers.
 type disksPayload struct {
-	Disks []disks.Volume `json:"disks"`
+	Disks    []disks.Volume `json:"disks"`
+	Internal *disks.Volume  `json:"internal,omitempty"`
 }
 
 // versionPayload is the "version" command's part of the v1 JSON contract;
@@ -1981,7 +1987,8 @@ func runDisks(w io.Writer, args []string) {
 	vols, err := listExternal()
 	die(err)
 	if *asJSON {
-		die(contract.Write(w, "disks", disksPayload{Disks: vols}))
+		internal := internalVolume()
+		die(contract.Write(w, "disks", disksPayload{Disks: vols, Internal: &internal}))
 		return
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)

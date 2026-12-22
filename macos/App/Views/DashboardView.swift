@@ -112,9 +112,15 @@ struct DashboardView: View {
             if let bytes = state.potentialFreeBytes {
                 Text("You could free \(DiskCard.bytes(bytes))")
                     .font(DesignSystem.display(24))
-                Text("in known safe-to-relocate locations detected on this Mac")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if let internalVolume = state.disks?.internalVolume {
+                    Text("out of \(DiskCard.bytes(internalVolume.usedBytes)) used on this Mac")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("in known safe-to-relocate locations detected on this Mac")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             } else if state.presetSizesPhase == .loaded {
                 Text("No reclaimable space measured")
                     .font(DesignSystem.display(18))
@@ -355,32 +361,53 @@ struct DashboardView: View {
                     Spacer()
                 }
             }
+            // Internal storage first: it is the capacity the headline
+            // fraction refers to, and unlike the volumes below it is
+            // never a move target.
+            if let internalVolume = state.disks?.internalVolume {
+                volumeCard(name: internalVolume.name, freeBytes: internalVolume.freeBytes,
+                           totalBytes: internalVolume.totalBytes, badge: "Internal")
+            }
             ForEach(state.disks?.disks ?? [], id: \.uuid) { volume in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(volume.name)
-                            .font(.caption)
-                        Spacer()
-                        MonoText("\(DiskCard.bytes(volume.freeBytes)) free of \(DiskCard.bytes(volume.totalBytes))",
-                                 size: MonoSize.caption2, color: .secondary)
-                    }
-                    GeometryReader { geo in
-                        let used = volume.totalBytes > 0
-                            ? CGFloat(volume.totalBytes - volume.freeBytes) / CGFloat(volume.totalBytes)
-                            : 0
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(Color.primary.opacity(0.08))
-                            Capsule()
-                                .fill(used > 0.9 ? DesignSystem.danger : DesignSystem.accent)
-                                .frame(width: geo.size.width * min(max(used, 0), 1))
-                        }
-                    }
-                    .frame(height: 6)
-                }
-                .padding(10)
-                .extCard()
+                volumeCard(name: volume.name, freeBytes: volume.freeBytes,
+                           totalBytes: volume.totalBytes, badge: nil)
             }
         }
+    }
+
+    private func volumeCard(name: String, freeBytes: Int64, totalBytes: Int64,
+                            badge: String?) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(name)
+                    .font(.caption)
+                if let badge {
+                    Text(badge)
+                        .font(.caption2)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(DesignSystem.accentLight, in: Capsule())
+                        .foregroundStyle(DesignSystem.accent)
+                }
+                Spacer()
+                MonoText("\(DiskCard.bytes(freeBytes)) free of \(DiskCard.bytes(totalBytes))",
+                         size: MonoSize.caption2, color: .secondary)
+            }
+            GeometryReader { geo in
+                let used = totalBytes > 0
+                    ? CGFloat(totalBytes - freeBytes) / CGFloat(totalBytes)
+                    : 0
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.08))
+                    Capsule()
+                        .fill(used > 0.9 ? DesignSystem.danger : DesignSystem.accent)
+                        .frame(width: geo.size.width * min(max(used, 0), 1))
+                }
+            }
+            .frame(height: 6)
+        }
+        .padding(10)
+        .extCard()
     }
 
     private func healthChip(count: Int, label: String, color: Color) -> some View {
