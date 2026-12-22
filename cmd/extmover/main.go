@@ -2007,17 +2007,45 @@ func runPresets(w io.Writer, args []string) int {
 	asJSON := fs.Bool("json", false, "output JSON")
 	detectedOnly := fs.Bool("detected", false, "show only presets detected on this Mac")
 	sizes := fs.Bool("sizes", false, "measure detected presets' disk usage (slow on large caches)")
+	progressJSON := fs.Bool("progress-json", false, "emit NDJSON progress events to stderr while measuring")
 	if err := fs.Parse(args); err != nil {
-		fmt.Fprintln(os.Stderr, "usage: extmover presets [--json] [--detected] [--sizes]")
+		fmt.Fprintln(os.Stderr, "usage: extmover presets [--json] [--detected] [--sizes] [--progress-json]")
 		return 1
 	}
 
 	all := presets.All()
 	detected := presets.Detect()
 	if *sizes {
+		// Per-candidate progress for GUI consumers: one NDJSON event per
+		// measured preset on stderr, so stdout stays clean for the final
+		// envelope. FilesDone/FilesTotal carry candidate counts — the only
+		// honest granularity here, since a candidate's byte total is unknown
+		// until its walk finishes.
+		emitProgress := func(ev mover.ProgressEvent) {
+			if !*progressJSON {
+				return
+			}
+			if b, err := json.Marshal(ev); err == nil {
+				fmt.Fprintln(os.Stderr, string(b))
+			}
+		}
+		total := len(detected)
+		emitProgress(mover.ProgressEvent{Phase: mover.PhaseMeasuring, FilesTotal: int64(total)})
 		for i := range detected {
+			emitProgress(mover.ProgressEvent{
+				Phase:       mover.PhaseMeasuring,
+				FilesDone:   int64(i),
+				FilesTotal:  int64(total),
+				CurrentFile: detected[i].FoundPath,
+				Message:     detected[i].Name,
+			})
 			detected[i].SizeBytes = mover.LogicalSize(detected[i].FoundPath)
 		}
+		emitProgress(mover.ProgressEvent{
+			Phase:      mover.PhaseCompleted,
+			FilesDone:  int64(total),
+			FilesTotal: int64(total),
+		})
 	}
 	detectedIDs := make(map[string]presets.DetectedPreset, len(detected))
 	for _, d := range detected {
@@ -3021,12 +3049,13 @@ Usage:
                               after a fresh preflight re-check
   extmover import [<root>...] scan for existing symlinks
   extmover disks [--json]     list external disks
-  extmover presets [--json] [--detected] [--sizes]
+  extmover presets [--json] [--detected] [--sizes] [--progress-json]
                               list known safe-to-relocate data locations
                               (Xcode, Homebrew, npm, Docker, etc.);
                               --detected shows only those present on this Mac;
                               --sizes measures their disk usage (slow on
-                              large caches)
+                              large caches); --progress-json emits NDJSON
+                              per-candidate progress events to stderr
   extmover analyze <path> [--json] [--depth N] [--max-nodes N]
                               survey a directory tree's disk usage
                               (structured du; read-only)

@@ -20,6 +20,17 @@ extension AppState {
         case failed(String, path: String)
     }
 
+    /// The suggestions dashboard's measurement lifecycle. `measuring`
+    /// carries per-candidate progress streamed from the CLI: `measured`
+    /// candidates finished out of `total` (0 while the total is still
+    /// unknown), and the name of the candidate being measured.
+    enum PresetSizesPhase: Equatable {
+        case idle
+        case measuring(measured: Int, total: Int, currentName: String)
+        case loaded
+        case failed(String)
+    }
+
     /// True when the analysis controls can actually run their child.
     var canRunAnalysis: Bool {
         phase == .ready && diagnosticRunner != nil
@@ -74,27 +85,68 @@ extension AppState {
     }
 
     /// Loads detected relocation candidates with measured sizes for the
-    /// suggestions dashboard. One-shot: failure leaves the previous
-    /// value (or nil) untouched and is surfaced by the dashboard as an
-    /// empty state, never as a fake zero.
+    /// suggestions dashboard. Publishes a truthful lifecycle: `measuring`
+    /// with streamed per-candidate progress while the CLI walks the
+    /// caches, then `loaded` or `failed` with a readable reason. Failure
+    /// leaves any previously measured value untouched — the dashboard
+    /// keeps showing it and surfaces the error beside it, never as a
+    /// fake zero.
     func loadPresetSizes() {
-        guard canRunAnalysis, let runner = diagnosticRunner else { return }
+        guard canRunAnalysis, let runner = diagnosticRunner else {
+            // A click that cannot run must say so, never no-op silently.
+            presetSizesTask?.cancel()
+            presetSizesTask = nil
+            presetSizesRequestID = UUID()
+            presetSizesPhase = .failed(
+                "Measurement is unavailable: the read-only diagnostic channel is not ready.")
+            return
+        }
         presetSizesTask?.cancel()
+        presetSizesTask = nil
         presetSizesRequestID = UUID()
         let requestID = presetSizesRequestID
+        presetSizesPhase = .measuring(measured: 0, total: 0, currentName: "")
         presetSizesTask = Task { [weak self] in
-            let result = await runner.run(.presetsWithSizes)
+            let result = await runner.run(.presetsWithSizes, onProgress: { [weak self] event in
+                // The runner invokes this from its pipe-reading queue;
+                // hop to the main actor before touching published state.
+                Task { @MainActor [weak self] in
+                    self?.applyPresetProgress(event, requestID: requestID)
+                }
+            })
             guard !Task.isCancelled else { return }
             await self?.finishPresetSizes(requestID: requestID, result: result)
         }
     }
 
+    /// Applies one streamed progress event only while its request is
+    /// still current and a measurement is actually running — a late
+    /// event from a superseded run is dropped, never rendered.
+    func applyPresetProgress(_ event: ProgressEvent, requestID: UUID) {
+        guard presetSizesRequestID == requestID else { return }
+        guard case .measuring = presetSizesPhase else { return }
+        let name = event.message ?? event.currentFile.map { ($0 as NSString).lastPathComponent } ?? ""
+        presetSizesPhase = .measuring(measured: Int(event.filesDone),
+                                      total: Int(event.filesTotal),
+                                      currentName: name)
+    }
+
     private func finishPresetSizes(requestID: UUID, result: DiagnosticResult) {
         guard presetSizesRequestID == requestID else { return }
-        if case let .captured(capture) = result,
-           capture.exitStatus == 0,
-           let report = try? Contract.decodePresets(capture.stdout) {
-            presetSizes = report.detected
+        switch result {
+        case let .captured(capture):
+            if capture.exitStatus == 0, let report = try? Contract.decodePresets(capture.stdout) {
+                presetSizes = report.detected
+                presetSizesPhase = .loaded
+            } else {
+                let stderr = String(decoding: capture.stderr, as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                presetSizesPhase = .failed(stderr.isEmpty
+                    ? "The measurement produced no readable answer (exit \(capture.exitStatus))."
+                    : stderr)
+            }
+        case let .unavailable(failure):
+            presetSizesPhase = .failed(describeUnavailable(failure))
         }
         presetSizesTask = nil
     }

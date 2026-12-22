@@ -201,4 +201,125 @@ final class SpaceAnalysisStateTests: XCTestCase {
             return XCTFail("without a runner nothing may start, got \(app.analysis)")
         }
     }
+
+    // MARK: - Dashboard measurement lifecycle
+
+    private static func progressEvent(done: Int64, total: Int64, name: String? = nil) -> ProgressEvent {
+        ProgressEvent(phase: "measuring", bytesDone: 0, bytesTotal: 0,
+                      filesDone: done, filesTotal: total,
+                      currentFile: nil, message: name)
+    }
+
+    func testMeasurementPublishesProgressThenLoaded() {
+        let fake = FakeDiagnosticRunner(presets: .captured(.json(Self.presetsJSON)))
+        fake.hold("presets")
+        let app = appWith(diagnostics: fake)
+
+        app.loadPresetSizes()
+        guard case let .measuring(measured, total, _) = app.presetSizesPhase,
+              measured == 0, total == 0 else {
+            return XCTFail("measurement should start measuring, got \(app.presetSizesPhase)")
+        }
+        XCTAssertTrue(pump { fake.recordedCalls.count == 1 })
+
+        // Streamed per-candidate progress updates the published phase.
+        fake.emitProgress(at: 0, Self.progressEvent(done: 1, total: 3, name: "Xcode DerivedData"))
+        XCTAssertTrue(pump {
+            if case let .measuring(m, t, n) = app.presetSizesPhase {
+                return m == 1 && t == 3 && n == "Xcode DerivedData"
+            }
+            return false
+        })
+
+        // The final answer lands: loaded, with the measured data.
+        XCTAssertTrue(fake.releaseFirst("presets", with: .captured(.json(Self.presetsJSON))))
+        XCTAssertTrue(pump { app.presetSizesPhase == .loaded })
+        XCTAssertEqual(app.presetSizes?.count, 3)
+    }
+
+    func testMeasurementFailureSurfacesReason() {
+        let fake = FakeDiagnosticRunner(presets: .unavailable(.timedOut))
+        let app = appWith(diagnostics: fake)
+
+        app.loadPresetSizes()
+        XCTAssertTrue(pump {
+            if case .failed = app.presetSizesPhase { return true }; return false
+        })
+        guard case let .failed(message) = app.presetSizesPhase else {
+            return XCTFail("expected failed, got \(app.presetSizesPhase)")
+        }
+        XCTAssertFalse(message.isEmpty)
+        XCTAssertNil(app.presetSizes)
+    }
+
+    func testMeasurementWithoutRunnerFailsTruthfully() {
+        // A click that cannot run must surface a reason, never no-op.
+        let app = AppState(runner: FakeCLIRunner(responses: [
+            "version": .success(Fixtures.data("version_v1")),
+            "status": .success(Fixtures.data("status_five_states")),
+            "disks": .success(Fixtures.data("disks_v1")),
+        ]), now: { [pinnedNow] in pinnedNow })
+        app.startIfNeeded()
+        XCTAssertFalse(app.canRunAnalysis)
+
+        app.loadPresetSizes()
+        guard case let .failed(message) = app.presetSizesPhase else {
+            return XCTFail("expected an immediate truthful failure, got \(app.presetSizesPhase)")
+        }
+        XCTAssertFalse(message.isEmpty)
+    }
+
+    func testSupersededMeasurementAnswerIsDropped() {
+        let fake = FakeDiagnosticRunner()
+        fake.hold("presets")
+        let app = appWith(diagnostics: fake)
+
+        app.loadPresetSizes()
+        XCTAssertTrue(pump { fake.recordedCalls.count == 1 })
+        app.loadPresetSizes()
+        XCTAssertTrue(pump { fake.recordedCalls.count == 2 })
+
+        // The superseded run's late answer must not land.
+        XCTAssertTrue(fake.releaseFirst("presets", with: .captured(.json(Self.presetsJSON))))
+        _ = pump(until: { false }, seconds: 0.3)
+        XCTAssertNil(app.presetSizes)
+        guard case .measuring = app.presetSizesPhase else {
+            return XCTFail("superseded answer changed the phase, got \(app.presetSizesPhase)")
+        }
+
+        // The current run's answer lands.
+        XCTAssertTrue(fake.releaseFirst("presets", with: .captured(.json(Self.presetsJSON))))
+        XCTAssertTrue(pump { app.presetSizesPhase == .loaded })
+        XCTAssertEqual(app.presetSizes?.count, 3)
+    }
+
+    func testStaleProgressEventIsDropped() {
+        let fake = FakeDiagnosticRunner()
+        fake.hold("presets")
+        let app = appWith(diagnostics: fake)
+
+        app.loadPresetSizes()
+        XCTAssertTrue(pump { fake.recordedCalls.count == 1 })
+        app.loadPresetSizes()
+        XCTAssertTrue(pump { fake.recordedCalls.count == 2 })
+
+        // Progress from the superseded request (handler 0) is dropped.
+        fake.emitProgress(at: 0, Self.progressEvent(done: 2, total: 3, name: "Stale"))
+        _ = pump(until: { false }, seconds: 0.3)
+        guard case let .measuring(measured, total, name) = app.presetSizesPhase else {
+            return XCTFail("expected measuring, got \(app.presetSizesPhase)")
+        }
+        XCTAssertEqual(measured, 0)
+        XCTAssertEqual(total, 0)
+        XCTAssertEqual(name, "")
+
+        // Progress from the current request (handler 1) applies.
+        fake.emitProgress(at: 1, Self.progressEvent(done: 1, total: 3, name: "Fresh"))
+        XCTAssertTrue(pump {
+            if case let .measuring(m, t, n) = app.presetSizesPhase {
+                return m == 1 && t == 3 && n == "Fresh"
+            }
+            return false
+        })
+    }
 }

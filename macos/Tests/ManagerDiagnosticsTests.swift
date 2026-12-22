@@ -27,6 +27,9 @@ final class FakeDiagnosticRunner: DiagnosticRunning, @unchecked Sendable {
     private var results: [String: DiagnosticResult] = [:]
     private var kindsToHold: Set<String> = []
     private var held: [HeldCall] = []
+    /// Progress handlers registered by progress-carrying calls, in call
+    /// order, so tests can stream events into a specific in-flight run.
+    private var progressHandlers: [(DiagnosticCommand, (ProgressEvent) -> Void)] = []
 
     var recordedCalls: [DiagnosticCommand] {
         lock.lock(); defer { lock.unlock() }
@@ -67,6 +70,21 @@ final class FakeDiagnosticRunner: DiagnosticRunning, @unchecked Sendable {
         return lock.withLock {
             results[kind] ?? .captured(.json(Self.fallbackHistory))
         }
+    }
+
+    /// Progress-carrying variant: records the handler, then behaves
+    /// exactly like `run(_:)` so hold/release control still applies.
+    func run(_ command: DiagnosticCommand,
+             onProgress: @escaping (ProgressEvent) -> Void) async -> DiagnosticResult {
+        lock.withLock { progressHandlers.append((command, onProgress)) }
+        return await run(command)
+    }
+
+    /// Invokes the progress handler of the `index`-th progress-carrying
+    /// call, letting a test stream events into one specific in-flight run.
+    func emitProgress(at index: Int, _ event: ProgressEvent) {
+        let handler = lock.withLock { progressHandlers[index].1 }
+        handler(event)
     }
 
     /// Resumes the oldest held run of `kind` with `result`.

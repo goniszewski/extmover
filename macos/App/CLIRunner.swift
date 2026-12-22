@@ -235,7 +235,7 @@ enum DiagnosticCommand: Equatable {
         case .historyAll:
             return ["history", "--json"]
         case .presetsWithSizes:
-            return ["presets", "--json", "--detected", "--sizes"]
+            return ["presets", "--json", "--detected", "--sizes", "--progress-json"]
         }
     }
 
@@ -330,6 +330,15 @@ struct DiagnosticRunner {
                            timeout: command.timeoutOverride)
     }
 
+    /// Progress-carrying variant: structured events parsed from the
+    /// child's stderr stream to `onProgress` as they arrive, instead of
+    /// the runner's own `onProgress` property.
+    func run(_ command: DiagnosticCommand,
+             onProgress: @escaping (ProgressEvent) -> Void) async -> DiagnosticResult {
+        await runArguments(command.arguments, refusedArgument: command.refusedSource,
+                           timeout: command.timeoutOverride, progressHandler: onProgress)
+    }
+
     /// Runs a write (mutating) command through the same bounded machinery
     /// as diagnostics: same timeout, output caps, cancellation, and
     /// owned-child termination. The allowlist is enforced by
@@ -346,7 +355,8 @@ struct DiagnosticRunner {
     /// declares a longer leash (nil keeps the runner default).
     private func runArguments(_ arguments: [String],
                               refusedArgument: String?,
-                              timeout: TimeInterval?) async -> DiagnosticResult {
+                              timeout: TimeInterval?,
+                              progressHandler: ((ProgressEvent) -> Void)? = nil) async -> DiagnosticResult {
         if let refused = refusedArgument {
             return .unavailable(.refusedSource(source: refused))
         }
@@ -357,7 +367,7 @@ struct DiagnosticRunner {
         // over through an explicit flag, because the detached worker is
         // itself never cancelled.
         let state = AtomicFlag()
-        let progressCallback = onProgress
+        let progressCallback = progressHandler ?? onProgress
         let effectiveTimeout = timeout ?? self.timeout
         let worker = Task.detached(priority: .utility) {
             await self.perform(arguments: arguments, state: state, onProgress: progressCallback,

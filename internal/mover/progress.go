@@ -7,9 +7,12 @@ import (
 
 // ProgressPhase identifies a stage of a move, restore, or undo operation.
 // Phases are emitted in order; consumers can render phase-appropriate UI.
+// PhaseMeasuring is emitted by the read-only `presets --sizes` survey,
+// which reports per-candidate progress through the same event shape.
 type ProgressPhase string
 
 const (
+	PhaseMeasuring  ProgressPhase = "measuring"
 	PhasePreflight  ProgressPhase = "preflight"
 	PhaseManifest   ProgressPhase = "manifest"
 	PhaseCopy       ProgressPhase = "copy"

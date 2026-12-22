@@ -69,6 +69,9 @@ final class AppState: ObservableObject {
     @Published var analysis: AnalysisPhase = .idle
     /// Detected relocation candidates with measured sizes (dashboard).
     @Published var presetSizes: [DetectedPreset]?
+    /// The dashboard measurement's lifecycle — drives the headline and
+    /// suggestions loading UI. See AppState+Analysis.swift.
+    @Published var presetSizesPhase: PresetSizesPhase = .idle
     /// The global journal feed (dashboard activity list), newest last as
     /// the CLI emitted it.
     @Published var activityFeed: [JournalRecord]?
@@ -630,6 +633,19 @@ final class AppState: ObservableObject {
 /// the only consumer in the app.
 protocol DiagnosticRunning {
     func run(_ command: DiagnosticCommand) async -> DiagnosticResult
+    /// Progress-carrying variant: structured events stream mid-run (the
+    /// `presets --sizes` survey reports per-candidate measurement
+    /// progress). Runners that cannot stream progress use the default,
+    /// which simply runs the command without events.
+    func run(_ command: DiagnosticCommand,
+             onProgress: @escaping (ProgressEvent) -> Void) async -> DiagnosticResult
+}
+
+extension DiagnosticRunning {
+    func run(_ command: DiagnosticCommand,
+             onProgress: @escaping (ProgressEvent) -> Void) async -> DiagnosticResult {
+        await run(command)
+    }
 }
 
 /// The production diagnostics child is the same bundled CLI the status

@@ -27,66 +27,234 @@ struct DashboardView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .onAppear {
-            state.loadPresetSizes()
+            // Auto-measure only when nothing was ever measured: a fresh
+            // survey walks multi-GB caches, so re-running it on every
+            // appearance would hammer the disk. Re-measuring is an
+            // explicit action (Measure again / Try again).
+            if state.presetSizes == nil, case .idle = state.presetSizesPhase {
+                state.loadPresetSizes()
+            }
             state.loadActivityFeed()
         }
     }
 
     // MARK: - Headline
 
+    private var headlineColor: Color {
+        switch state.presetSizesPhase {
+        case .failed: return DesignSystem.warning
+        default: return DesignSystem.accent
+        }
+    }
+
+    private var headlineSymbol: String {
+        switch state.presetSizesPhase {
+        case .measuring: return "magnifyingglass"
+        case .failed: return "exclamationmark.triangle"
+        default: return "externaldrive.badge.plus"
+        }
+    }
+
     private var headlineSection: some View {
         HStack(alignment: .center, spacing: 16) {
             ZStack {
                 Circle()
-                    .fill(DesignSystem.accentLight)
+                    .fill(headlineColor.opacity(0.12))
                     .frame(width: 64, height: 64)
-                Image(systemName: "externaldrive.badge.plus")
+                Image(systemName: headlineSymbol)
                     .font(.system(size: 28))
-                    .foregroundStyle(DesignSystem.accent)
+                    .foregroundStyle(headlineColor)
             }
             VStack(alignment: .leading, spacing: 4) {
-                if let bytes = state.potentialFreeBytes {
-                    Text("You could free \(DiskCard.bytes(bytes))")
-                        .font(DesignSystem.display(24))
-                    Text("in known safe-to-relocate locations detected on this Mac")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("Relocation candidates not measured yet")
-                        .font(DesignSystem.display(18))
-                    Text("Measure detected presets to see what moving them would free.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button("Measure now") { state.loadPresetSizes() }
-                        .controlSize(.small)
-                }
+                headlineContent
             }
             Spacer()
         }
         .padding(16)
-        .extTintedCard(color: DesignSystem.accent)
+        .extTintedCard(color: headlineColor)
+    }
+
+    @ViewBuilder
+    private var headlineContent: some View {
+        switch state.presetSizesPhase {
+        case let .measuring(measured, total, currentName):
+            Text("Measuring relocation candidates…")
+                .font(DesignSystem.display(18))
+            if total > 0 {
+                ProgressView(value: Double(measured), total: Double(total))
+                    .progressViewStyle(.linear)
+                    .tint(DesignSystem.accent)
+                    .frame(width: 260)
+                Text(progressCaption(measured: measured, total: total, currentName: currentName))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Scanning this Mac for known caches and data…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        case let .failed(message):
+            Text("Measurement didn't finish")
+                .font(DesignSystem.display(18))
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(3)
+                .frame(maxWidth: 420, alignment: .leading)
+            Button("Try again") { state.loadPresetSizes() }
+                .controlSize(.small)
+        case .idle, .loaded:
+            if let bytes = state.potentialFreeBytes {
+                Text("You could free \(DiskCard.bytes(bytes))")
+                    .font(DesignSystem.display(24))
+                Text("in known safe-to-relocate locations detected on this Mac")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if state.presetSizesPhase == .loaded {
+                Text("No reclaimable space measured")
+                    .font(DesignSystem.display(18))
+                Text("No known safe-to-relocate data with measurable size was found on this Mac.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Measure again") { state.loadPresetSizes() }
+                    .controlSize(.small)
+            } else {
+                Text("Relocation candidates not measured yet")
+                    .font(DesignSystem.display(18))
+                Text("Measure detected presets to see what moving them would free.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Measure now") { state.loadPresetSizes() }
+                    .controlSize(.small)
+            }
+        }
+    }
+
+    /// Candidate-granularity progress caption: the only honest
+    /// percentage here — a candidate's byte total is unknown until its
+    /// walk finishes, so the fraction counts measured candidates.
+    private func progressCaption(measured: Int, total: Int, currentName: String) -> String {
+        let percent = Int((Double(measured) / Double(total) * 100).rounded())
+        var caption = "\(measured) of \(total) measured (\(percent)%)"
+        if !currentName.isEmpty {
+            caption += " — \(currentName)"
+        }
+        return caption
     }
 
     // MARK: - Suggestions
 
+    private var suggestionsMetadata: String? {
+        switch state.presetSizesPhase {
+        case let .measuring(measured, total, _):
+            guard state.presetSizes != nil else { return nil }
+            return total > 0 ? "re-measuring \(measured)/\(total)" : "re-measuring…"
+        case .failed:
+            return state.presetSizes == nil ? nil : "last measurement failed"
+        case .idle, .loaded:
+            return state.suggestions.isEmpty ? nil : "\(state.suggestions.count) detected"
+        }
+    }
+
     private var suggestionsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            SectionHeader(
-                title: "Suggestions",
-                metadata: state.suggestions.isEmpty ? nil : "\(state.suggestions.count) detected"
-            )
-            if state.suggestions.isEmpty {
-                Text(state.presetSizes == nil
-                     ? "Loading detected relocation candidates…"
-                     : "No known relocation candidates detected on this Mac.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(state.suggestions) { suggestion in
-                    suggestionRow(suggestion)
+            SectionHeader(title: "Suggestions", metadata: suggestionsMetadata)
+            switch state.presetSizesPhase {
+            case let .measuring(measured, total, _):
+                if state.presetSizes == nil {
+                    measuringPlaceholder(measured: measured, total: total)
+                } else {
+                    suggestionRows
+                }
+            case let .failed(message):
+                if state.presetSizes == nil {
+                    failurePlaceholder(message)
+                } else {
+                    suggestionRows
+                }
+            case .idle, .loaded:
+                if state.suggestions.isEmpty {
+                    Text(state.presetSizes == nil
+                         ? "Not measured yet — use Measure now above."
+                         : "No known relocation candidates detected on this Mac.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    suggestionRows
                 }
             }
         }
+    }
+
+    private var suggestionRows: some View {
+        ForEach(state.suggestions) { suggestion in
+            suggestionRow(suggestion)
+        }
+    }
+
+    /// Skeleton placeholder rows while the first measurement runs:
+    /// the area never sits blank and never implies fresh data.
+    private func measuringPlaceholder(measured: Int, total: Int) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(total > 0
+                     ? "Measuring candidates — \(measured) of \(total) done…"
+                     : "Scanning this Mac for known relocation candidates…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(0..<3, id: \.self) { _ in
+                skeletonRow
+            }
+        }
+    }
+
+    private var skeletonRow: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "folder.circle")
+                .frame(width: 20)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Relocation candidate placeholder")
+                    .font(.subheadline)
+                    .lineLimit(1)
+                Text("/Users/placeholder/Library/Caches")
+                    .font(.caption2)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Text("00.0 GB")
+                .font(.caption)
+        }
+        .padding(10)
+        .extCard()
+        .redacted(reason: .placeholder)
+    }
+
+    private func failurePlaceholder(_ message: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle")
+                .foregroundStyle(DesignSystem.warning)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Measurement failed")
+                    .font(.subheadline)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+            }
+            Spacer()
+            Button("Retry") { state.loadPresetSizes() }
+                .controlSize(.small)
+        }
+        .padding(10)
+        .extTintedCard(color: DesignSystem.warning)
     }
 
     private func suggestionRow(_ suggestion: AppState.SpaceSuggestion) -> some View {

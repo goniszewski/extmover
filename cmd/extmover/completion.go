@@ -67,7 +67,7 @@ _extmover_completion() {
             COMPREPLY=( $(compgen -W "--json" -- "$cur") )
             ;;
         presets)
-            COMPREPLY=( $(compgen -W "--json --detected --sizes" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--json --detected --sizes --progress-json" -- "$cur") )
             ;;
         analyze)
             COMPREPLY=( $(compgen -W "--json --depth --max-nodes" -- "$cur") )
@@ -140,7 +140,7 @@ _extmover() {
             _arguments '--plan[read-only preview]' '--json[JSON output]'
             ;;
         presets)
-            _arguments '--json[JSON output]' '--detected[only detected presets]' '--sizes[measure detected sizes]'
+            _arguments '--json[JSON output]' '--detected[only detected presets]' '--sizes[measure detected sizes]' '--progress-json[NDJSON progress events to stderr]'
             ;;
         analyze)
             _arguments '--json[JSON output]' '--depth[levels to record]:levels:' '--max-nodes[node cap]:nodes:'
@@ -200,6 +200,7 @@ complete -c extmover -n "__fish_seen_subcommand_from restore" -l keep -d "Keep e
 complete -c extmover -n "__fish_seen_subcommand_from repair" -l plan -d "Read-only preview"
 complete -c extmover -n "__fish_seen_subcommand_from presets" -l detected -d "Only detected presets"
 complete -c extmover -n "__fish_seen_subcommand_from presets" -l sizes -d "Measure detected sizes"
+complete -c extmover -n "__fish_seen_subcommand_from presets" -l progress-json -d "NDJSON progress events to stderr"
 complete -c extmover -n "__fish_seen_subcommand_from analyze" -l depth -d "Levels to record" -r
 complete -c extmover -n "__fish_seen_subcommand_from analyze" -l max-nodes -d "Node cap" -r
 complete -c extmover -n "__fish_seen_subcommand_from monitor" -l watch -d "Watch continuously"

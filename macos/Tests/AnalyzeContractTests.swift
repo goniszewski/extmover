@@ -123,7 +123,7 @@ final class AnalyzeContractTests: XCTestCase {
         XCTAssertEqual(DiagnosticCommand.historyAll.arguments, ["history", "--json"])
         XCTAssertNil(DiagnosticCommand.historyAll.refusedSource)
         XCTAssertEqual(DiagnosticCommand.presetsWithSizes.arguments,
-                       ["presets", "--json", "--detected", "--sizes"])
+                       ["presets", "--json", "--detected", "--sizes", "--progress-json"])
         XCTAssertNil(DiagnosticCommand.presetsWithSizes.refusedSource)
     }
 
