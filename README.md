@@ -29,17 +29,20 @@ The screenshots use synthetic demo data (fictional user `demo`, disk "Samsung T7
 
 ## Quick start
 
-### CLI
+### Download (prebuilt)
 
-**Requirements:** macOS, Go 1.22+
+Grab the artifacts from the [latest release](https://github.com/goniszewski/extmover/releases/latest) — no Xcode or Go needed:
 
 ```sh
-git clone https://github.com/goniszewski/extmover.git
-cd extmover
-make build      # → bin/extmover
-make install    # → ~/bin/extmover
-extmover        # launches the TUI
+# CLI (universal binary: Apple Silicon + Intel)
+curl -LO https://github.com/goniszewski/extmover/releases/latest/download/extmover
+curl -LO https://github.com/goniszewski/extmover/releases/latest/download/SHA256SUMS
+grep ' extmover$' SHA256SUMS | shasum -a 256 -c -   # verify just the CLI
+install -m 755 extmover ~/bin/extmover
+extmover                                          # launches the TUI
 ```
+
+**App**: the native macOS app (menu-bar popover + Manager window: Home dashboard with reclaim suggestions and Quick move, Links browser, Transfer, Space treemap). Download `Extmover-<version>.dmg` from the same release, open it, and drag Extmover to Applications. It is ad-hoc signed (no Apple Developer account): a downloaded copy prompts once — **right-click → Open** accepts it. Tip: downloading all release assets into one folder lets plain `shasum -a 256 -c SHA256SUMS` verify everything at once.
 
 Optional Finder integration (right-click any folder → *Move to External*):
 
@@ -48,17 +51,26 @@ extmover service install
 killall Finder
 ```
 
-### Native macOS app
+### Build from source
 
-A SwiftUI + AppKit app (menu-bar popover + Manager window) that bundles the CLI: a Home dashboard with measured reclaim suggestions and one-click Quick move, a Links browser with Verify/Restore/Repair, Transfer, and a Space treemap analyzer.
+**Requirements:** macOS, Go 1.22+ (CLI) · Xcode (app)
 
 ```sh
-make -C macos build        # dev build → macos/build/DerivedData/.../Extmover.app
-make -C macos dmg          # shippable self-signed DMG → dist/Extmover-<version>.dmg
+git clone https://github.com/goniszewski/extmover.git
+cd extmover
+make build      # → bin/extmover
+make install    # → ~/bin/extmover
+```
+
+App (dev build + shippable DMG):
+
+```sh
+make -C macos build        # → macos/build/DerivedData/.../Extmover.app
+make -C macos dmg          # → dist/Extmover-<version>.dmg (ad-hoc signed)
 open macos/build/DerivedData/Build/Products/Debug/Extmover.app
 ```
 
-Requires Xcode (ad-hoc signing, local build only). The DMG is ad-hoc signed (no Apple Developer account): a locally created image opens directly; a downloaded copy prompts once — right-click → Open. Details: [macos/README.md](macos/README.md).
+Details: [macos/README.md](macos/README.md).
 
 ## What it does
 
