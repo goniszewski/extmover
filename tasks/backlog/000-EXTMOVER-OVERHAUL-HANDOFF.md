@@ -1,7 +1,10 @@
 # ExtMover Overhaul — Persistent Backlog
 
-Last updated: 2026-12-21 (revision 3 — P3 backlog cleared: FSEvents,
-SwiftUI GUI, preset sizes, parallel apply, TM caching, auto-resolution)
+Last updated: 2026-12-22 (revision 4 — task-board cleanup: stale backlog
+tasks 001-004 verified as already implemented and moved to done/; only
+005-swiftbar-plugin remains in backlog/. Revision 3 — P3 backlog cleared:
+FSEvents, SwiftUI GUI, preset sizes, parallel apply, TM caching,
+auto-resolution)
 Session: P0+P1 complete, P2 release engineering substantially complete
 
 ## Completed This Session
