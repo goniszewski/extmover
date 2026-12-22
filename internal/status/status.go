@@ -208,7 +208,16 @@ func Evaluate(e *registry.Entry, vols []disks.Volume) Entry {
 		}
 	}
 
-	m.RestoreSafe = m.SourceKind == "symlink" && extReachable
+	// Restore replaces the link and (without --keep) deletes the external
+	// copy, so it is only safe when the link is still exactly the one the
+	// move left behind: cleaned target text equal to the recorded external
+	// path — the same strict predicate the engine's Restore enforces (and
+	// commitUndo re-validates). A link that merely resolves to the recorded
+	// copy, or points anywhere else, is a conflict: repair re-points it
+	// first, then restore becomes safe. The gate and the engine must never
+	// disagree about what may run.
+	m.RestoreSafe = m.SourceKind == "symlink" && extReachable &&
+		filepath.Clean(m.ReadTarget) == filepath.Clean(e.ExternalPath)
 	m.RepairSafe = (m.SourceKind == "missing" || m.SourceKind == "symlink") && (extReachable || m.DiskMounted)
 	marker := e.Source + mover.MoveBackupSuffix
 	if info, err := os.Lstat(marker); !os.IsNotExist(err) {
