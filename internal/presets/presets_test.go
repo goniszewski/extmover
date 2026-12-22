@@ -191,3 +191,77 @@ func TestNativeConfigPresetsHaveHints(t *testing.T) {
 		}
 	}
 }
+
+// TestDetectSkipsSymlinkedPaths pins the suggestions-dashboard contract:
+// a preset path that is a symlink holds no local data to reclaim (ExtMover's
+// own move leaves exactly such a link), so it must not be offered as a
+// relocation candidate or measured as ~0 bytes.
+func TestDetectSkipsSymlinkedPaths(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	// A real npm cache and a symlinked Homebrew cache (the post-move state).
+	npmDir := filepath.Join(home, ".npm")
+	if err := os.MkdirAll(npmDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realBrew := filepath.Join(home, "real-brew-cache")
+	if err := os.MkdirAll(realBrew, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	brewLink := filepath.Join(home, "Library/Caches/Homebrew")
+	if err := os.MkdirAll(filepath.Dir(brewLink), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realBrew, brewLink); err != nil {
+		t.Fatal(err)
+	}
+
+	detected := Detect()
+	found := make(map[string]string)
+	for _, d := range detected {
+		found[d.ID] = d.FoundPath
+	}
+	if _, ok := found["npm-cache"]; !ok {
+		t.Error("npm-cache (real directory) should be detected")
+	}
+	if path, ok := found["homebrew-cache"]; ok {
+		t.Errorf("homebrew-cache is a symlink and must not be detected, got path %q", path)
+	}
+}
+
+// TestDetectSymlinkedFirstPathFallsThrough to the preset's remaining paths:
+// a symlinked first candidate must not hide a real second candidate.
+func TestDetectSymlinkedFirstPathFallsThrough(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	// lm-studio-models has two candidate paths; make the first a symlink
+	// and the second a real directory.
+	firstPath := filepath.Join(home, ".lmstudio/models")
+	realDir := filepath.Join(home, "elsewhere/models")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(firstPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realDir, firstPath); err != nil {
+		t.Fatal(err)
+	}
+	secondPath := filepath.Join(home, ".cache/lm-studio/models")
+	if err := os.MkdirAll(secondPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	detected := Detect()
+	for _, d := range detected {
+		if d.ID == "lm-studio-models" {
+			if d.FoundPath != secondPath {
+				t.Errorf("FoundPath = %q, want the real second path %q", d.FoundPath, secondPath)
+			}
+			return
+		}
+	}
+	t.Error("lm-studio-models should be detected via its real second path")
+}

@@ -24,6 +24,11 @@ var (
 	ErrExternalMissing = errors.New("external copy not found")
 	ErrAlreadySymlink  = errors.New("source is already a symlink")
 	ErrUnsafeSource    = errors.New("source path holds a real file or directory, refusing to replace it with a symlink")
+	// ErrLinkRetargeted marks a source symlink that no longer points at
+	// the recorded external copy. Restore (like Undo) refuses in this
+	// state: proceeding would destroy the foreign link and delete the
+	// recorded external copy the managed link no longer references.
+	ErrLinkRetargeted = errors.New("source symlink no longer points at the recorded external copy")
 )
 
 // Temp-name conventions of the swap files Repair and Restore stage beside
@@ -348,6 +353,27 @@ func devOf(fi os.FileInfo) (uint64, bool) {
 	return uint64(st.Dev), true
 }
 
+// requireRecordedLinkTarget verifies the symlink at src still points at
+// the recorded external path, the same strict predicate commitUndo
+// re-validates under the registry lock (cleaned target text must equal the
+// recorded external path). Restore calls it before any write and again
+// after the minutes-long copy, immediately before the symlink is removed:
+// a target that changed in between (or a real file swapped in for the
+// link) refuses here, discarding only the staging copy. A link that merely
+// *resolves* to the recorded copy (relative text, symlink chain) is
+// refused too — fail closed; `repair` re-points it at the recorded path
+// first, after which restore proceeds.
+func requireRecordedLinkTarget(src, externalPath string) error {
+	target, err := os.Readlink(src)
+	if err != nil {
+		return fmt.Errorf("%w: cannot read link at %s: %v", ErrLinkRetargeted, src, err)
+	}
+	if filepath.Clean(target) != filepath.Clean(externalPath) {
+		return fmt.Errorf("%w: %s points at %s, expected %s", ErrLinkRetargeted, src, target, externalPath)
+	}
+	return nil
+}
+
 func Restore(opts RestoreOptions) error {
 	ctx := ctxOrBackground(opts.Context)
 	progress := &progressEmitter{structured: opts.ProgressCallback, raw: opts.ProgressFn}
@@ -361,8 +387,18 @@ func Restore(opts RestoreOptions) error {
 	}
 
 	src := e.Source
-	if _, err := os.Lstat(src + MoveBackupSuffix); !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("pending move recovery at %q; inspect its original before restoring", src+MoveBackupSuffix)
+	// Any staging marker at the entry's paths means another operation is
+	// in flight or crashed; restoring now would merge into or remove its
+	// state. This extends the pending-move check to restore's own staging
+	// path and undo's, mirroring the markers PlanUndo refuses on. The
+	// pending-move marker keeps its specific recovery message.
+	for _, marker := range operationMarkers(e) {
+		if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
+			if marker == src+MoveBackupSuffix {
+				return fmt.Errorf("pending move recovery at %q; inspect its original before restoring", marker)
+			}
+			return fmt.Errorf("operation marker at %q; another move, restore, or undo may be in progress or crashed — inspect it before restoring", marker)
+		}
 	}
 
 	fi, err := os.Lstat(src)
@@ -371,6 +407,15 @@ func Restore(opts RestoreOptions) error {
 	}
 	if fi.Mode()&os.ModeSymlink == 0 {
 		return fmt.Errorf("%s is not a symlink", src)
+	}
+	// The link must still be the one the move left behind, aimed at the
+	// recorded external copy. A retargeted link is a conflict, not a
+	// restore candidate: restoring would destroy the foreign link,
+	// install data copied from the recorded external path, and delete
+	// that external copy even though the managed link no longer points
+	// there. Nothing is written on refusal.
+	if err := requireRecordedLinkTarget(src, e.ExternalPath); err != nil {
+		return err
 	}
 
 	if _, err := os.Stat(e.ExternalPath); err != nil {
@@ -435,6 +480,16 @@ func Restore(opts RestoreOptions) error {
 	if diffs := compareManifests(extManifest, tmpManifest); len(diffs) > 0 {
 		os.RemoveAll(tmp)
 		return newFidelityError("restore", tmp, diffs)
+	}
+
+	// Re-validate the link after the copy: a retarget (or a real file
+	// swapped in for the link) while the copy ran must refuse here,
+	// leaving the foreign state and the external copy untouched and
+	// discarding only the staging copy. This is the last check before
+	// the destructive steps, which follow it with no intervening waits.
+	if err := requireRecordedLinkTarget(src, e.ExternalPath); err != nil {
+		os.RemoveAll(tmp)
+		return err
 	}
 
 	if err := os.Remove(src); err != nil {

@@ -47,7 +47,7 @@ Replaces the one-shot `move-and-symlink.zsh` pattern with full tracking: every m
 
 - **Real-time monitoring** — FSEvents-backed conflict detection (`internal/fsevents`, optional cgo wrapper with polling fallback; see ADR-0011) reports symlink replacements within milliseconds, and `/Volumes` watching makes mount/unmount changes instant
 - **Disk space analyzer** — `extmover analyze <path> --json` returns a structured, size-annotated directory tree (symlinks never followed, sizes exact even when depth-limited); the Manager window's Space tab renders it as an interactive treemap with drill-down, preset "safe to move" badges, and one-click Move pre-fill
-- **Suggestions dashboard** — the Manager window's Home tab shows measurable reclaim potential (`presets --detected --sizes`), ranked suggestions with Review buttons, the journal activity feed, and disk health
+- **Suggestions dashboard** — the Manager window's Home tab shows measurable reclaim potential (`presets --detected --sizes`), ranked suggestions with Review buttons, the journal activity feed, and disk health. Detection skips preset paths that are symlinks: a symlinked path holds no local data to reclaim (ExtMover's own move leaves exactly such a link), so already-relocated items drop out of the suggestions instead of being measured as ~0 bytes. After a successful move, restore, or undo the app re-measures the dashboard automatically when sizes are on display
 
 ### Automation & Release (P2)
 
@@ -130,25 +130,26 @@ extmover
 ```bash
 extmover list [--json]                  # list tracked entries
 extmover status [--json]                # live state of every entry (always exits 0)
-extmover move <src> [--to <disk>] [--dry-run] [--json]
+extmover move <src> [--to <disk>] [--dry-run] [--json] [--progress-json]
                                         # plan (--dry-run) or perform a move
 extmover plan <root>... [--to <disk>] [--json]
                                         # reclaimable-space planner: what could
                                         # be moved out of the chosen folders
                                         # (strictly read-only)
-extmover undo [--dry-run|--apply] [--json]
+extmover undo [--dry-run|--apply] [--json] [--progress-json]
                                         # reverse the most recent move
 extmover verify <src> [--baseline] [--json]
                                         # compare the external copy with its SHA-256 manifest
 extmover history [<src>] [--json]       # lifecycle journal, optionally filtered to one source
-extmover restore <src> [--keep]         # restore in place
+extmover restore <src> [--keep] [--json] [--progress-json]
+                                        # restore in place
 extmover repair [--plan] [<src>] [--json]
                                         # repair center: --plan is the read-only
                                         # plan; without it, relink one source
                                         # after a fresh preflight
 extmover import [<root>...]             # scan roots for unregistered symlinks
 extmover disks [--json]                 # list mounted externals
-extmover presets [--json] [--detected] [--sizes]
+extmover presets [--json] [--detected] [--sizes] [--progress-json]
                                         # list safe-to-relocate locations;
                                         # --sizes measures their disk usage
 extmover analyze <path> [--json] [--depth N] [--max-nodes N]
@@ -172,6 +173,14 @@ either the external disk's displayed name or its volume UUID:
 extmover move --to mac_mini_ext ~/large-directory
 extmover move ~/large-directory --to FD417272-B91F-4A56-9AA8-39F5BB8CC871
 ```
+
+### Structured progress (`--progress-json`)
+
+`move`, `restore`, `undo`, and `presets --sizes` accept `--progress-json`,
+which emits one NDJSON `ProgressEvent` per line on **stderr** (phase, byte
+and file counts, current file, message) while the final JSON envelope stays
+alone on stdout. This is the stream the macOS app's write seam consumes to
+drive its live progress UI; without the flag stderr carries only warnings.
 
 ### JSON output contract
 
@@ -395,6 +404,8 @@ moved before manifests were kept restore and undo exactly as before, behind
 a single warning.
 
 `restore` copies the external copy back via `rsync -aH --extended-attributes` (directories) or `ditto` (files), verifies it against a manifest of the external original before removing the symlink, swaps the symlink for the restored copy, and (unless `--keep`) removes the external copy. Before anything is written it also compares the external copy against the manifest persisted at move time and refuses on drift — inspect it with `extmover verify <src>`, or, if the current external state is correct, accept it as the new baseline with `extmover verify <src> --baseline` and restore again. A failed verification leaves the symlink and the external copy untouched.
+
+Restore also refuses — before any write, and again after the copy, immediately before the symlink is removed — when the source is no longer exactly the symlink the move left behind: a link retargeted at a foreign path, a real file swapped in during the copy, or any operation marker (`<source>.pre-symlink-backup`, `<source>.restore-tmp`, `<source>.undo-tmp`) at the entry's paths. Proceeding in those states would destroy the foreign link and delete the recorded external copy it no longer references. A retargeted link is a conflict, not a restore candidate: run `extmover repair <src>` to re-point it at the recorded external path first, then restore. The status read model agrees — such entries report `restore_safe: false`, so the TUI and the app disable Restore for exactly the entries the CLI would refuse.
 
 Verification limits: extended attributes are compared on macOS only; xattrs on symlinks, ACLs, BSD file flags, and modification times are not verified; the system-managed attributes `com.apple.provenance` and `com.apple.decmpfs` are excluded from comparison; device/FIFO/socket entries are refused at verification if the copy cannot reproduce them.
 

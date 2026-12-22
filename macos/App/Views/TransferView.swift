@@ -2,11 +2,18 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Transfer view: drag-and-drop drop zone for relocating files/folders to
-/// an external disk, with direction/mode pickers and a transfer queue.
+/// an external disk, or restoring tracked items back to this Mac.
 /// Mirrors the rival pattern from the research notes (Gap 1, Gap 5).
 ///
 /// Drop zone → pickers → queue with per-item progress.
 /// Every drop requires explicit confirmation before the runner is invoked.
+///
+/// The operations offered here are exactly the ones the CLI implements —
+/// no more: `move` (copy, verify, replace with a symlink) to a drive, and
+/// `restore` (copy back, verify, replace the symlink) to this Mac, with
+/// the CLI's `--keep` variant. Modes the CLI does not implement (a plain
+/// move without a link, a copy that leaves the original in place and
+/// tracked) are deliberately not offered; see docs/adr/0014.
 struct TransferView: View {
     @ObservedObject var state: AppState
 
@@ -14,7 +21,9 @@ struct TransferView: View {
     @State private var droppedPaths: [String] = []
     @State private var selectedDiskUUID: String = ""
     @State private var direction: TransferDirection = .toDrive
-    @State private var mode: TransferMode = .moveAndLink
+    /// Maps to the CLI's `restore --keep`: the external copy survives the
+    /// restore. The registry entry is removed either way.
+    @State private var keepExternalCopy = false
     @State private var showConfirmation = false
     @State private var showFileImporter = false
 
@@ -33,7 +42,7 @@ struct TransferView: View {
                 Text("Transfer")
                     .font(.title2).fontWeight(.semibold)
                 Spacer()
-                if let disk = selectedDisk {
+                if direction == .toDrive, let disk = selectedDisk {
                     MonoText("\(disk.name) · \(DiskCard.bytes(disk.freeBytes)) free",
                              size: MonoSize.caption, color: .secondary)
                 }
@@ -45,8 +54,8 @@ struct TransferView: View {
             // Pickers row
             pickersRow
 
-            // Mode selector
-            modeSelector
+            // Direction-specific options
+            directionOptions
 
             // Queue (Gap 5 — simplified: shows dropped items awaiting confirmation)
             if !droppedPaths.isEmpty {
@@ -84,7 +93,7 @@ struct TransferView: View {
                 paths: droppedPaths,
                 diskUUID: selectedDiskUUID,
                 direction: direction,
-                mode: mode
+                keepExternalCopy: keepExternalCopy
             ) {
                 droppedPaths.removeAll()
                 showConfirmation = false
@@ -122,6 +131,16 @@ struct TransferView: View {
             .foregroundStyle(isDropTargeted ? DesignSystem.accent : Color.secondary)
     }
 
+    /// Truthful per-direction description of what confirming will do.
+    private var dropZoneDescription: String {
+        switch direction {
+        case .toDrive:
+            return "Each item is copied to the external disk and every byte verified before anything changes here. A symlink is left at the original path."
+        case .toMac:
+            return "Each item must be a tracked move: its original path is the symlink ExtMover left. The external copy is copied back and verified before the symlink is replaced by the real data."
+        }
+    }
+
     private var dropZone: some View {
         VStack(spacing: 12) {
             dropZoneIcon
@@ -129,7 +148,7 @@ struct TransferView: View {
             Text(isDropTargeted ? "Drop to add" : "Drop files or folders here")
                 .font(.headline)
 
-            Text("Each item is copied to the external disk and every byte verified before anything changes here. A symlink is left at the original path.")
+            Text(dropZoneDescription)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -186,38 +205,51 @@ struct TransferView: View {
                 droppedPaths.removeAll()
             }
 
-            // Disk picker
-            Picker("Disk", selection: $selectedDiskUUID) {
-                Text("Select disk…").tag("")
-                ForEach(disks, id: \.uuid) { disk in
-                    Text("\(disk.name)  ·  \(DiskCard.bytes(disk.freeBytes)) free")
-                        .tag(disk.uuid)
+            // Disk picker — only meaningful when moving TO a drive; a
+            // restore returns each item to its own recorded original
+            // location, so no destination disk is chosen.
+            if direction == .toDrive {
+                Picker("Disk", selection: $selectedDiskUUID) {
+                    Text("Select disk…").tag("")
+                    ForEach(disks, id: \.uuid) { disk in
+                        Text("\(disk.name)  ·  \(DiskCard.bytes(disk.freeBytes)) free")
+                            .tag(disk.uuid)
+                    }
                 }
+                .pickerStyle(.menu)
+                .controlSize(.small)
+                .disabled(disks.isEmpty)
             }
-            .pickerStyle(.menu)
-            .controlSize(.small)
-            .disabled(disks.isEmpty)
 
             Spacer()
         }
     }
 
-    // MARK: - Mode selector
+    // MARK: - Direction options
 
-    private var modeSelector: some View {
+    /// The only knobs the CLI actually implements for each direction,
+    /// with copy that matches what the runner will execute.
+    private var directionOptions: some View {
         HStack(spacing: 12) {
-            Picker("Mode", selection: $mode) {
-                ForEach(TransferMode.allCases) { m in
-                    Text(m.label).tag(m)
-                }
+            switch direction {
+            case .toDrive:
+                Image(systemName: "link")
+                    .foregroundStyle(.secondary)
+                Text("Move and leave a link — apps and tools still find the item where it was. Needs the drive plugged in.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            case .toMac:
+                Toggle("Keep the external copy afterwards", isOn: $keepExternalCopy)
+                    .controlSize(.small)
+                    .help("Maps to restore --keep. The item leaves the registry either way.")
+                Text(keepExternalCopy
+                     ? "Copies the item back and keeps the external copy. The item leaves the registry either way."
+                     : "Copies the item back, then removes the external copy and the registry entry.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
-            .pickerStyle(.segmented)
-            .controlSize(.small)
-
-            Text(mode.description)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
 
             Spacer()
         }
@@ -252,6 +284,7 @@ struct TransferView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Remove from queue")
+                    .accessibilityLabel("Remove \((path as NSString).lastPathComponent) from queue")
                 }
                 .padding(.vertical, 4)
             }
@@ -265,12 +298,19 @@ struct TransferView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(selectedDiskUUID.isEmpty || droppedPaths.isEmpty || !state.canRunWrites)
+                .disabled(!canReview)
             }
             .padding(.top, 4)
         }
         .padding(12)
         .background(.quinary, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    /// A drive transfer needs a chosen disk; a restore targets each
+    /// item's own recorded original location, so no disk is required.
+    private var canReview: Bool {
+        guard state.canRunWrites, !droppedPaths.isEmpty else { return false }
+        return direction == .toMac || !selectedDiskUUID.isEmpty
     }
 
     private func iconForPath(_ path: String) -> String {
@@ -299,44 +339,18 @@ enum TransferDirection: String, CaseIterable, Identifiable {
     }
 }
 
-enum TransferMode: String, CaseIterable, Identifiable {
-    case moveAndLink
-    case move
-    case copy
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .moveAndLink: return "Move and leave a link"
-        case .move: return "Move"
-        case .copy: return "Copy"
-        }
-    }
-
-    var description: String {
-        switch self {
-        case .moveAndLink:
-            return "Apps and tools still find it where it was. Needs the drive plugged in."
-        case .move:
-            return "Relocates the item without leaving a symlink. The original path will be empty."
-        case .copy:
-            return "Copies the item to the external disk. The original stays in place."
-        }
-    }
-}
-
 // MARK: - Confirmation sheet
 
 /// Confirmation sheet shown before any transfer executes. Lists every
-/// queued item, the destination, and the mode. The runner is invoked only
-/// after explicit confirmation.
+/// queued item, the destination, and exactly what will happen. The runner
+/// is invoked only after explicit confirmation, and only with operations
+/// the CLI implements.
 struct TransferConfirmationSheet: View {
     @ObservedObject var state: AppState
     let paths: [String]
     let diskUUID: String
     let direction: TransferDirection
-    let mode: TransferMode
+    let keepExternalCopy: Bool
     let onDone: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -357,21 +371,26 @@ struct TransferConfirmationSheet: View {
                 Text(direction.label)
                     .foregroundStyle(.secondary)
 
-                if let disk {
-                    Label("Destination", systemImage: "externaldrive")
+                switch direction {
+                case .toDrive:
+                    if let disk {
+                        Label("Destination", systemImage: "externaldrive")
+                            .font(.headline)
+                        MonoText("\(disk.name) → \(disk.mountPoint)/extmover/",
+                                 size: MonoSize.caption, color: .secondary)
+                            .textSelection(.enabled)
+                    }
+                case .toMac:
+                    Label("Destination", systemImage: "arrow.uturn.left.circle")
                         .font(.headline)
-                    MonoText("\(disk.name) → \(disk.mountPoint)/extmover/",
-                             size: MonoSize.caption, color: .secondary)
-                        .textSelection(.enabled)
+                    Text("Each item's original location on this Mac (the path its symlink sits at)")
+                        .foregroundStyle(.secondary)
                 }
 
-                Label("Mode", systemImage: "link")
+                Label("Operation", systemImage: direction == .toDrive ? "link" : "arrow.uturn.left")
                     .font(.headline)
-                Text(mode.label)
+                Text(operationSummary)
                     .foregroundStyle(.secondary)
-                Text(mode.description)
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
             }
 
             Divider()
@@ -395,9 +414,9 @@ struct TransferConfirmationSheet: View {
                 .frame(maxHeight: 200)
             }
 
-            // Warning
+            // Warning — direction-aware, matching what will actually run.
             Label {
-                Text("Each item will be copied, verified against a SHA-256 manifest, then replaced by a symlink. This is not a backup — ensure the external disk is backed up independently.")
+                Text(warningText)
             } icon: {
                 Image(systemName: "exclamationmark.triangle.fill")
             }
@@ -425,20 +444,53 @@ struct TransferConfirmationSheet: View {
         .frame(minWidth: 480)
     }
 
+    /// Exactly what the runner will execute, in the CLI's own terms.
+    private var operationSummary: String {
+        switch direction {
+        case .toDrive:
+            return "Move and leave a link: copy to the external disk, verify against a SHA-256 manifest, then replace the original with a symlink."
+        case .toMac:
+            return keepExternalCopy
+                ? "Restore and keep the external copy (restore --keep): copy back, verify, replace the symlink with the real data. The registry entry is removed."
+                : "Restore: copy back, verify, replace the symlink with the real data, then remove the external copy and the registry entry."
+        }
+    }
+
+    private var warningText: String {
+        let batch = paths.count > 1
+            ? " Items run one at a time; if one fails, the rest are not started."
+            : ""
+        switch direction {
+        case .toDrive:
+            return "Each item will be copied, verified against a SHA-256 manifest, then replaced by a symlink. This is not a backup — ensure the external disk is backed up independently.\(batch)"
+        case .toMac:
+            return "Only tracked moves can be restored: each path must be the symlink ExtMover left at the item's original location. Items that are not tracked are refused by the CLI.\(batch)"
+        }
+    }
+
     private func startTransfer() {
-        // Execute transfers sequentially through the existing write seam.
-        // Each path is confirmed individually by this sheet.
-        for path in paths {
-            switch (direction, mode) {
-            case (.toDrive, .moveAndLink), (.toDrive, .move):
-                state.runMove(source: path, diskUUID: diskUUID)
-            case (.toMac, _):
-                state.runRestore(source: path, keepCopy: mode == .copy)
-            case (.toDrive, .copy):
-                // Copy mode: move with keep semantics is not directly
-                // supported by the CLI; fall back to move-and-link.
-                state.runMove(source: path, diskUUID: diskUUID)
+        // Execute the confirmed items strictly ONE AT A TIME, chained off
+        // each item's settlement. The write seam cancels any in-flight
+        // operation when a new one starts (only one write runs at a time),
+        // so a naive for-loop would silently cancel every item but the
+        // last — a confirmed item must never no-op. The chain stops at the
+        // first failure: the failure dialog stays up and the remaining
+        // items are never started, which the sheet's copy announces.
+        var remaining = paths
+        func runNext() {
+            guard let path = remaining.first else { return }
+            remaining.removeFirst()
+            let hasMore = !remaining.isEmpty
+            let onSettled: (Bool) -> Void = { succeeded in
+                if succeeded, hasMore { runNext() }
+            }
+            switch direction {
+            case .toDrive:
+                state.runMove(source: path, diskUUID: diskUUID, onSettled: onSettled)
+            case .toMac:
+                state.runRestore(source: path, keepCopy: keepExternalCopy, onSettled: onSettled)
             }
         }
+        runNext()
     }
 }

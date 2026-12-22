@@ -151,6 +151,19 @@ extension AppState {
         presetSizesTask = nil
     }
 
+    /// Re-measures the suggestions dashboard after a write changed what
+    /// is local: a move reclaims a preset path (it becomes a symlink,
+    /// which detection no longer offers), a restore brings it back. Runs
+    /// only when sizes were already loaded — the dashboard is showing
+    /// them — so a write never starts a slow scan the user never asked
+    /// for. The measurement is async with its own truthful progress
+    /// state, and a late answer from a superseded run is dropped by the
+    /// request identity guard.
+    func remeasurePresetSizesIfLoaded() {
+        guard presetSizes != nil else { return }
+        loadPresetSizes()
+    }
+
     /// Loads the global journal feed for the dashboard's activity list.
     func loadActivityFeed() {
         guard canRunAnalysis, let runner = diagnosticRunner else { return }

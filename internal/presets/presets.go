@@ -294,7 +294,13 @@ type DetectedPreset struct {
 // It expands $HOME in preset paths and returns the first existing path
 // for each preset. Missing presets are silently skipped.
 //
-// Detection is read-only: it only checks for path existence.
+// A path that is a symlink is skipped, and detection continues with the
+// preset's remaining paths: a symlinked preset path holds no local data
+// to reclaim — it is either already relocated (ExtMover's own move leaves
+// exactly such a link) or the user's own link — so offering it as a
+// relocation candidate, or measuring it (a walk does not follow the link
+// and would report ~0 bytes), would mislead the suggestions dashboard.
+// Detection is read-only: it only checks for path existence and kind.
 func Detect() []DetectedPreset {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -307,13 +313,18 @@ func Detect() []DetectedPreset {
 			if abs == "" {
 				continue
 			}
-			if _, err := os.Lstat(abs); err == nil {
-				detected = append(detected, DetectedPreset{
-					Preset:    p,
-					FoundPath: abs,
-				})
-				break // first existing path wins
+			fi, err := os.Lstat(abs)
+			if err != nil {
+				continue
 			}
+			if fi.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			detected = append(detected, DetectedPreset{
+				Preset:    p,
+				FoundPath: abs,
+			})
+			break // first existing non-symlink path wins
 		}
 	}
 	return detected
