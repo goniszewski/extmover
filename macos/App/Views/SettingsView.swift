@@ -13,6 +13,9 @@ struct SettingsView: View {
     /// The Quick move default destination — the same UserDefaults key
     /// QuickMovePopover reads; empty means automatic (fullest disk).
     @AppStorage(DefaultDestination.defaultsKey) private var defaultDestinationUUID = ""
+    /// Whether the quick tutorial opens at launch — the same key
+    /// TutorialLaunch reads in the app delegate; absent means show.
+    @AppStorage(TutorialLaunch.defaultsKey) private var showTutorialOnStartup = true
 
     var body: some View {
         Form {
@@ -49,6 +52,15 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.menu)
                 Text("Preselected destination for Move… on the Home suggestions. A different disk can always be picked for a single move — or set as the new default right in the Move… popover.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Section("Tutorial") {
+                Toggle("Show tutorial on startup", isOn: $showTutorialOnStartup)
+                Button("Show Tutorial Now") {
+                    AppDelegate.openTutorialWindow()
+                }
+                Text("The quick tutorial introduces the move-and-link loop and the Manager's views. Turning the toggle off stops it opening at every launch; it can always be reopened here.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

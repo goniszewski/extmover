@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let app: AppState
     private let managerWindow: ManagerWindowController
     private let aboutWindow: AboutWindowController
+    private let tutorialWindow: TutorialWindowController
     private var mountWatcher: MountWatcher?
     private var statusBarController: StatusBarController?
 
@@ -43,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         app = AppState.bootstrap()
         managerWindow = ManagerWindowController(app: app)
         aboutWindow = AboutWindowController(app: app)
+        tutorialWindow = TutorialWindowController()
         super.init()
         openManager = { [weak self] in
             guard let self = self else { return }
@@ -91,6 +93,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { [weak self] in
             self?.openManager()
         }
+        // First-run onboarding: the quick tutorial opens over the Manager
+        // unless the user opted out — the toggle lives in the tutorial
+        // window itself and in Settings, and persists across launches.
+        // Dispatched after the Manager open so the tutorial ends frontmost.
+        if TutorialLaunch.shouldShowOnLaunch() {
+            DispatchQueue.main.async { [weak self] in
+                self?.tutorialWindow.open()
+            }
+        }
         #if DEBUG
         if DebugCapture.requested() {
             DebugCapture.runAndTerminate(app: app)
@@ -117,12 +128,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         aboutWindow.open()
     }
 
+    /// Opens the quick tutorial on demand (Settings' "Show Tutorial
+    /// Now" button), independent of the launch-time opt-out.
+    func openTutorial() {
+        tutorialWindow.open()
+    }
+
     /// Routes to the live app delegate's opener for default closures that
     /// cannot capture it (PanelView's default, the status item's default).
     /// No-op when Extmover's delegate is not installed, as in the hosted
     /// test runner.
     static func openManagerWindow() {
         (NSApp.delegate as? AppDelegate)?.openManager()
+    }
+
+    /// The tutorial's on-demand router, mirroring openManagerWindow().
+    static func openTutorialWindow() {
+        (NSApp.delegate as? AppDelegate)?.openTutorial()
     }
 
     static let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
