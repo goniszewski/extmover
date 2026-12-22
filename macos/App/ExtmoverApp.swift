@@ -29,6 +29,7 @@ struct ExtmoverApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let app: AppState
     private let managerWindow: ManagerWindowController
+    private let aboutWindow: AboutWindowController
     private var mountWatcher: MountWatcher?
     private var statusBarController: StatusBarController?
 
@@ -41,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     override init() {
         app = AppState.bootstrap()
         managerWindow = ManagerWindowController(app: app)
+        aboutWindow = AboutWindowController(app: app)
         super.init()
         openManager = { [weak self] in
             guard let self = self else { return }
@@ -63,6 +65,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if SingleInstance.enforce(bundleID: Bundle.main.bundleIdentifier ?? "dev.goniszewski.extmover.app") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { exit(0) }
             return
+        }
+        // "About Extmover" opens our own About window (author, source
+        // repository, license) instead of the generic system panel. The
+        // SwiftUI scene graph builds the main menu, so retarget on the
+        // next runloop turn, once the menu exists. If the item cannot be
+        // found, the standard panel keeps working untouched.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            guard let item = AboutWindowController.standardAboutMenuItem(in: NSApp.mainMenu) else { return }
+            item.target = self
+            item.action = #selector(AppDelegate.showAbout(_:))
         }
         statusBarController = StatusBarController(app: app, openManager: { [weak self] in
             self?.openManager()
@@ -96,6 +109,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         openManager()
         return false
+    }
+
+    /// The retargeted About menu item's action: opens the app-owned
+    /// About window rather than the standard system panel.
+    @objc func showAbout(_ sender: Any?) {
+        aboutWindow.open()
     }
 
     /// Routes to the live app delegate's opener for default closures that
