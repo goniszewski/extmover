@@ -1,0 +1,158 @@
+.\" extmover(1) — manual page
+.TH EXTMOVER 1 "2026-10-09" "extmover" "User Commands"
+.SH NAME
+extmover \- relocate files and directories to external storage via symlinks
+.SH SYNOPSIS
+.B extmover
+[command] [options]
+.SH DESCRIPTION
+.B extmover
+moves files and directories to an external disk, leaving a symlink in
+their place. Every moved item is tracked in a persistent registry with
+SHA-256 manifest verification, crash recovery, and repair tooling.
+.PP
+A symlink is NOT a backup. Ensure the external drive is backed up
+independently. Run
+.B extmover monitor
+periodically to check symlink health.
+.SH COMMANDS
+.TP
+.BR list " [\--json]"
+List tracked entries.
+.TP
+.BR status " [\--json]"
+Live state of every entry (ok/offline/broken_*). Always exits 0.
+.TP
+.BR move " <src> [\--to <disk>] [\--dry-run] [\--json]"
+Plan (\--dry-run) or perform a move. Cancelling with Ctrl-C cleans up
+partial copies automatically.
+.TP
+.BR plan " <root>... [\--to <disk>] [\--json]"
+Reclaimable-space planner. Strictly read-only. SIGINT reports partial
+scan, exit 130.
+.TP
+.BR undo " [\--dry-run|\--apply] [\--json]"
+Reverse the most recent move.
+.TP
+.BR verify " <src> [\--baseline] [\--json]"
+Compare the external copy with its SHA-256 manifest. Non-zero exit on
+any difference. \--baseline records the copy as it stands now.
+.TP
+.BR history " [<src>] [\--json]"
+Append-only lifecycle journal (move, undo, restore, repair, import).
+.TP
+.BR restore " <src> [\--keep]"
+Restore to original location. \--keep retains the external copy.
+.TP
+.BR repair " [\--plan] [<source>] [\--json]"
+Repair center. \--plan is read-only; without it, relinks one source
+after a fresh preflight re-check.
+.TP
+.BR import " [<root>...]"
+Scan roots for existing symlinks pointing to external volumes.
+.TP
+.BR disks " [\--json]"
+List mounted external disks with free/total space.
+.TP
+.BR presets " [\--json] [\--detected] [\--sizes]"
+List 16 known safe-to-relocate data locations (Xcode, Homebrew, npm,
+Docker, Ollama, etc.). \--detected shows only those present on this Mac;
+\--sizes measures their disk usage (slow on large caches).
+.TP
+.BR analyze " <path> [\--json] [\--depth N] [\--max-nodes N]"
+Survey a directory tree's disk usage as a structured, size-annotated
+tree (like du, but machine-readable). Read-only; symlinks are never
+followed. \--depth bounds recorded levels (sizes stay exact; deeper
+entries are aggregated), \--max-nodes caps recorded nodes.
+.TP
+.BR profile " <validate|plan|apply|export|diff> <file> [\--json]"
+Declarative profile operations. Profiles use portable volume mappings
+(UUID/name resolved at apply time).
+.TP
+.BR monitor " [\--json] [\--watch] [\--interval <dur>] [\--backend auto|polling|fsevents] [\--auto-resolve]"
+Scan for symlink conflicts (replaced, retargeted, missing). \--watch
+detects changes via FSEvents when available (auto), falling back to
+polling; \--backend selects explicitly. \--auto-resolve opts in to
+automatic resolution of simple conflicts: only symlink-missing is
+resolved, by recreating the link through the same guarded repair path as
+\fBextmover repair\fR (fresh preflight inside the registry transaction,
+pending-move records suppress relinking); every other conflict type is
+reported and left for manual resolution. Exit 1 when conflicts found.
+.TP
+.BR completion " <bash|zsh|fish>"
+Generate shell completion script.
+.TP
+.BR doctor ""
+Validate all entries. Exit 1 when any entry needs attention.
+.TP
+.BR version " [\--json]"
+Build info and JSON contract version.
+.TP
+.BR service " install|uninstall"
+Manage Finder Quick Action integration.
+.SH SAFETY
+.IP \(bu 2
+Every copy is verified against a SHA-256 manifest before the source is
+touched. Mismatches discard the copy and leave the original intact.
+.IP \(bu 2
+Crash recovery via pending-move intent records. Interrupted operations
+are inspectable with
+.BR "extmover repair \-\-plan" .
+.IP \(bu 2
+Filesystem limits are surfaced as warnings before the copy (xattrs,
+ACLs, resource forks, sparse files, case sensitivity, file size limits).
+.IP \(bu 2
+Disk disconnection at any phase preserves both copies. The source is
+never modified until the external copy is verified.
+.IP \(bu 2
+Time Machine warnings inform when relocated data may be unprotected.
+.SH FILES
+.TP
+.I ~/Library/Application Support/extmover/registry.json
+Persistent JSON registry of tracked entries.
+.TP
+.I ~/Library/Application Support/extmover/journal.jsonl
+Append-only lifecycle journal.
+.TP
+.I ~/Library/Application Support/extmover/manifests/
+SHA-256 integrity manifests per entry.
+.TP
+.I ~/Library/Application Support/extmover/pending-moves/
+Crash recovery intent records.
+.SH EXIT STATUS
+.TP
+.B 0
+Success, or (for status) always.
+.TP
+.B 1
+Error, refusal, or (for monitor/doctor) issues found.
+.TP
+.B 130
+Interrupted by SIGINT (plan command).
+.SH EXAMPLES
+.nf
+# See what's safe to relocate
+extmover presets --detected
+
+# Move Xcode DerivedData to external disk
+extmover move ~/Library/Developer/Xcode/DerivedData --to "External SSD"
+
+# Create a declarative profile
+extmover profile export --name my-setup --out profile.json
+extmover profile validate profile.json
+extmover profile plan profile.json
+extmover profile apply --parallel 4 profile.json
+
+# Monitor for conflicts
+extmover monitor --watch
+
+# Verify all entries
+extmover doctor
+.fi
+.SH SEE ALSO
+.BR rsync (1),
+.BR ditto (1),
+.BR tmutil (1),
+.BR diskutil (1)
+.SH LICENSE
+MIT

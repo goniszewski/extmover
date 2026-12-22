@@ -1,97 +1,141 @@
-# extmover
+<div align="center">
+  <img alt="Extmover icon" src="docs/assets/icon.png" width="128">
+  <h1>Extmover</h1>
+  <p>Move large folders to an external disk, leave a symlink behind — reclaim space on your Mac without breaking anything.</p>
+</div>
 
-A terminal UI for moving files and directories to an external disk and replacing them with symlinks — with a persistent registry, repair tooling, and a Finder Quick Action.
+<br>
 
-Replaces the one-shot `move-and-symlink.zsh` pattern with full tracking: every moved item is recorded, disk presence is detected automatically, and restoring or repairing a broken link is a single keypress.
+![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
+![Go 1.22+](https://img.shields.io/badge/Go-1.22%2B-00ADD8)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 
----
+Extmover relocates what eats your internal drive — caches, build artifacts, media libraries — to an external disk. A symlink stays at the original path, so apps and scripts keep working unchanged. Every move is tracked in a persistent registry, with hash-verified copies, one-command undo, restore, and repair.
 
-## Features
+> [!IMPORTANT]
+> A symlink is not a backup. Keep Time Machine (or another copy) covering the external disk — and keep the disk mounted: unplug it and the links sleep until it returns.
 
-- **Move** any file or directory to an external disk; a symlink is left in its place
-- **Restore** a moved item back to its original location (optionally keeping the external copy)
-- **Repair** broken symlinks when a disk remounts under a different path
-- **Import** pre-existing symlinks that point to an external volume into the registry
-- **Doctor** — validate all tracked entries (symlink intact, target reachable, size sane)
-- **Disks panel** — mounted externals with free/total space and per-disk entry counts
-- **Persistent JSON registry** at `~/Library/Application Support/extmover/registry.json`
-- **Finder Quick Action** — right-click any folder → *Move to External*
+## Screenshots
 
----
+The screenshots use synthetic demo data (fictional user `demo`, disk "Samsung T7").
 
-## Installation
+| Home — what you could reclaim | Links — everything you've moved |
+| --- | --- |
+| ![Home dashboard: reclaimable-space headline, donut chart, ranked suggestions with Quick move](docs/assets/home.png) | ![Links list: status chips, category tabs, warnings, disk capacity](docs/assets/links.png) |
 
-**Requirements:** macOS, Go 1.22+
+| Space — interactive treemap | First-run tutorial |
+| --- | --- |
+| ![Space analyzer: treemap survey of a caches folder](docs/assets/space.png) | ![Tutorial window explaining the move-and-link loop, with a show-on-startup toggle](docs/assets/tutorial.png) |
 
-```bash
+## Quick start
+
+### One-line install
+
+```sh
+curl -fsSL https://github.com/goniszewski/extmover/releases/latest/download/install.sh | sh
+```
+
+Downloads the release CLI, **verifies its SHA-256 against the release's `SHA256SUMS` before installing anything**, and installs to `~/bin` (override with `INSTALL_DIR=/some/dir`; pin a version with `VERSION=v0.1.0`). A checksum mismatch refuses the install. Then `extmover` launches the TUI. The script is versioned in this repo ([install.sh](install.sh)) so it can be audited before piping it to `sh`; the trust root is the HTTPS connection to GitHub, same as any `curl | sh` installer.
+
+### Manual download
+
+Grab the artifacts from the [latest release](https://github.com/goniszewski/extmover/releases/latest) — no Xcode or Go needed:
+
+```sh
+# CLI (universal binary: Apple Silicon + Intel)
+curl -LO https://github.com/goniszewski/extmover/releases/latest/download/extmover
+curl -LO https://github.com/goniszewski/extmover/releases/latest/download/SHA256SUMS
+grep ' extmover$' SHA256SUMS | shasum -a 256 -c -   # verify just the CLI
+install -m 755 extmover ~/bin/extmover
+extmover                                          # launches the TUI
+```
+
+**App**: the native macOS app (menu-bar popover + Manager window: Home dashboard with reclaim suggestions and Quick move, Links browser, Transfer, Space treemap). Download `Extmover-<version>.dmg` from the same release, open it, and drag Extmover to Applications. It is ad-hoc signed (no Apple Developer account): a downloaded copy prompts once — **right-click → Open** accepts it. Tip: downloading all release assets into one folder lets plain `shasum -a 256 -c SHA256SUMS` verify everything at once.
+
+Optional Finder integration (right-click any folder → *Move to External*):
+
+```sh
+extmover service install
+killall Finder
+```
+
+### Build from source
+
+**Requirements:** macOS, Go 1.22+ (CLI) · Xcode (app)
+
+```sh
 git clone https://github.com/goniszewski/extmover.git
 cd extmover
 make build      # → bin/extmover
 make install    # → ~/bin/extmover
 ```
 
-Install the Finder Quick Action (right-click integration):
+App (dev build + shippable DMG):
 
-```bash
-extmover service install
-killall Finder
+```sh
+make -C macos build        # → macos/build/DerivedData/.../Extmover.app
+make -C macos dmg          # → dist/Extmover-<version>.dmg (ad-hoc signed)
+open macos/build/DerivedData/Build/Products/Debug/Extmover.app
 ```
 
----
+Details: [macos/README.md](macos/README.md).
 
-## Usage
+## What it does
 
-### TUI (default)
-
-```
-extmover
-```
-
-| Key | Action |
-|-----|--------|
-| `m` | Move a file/directory to external disk |
-| `r` | Restore selected entry |
-| `f` | Repair broken symlink |
-| `i` | Import existing symlinks |
-| `d` | Disks panel |
-| `/` | Filter entries |
-| `?` | Help |
-| `q` | Quit |
-
-### CLI
-
-```bash
-extmover list [--json]                  # list tracked entries
-extmover move <src> [--to <disk>]       # move and symlink (used by Finder Action)
-extmover restore <src> [--keep]         # restore in place
-extmover repair <src>                   # re-link to current mount point
-extmover import [<root>...]             # scan roots for unregistered symlinks
-extmover disks [--json]                 # list mounted externals
-extmover doctor                         # validate all entries
-extmover service install|uninstall      # manage Finder Quick Action
-```
-
----
+- **Move** any file or directory to an external disk; a symlink is left in its place
+- **Undo** the most recent move, or **restore** an item back — both refuse loudly rather than partially apply
+- **Repair** broken symlinks when a disk remounts under a different path
+- **Verify** the external copy against the SHA-256 manifest written at move time
+- **Status** — one truthful live read model per entry (`ok`, `offline`, `broken_symlink`, `broken_external`, `broken_both`)
+- **Home dashboard** — measures known caches (npm, DerivedData, Homebrew…) and ranks what you could reclaim
+- **Space analyzer** — survey any folder as an interactive treemap
+- **Dry-run** — plan a move and get collision, readability, volume-identity, and capacity verdicts before anything is written
+- **Crash recovery** — pending-move intents survive crashes; if the disk vanishes mid-copy the source is never touched
+- **History** — an append-only JSONL journal of every lifecycle event
+- **Finder Quick Action** — right-click any folder → *Move to External*
 
 ## How it works
 
-`move` copies the source to the external disk with `rsync -aH` (directories) or `ditto` (files), verifies the size matches within 1%, renames the original to a `.pre-symlink-backup`, creates the symlink, then removes the backup. Any failure between rename and symlink creation rolls back automatically.
-
-`restore` copies the external copy back via `rsync`, verifies size, swaps the symlink for the restored directory, and (unless `--keep`) removes the external copy.
-
-The registry stores the source path, external path, disk UUID, disk name, size, and move timestamp. Disk UUID is used by `repair` to re-link correctly when a volume remounts under a different path (e.g. macOS appends "1" to avoid name collisions).
-
----
-
-## Registry location
-
-```
-~/Library/Application Support/extmover/registry.json
+```text
+move <source> --to <disk>
+  -> preflight (collisions, readability, volume identity, capacity)
+  -> SHA-256 manifest of the source
+  -> copy to <disk>/extmover/<name> (volume presence checked at every phase)
+  -> verify the copy against the manifest
+  -> swap the source for a symlink, register the entry, reclaim the original
 ```
 
-Writes are atomic (temp file + `os.Rename`).
+`status` re-classifies every entry live, so `list`, `doctor`, the TUI, and the app can never disagree about what state a link is in.
 
----
+## Commands
+
+```sh
+extmover                                        # TUI (default)
+extmover move <src> --to <disk> [--dry-run] [--json]
+extmover status | list | disks | doctor [--json]
+extmover undo | restore | repair | verify | history ...
+extmover plan <root>...                         # what could move out of these folders (read-only)
+extmover presets --detected --sizes             # known safe-to-relocate locations
+extmover analyze <path> --json                  # structured disk-usage survey
+```
+
+Full command reference, JSON output contract, and read-model semantics: **[docs/cli-reference.md](docs/cli-reference.md)** · man page: [docs/extmover.1](docs/extmover.1) · `extmover <command> --help`
+
+## Data & safety
+
+- Registry: `~/Library/Application Support/extmover/registry.json`; append-only journal: `journal.jsonl` next to it
+- Hash-verified copies: SHA-256 manifests (hardware-accelerated on Apple Silicon) check content, size, mode, symlink targets, and xattrs before and after every copy
+- The macOS app never writes the registry — only the CLI child process does, and only after explicit confirmation
+
+## Development
+
+```sh
+make build         # CLI → bin/extmover
+make test          # Go tests
+make -C macos all  # embed CLI, run Swift tests, build the app
+```
+
+CI runs locally only (private repository) — run lint, tests, and build before pushing. Architecture decisions live in [docs/adr/](docs/adr/). README screenshots regenerate from the synthetic fixtures in [docs/assets/fixtures/](docs/assets/fixtures/): home/space/tutorial via the app's DEBUG capture mode (see `macos/App/DebugCapture.swift`), links as a native window capture (AppKit-backed pickers don't render off-screen).
 
 ## License
 

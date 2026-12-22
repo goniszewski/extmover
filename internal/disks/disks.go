@@ -12,12 +12,14 @@ import (
 	"syscall"
 )
 
+// Volume describes one mounted external disk. The JSON tags are part of the
+// v1 output contract (see internal/contract); snake_case is stable.
 type Volume struct {
-	UUID       string
-	Name       string
-	MountPoint string
-	FreeBytes  int64
-	TotalBytes int64
+	UUID       string `json:"uuid"`
+	Name       string `json:"name"`
+	MountPoint string `json:"mount_point"`
+	FreeBytes  int64  `json:"free_bytes"`
+	TotalBytes int64  `json:"total_bytes"`
 }
 
 func ListExternal() ([]Volume, error) {
@@ -34,6 +36,11 @@ func ListExternal() ([]Volume, error) {
 		}
 		// skip symlinks (e.g. /Volumes/Macintosh HD -> /)
 		if fi.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		// skip the internal volume(s) hosting the root filesystem so the
+		// system disk never appears as a move target
+		if sameDeviceAsRoot(mp) {
 			continue
 		}
 		info, err := diskutilInfo(mp)
@@ -55,6 +62,28 @@ func ListExternal() ([]Volume, error) {
 		})
 	}
 	return vols, nil
+}
+
+// Internal returns the volume hosting the root filesystem — the Mac's
+// internal storage. It is never a move target (ListExternal excludes it);
+// it exists so consumers can show internal capacity next to the external
+// volumes. Best-effort: the space numbers come from statfs on "/" and the
+// name/UUID from diskutil when available, so the call always succeeds.
+func Internal() Volume {
+	free, total := statfsSpace("/")
+	v := Volume{
+		Name:       "Internal",
+		MountPoint: "/",
+		FreeBytes:  free,
+		TotalBytes: total,
+	}
+	if info, err := diskutilInfo("/"); err == nil {
+		if name := info["VolumeName"]; name != "" {
+			v.Name = name
+		}
+		v.UUID = info["VolumeUUID"]
+	}
+	return v
 }
 
 func FindByUUID(uuid string) (*Volume, error) {
@@ -162,4 +191,13 @@ func statfsSpace(path string) (free, total int64) {
 	free = int64(st.Bfree) * int64(st.Bsize)
 	total = int64(st.Blocks) * int64(st.Bsize)
 	return
+}
+
+// sameDeviceAsRoot reports whether path resides on the device that hosts "/".
+func sameDeviceAsRoot(path string) bool {
+	var rootStat, pathStat syscall.Stat_t
+	if syscall.Stat("/", &rootStat) != nil || syscall.Stat(path, &pathStat) != nil {
+		return false
+	}
+	return rootStat.Dev == pathStat.Dev
 }

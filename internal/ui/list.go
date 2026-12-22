@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/table"
@@ -14,13 +15,14 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"extmover/internal/disks"
-	"extmover/internal/mover"
 	"extmover/internal/registry"
+	"extmover/internal/status"
 )
 
 type entryRow struct {
-	entry  *registry.Entry
-	status string
+	entry    *registry.Entry
+	status   string
+	recovery *status.MoveRecovery
 }
 
 type listModel struct {
@@ -65,8 +67,11 @@ func newListModel() listModel {
 
 func (m *listModel) resize(w, h int) {
 	m.table.SetHeight(h)
-	// distribute width: fixed cols take 40, rest to source
-	srcWidth := w - 44
+	// fixed widths take 40; the bubbles table pads each cell one space per
+	// side, adding 2 per column (5 columns = 10), so the table only fits
+	// when the source column gets w-50. The floor keeps the path column
+	// alive below the 70-cell minimum (width <= 0 hides a column).
+	srcWidth := w - 50
 	if srcWidth < 20 {
 		srcWidth = 20
 	}
@@ -75,38 +80,56 @@ func (m *listModel) resize(w, h int) {
 		cols[0].Width = srcWidth
 		m.table.SetColumns(cols)
 	}
+	// Rows render truncated to the source column's width, so they must
+	// re-render when the column moves; otherwise a resize leaves stale
+	// truncation behind, or hides path the wider column now fits.
+	m.applyFilter()
 }
 
 func (m *listModel) setEntries(reg *registry.Registry, vols []disks.Volume) {
 	m.allRows = make([]entryRow, 0, len(reg.Entries))
 	for _, e := range reg.Entries {
-		status := entryStatus(e, vols)
-		m.allRows = append(m.allRows, entryRow{entry: e, status: status})
+		live := status.Evaluate(e, vols)
+		m.allRows = append(m.allRows, entryRow{entry: e, status: entryStatus(live), recovery: live.MoveRecovery})
 	}
 	m.applyFilter()
 }
 
-func entryStatus(e *registry.Entry, vols []disks.Volume) string {
-	fi, err := os.Lstat(e.Source)
-	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
-		return "BROKEN"
+// entryStatus maps the shared classifier's verdict to the TUI's Status
+// column. Every label fits the column's 8 cells and has a styleStatus
+// entry (see tuiStatusLabel), so a state can never render unstyled.
+func entryStatus(m status.Entry) string {
+	if m.MoveRecovery != nil {
+		return "RECOVERY"
 	}
-	if _, err := os.Stat(e.ExternalPath); err != nil {
-		// check if disk is just offline
-		for _, v := range vols {
-			if v.UUID == e.DiskUUID {
-				return "OK" // disk online but path issue
-			}
-		}
-		return "OFFLINE"
-	}
-	if e.Imported {
+	if m.Status == status.StatusOK && m.Imported {
 		return "IMPORT"
 	}
-	return "OK"
+	return tuiStatusLabel(m.Status)
+}
+
+// tuiStatusLabel is the TUI's one mapping from the shared classifier's
+// states to column labels: OK (fits, 2 cells), OFFLINE (7), BAD LINK (8),
+// NO COPY (7), BROKEN (6).
+func tuiStatusLabel(s status.Status) string {
+	switch s {
+	case status.StatusOK:
+		return "OK"
+	case status.StatusOffline:
+		return "OFFLINE"
+	case status.StatusBrokenSymlink:
+		return "BAD LINK"
+	case status.StatusBrokenExterna:
+		return "NO COPY"
+	case status.StatusBrokenBoth:
+		return "BROKEN"
+	default:
+		return "BROKEN"
+	}
 }
 
 func (m *listModel) applyFilter() {
+	keep := m.selectedEntryID()
 	q := strings.ToLower(m.filter.Value())
 	m.rows = m.allRows[:0:len(m.allRows)]
 	if q == "" {
@@ -120,15 +143,20 @@ func (m *listModel) applyFilter() {
 			}
 		}
 	}
+	srcWidth := 0
+	if cols := m.table.Columns(); len(cols) > 0 {
+		srcWidth = cols[0].Width
+	}
 	tableRows := make([]table.Row, len(m.rows))
 	for i, r := range m.rows {
-		tableRows[i] = entryToRow(r)
+		tableRows[i] = entryToRow(r, srcWidth)
 	}
 	m.table.SetRows(tableRows)
+	m.restoreCursor(keep)
 }
 
-func entryToRow(r entryRow) table.Row {
-	src := shortenPath(r.entry.Source)
+func entryToRow(r entryRow, srcWidth int) table.Row {
+	src := shortenPath(r.entry.Source, srcWidth)
 	size := humanSize(r.entry.SizeBytes)
 	age := humanAge(r.entry.MovedAt)
 	disk := r.entry.DiskName
@@ -148,6 +176,33 @@ func (m listModel) selectedEntry() *registry.Entry {
 		return nil
 	}
 	return m.rows[idx].entry
+}
+
+// selectedEntryID is the identity of the row under the cursor, used to
+// keep the selection anchored across refreshes and filter changes.
+func (m listModel) selectedEntryID() string {
+	if e := m.selectedEntry(); e != nil {
+		return e.ID
+	}
+	return ""
+}
+
+// restoreCursor puts the cursor back on a real row after the rows change:
+// bubbles' SetRows leaves the cursor index untouched, so without this a
+// shrunk list highlights nothing and r/f silently do nothing. When the
+// previously selected entry is still listed, the cursor follows it to its
+// new position; otherwise it clamps to the last row, and an empty list
+// leaves the cursor unset like bubbles' own out-of-range state.
+func (m *listModel) restoreCursor(entryID string) {
+	if entryID != "" {
+		for i, r := range m.rows {
+			if r.entry != nil && r.entry.ID == entryID {
+				m.table.SetCursor(i)
+				return
+			}
+		}
+	}
+	m.table.SetCursor(min(m.table.Cursor(), len(m.rows)-1))
 }
 
 func (m listModel) update(msg tea.Msg) (listModel, tea.Cmd) {
@@ -192,8 +247,22 @@ func (m listModel) update(msg tea.Msg) (listModel, tea.Cmd) {
 		case key.Matches(msg, keys.Repair):
 			if e := m.selectedEntry(); e != nil {
 				entry := e
-				return m, func() tea.Msg { return repairDoneMsg{err: doRepair(entry)} }
+				// f opens the read-only repair preview; only an explicit
+				// confirm on that screen relinks (see repair.go).
+				return m, repairPreviewCmd(entry)
 			}
+		case key.Matches(msg, keys.RevealSource):
+			return m, runActionCmd(actRevealSource, m.selectedEntry())
+		case key.Matches(msg, keys.RevealDest):
+			return m, runActionCmd(actRevealDest, m.selectedEntry())
+		case key.Matches(msg, keys.OpenDest):
+			return m, runActionCmd(actOpenDest, m.selectedEntry())
+		case key.Matches(msg, keys.CopySource):
+			return m, runActionCmd(actCopySource, m.selectedEntry())
+		case key.Matches(msg, keys.CopyDest):
+			return m, runActionCmd(actCopyDest, m.selectedEntry())
+		case key.Matches(msg, keys.OpenVolume):
+			return m, runActionCmd(actOpenVolume, m.selectedEntry())
 		}
 	}
 
@@ -209,20 +278,53 @@ func (m listModel) view() string {
 	if len(m.allRows) == 0 {
 		return count + "\n\n  No entries yet. Press m to move a file to external disk.\n"
 	}
-	return count + "\n" + m.table.View()
+	message := ""
+	if i := m.table.Cursor(); !m.filtering && i >= 0 && i < len(m.rows) {
+		if r := m.rows[i].recovery; r != nil {
+			message = "  " + styleWarn.Render(r.Label()) + " · f for paths\n"
+		}
+	}
+	return count + "\n" + message + m.table.View()
 }
 
 // ---- helpers ----
 
-func shortenPath(p string) string {
+// shortenPath renders p for one table cell of the given display width: the
+// home directory collapses to ~ only at a path boundary (so /Users/robertX
+// is never abbreviated), and an over-wide path keeps its tail — the
+// filename — behind an ellipsis, cut between runes.
+func shortenPath(p string, width int) string {
 	home, _ := os.UserHomeDir()
-	if strings.HasPrefix(p, home) {
+	if home != "" && (p == home || strings.HasPrefix(p, home+"/")) {
 		p = "~" + p[len(home):]
 	}
-	if len(p) > 38 {
-		p = "…" + p[len(p)-37:]
+	return truncateTail(p, width)
+}
+
+// truncateTail keeps the last width display cells of s, prefixing an
+// ellipsis when anything was dropped. Widths are display cells, not bytes:
+// lipgloss.Width counts what a terminal spends on each rune, so the cut
+// always lands between runes and multi-byte or wide runes never split.
+func truncateTail(s string, width int) string {
+	if width <= 0 {
+		return ""
 	}
-	return p
+	if lipgloss.Width(s) <= width {
+		return s
+	}
+	const ellipsis = "…"
+	budget := width - lipgloss.Width(ellipsis)
+	cells, cut := 0, len(s)
+	for cut > 0 {
+		r, size := utf8.DecodeLastRuneInString(s[:cut])
+		w := lipgloss.Width(string(r))
+		if cells+w > budget {
+			break
+		}
+		cells += w
+		cut -= size
+	}
+	return ellipsis + s[cut:]
 }
 
 func humanSize(b int64) string {
@@ -255,18 +357,6 @@ func humanAge(t time.Time) string {
 	default:
 		return t.Format("2006-01-02")
 	}
-}
-
-func doRepair(e *registry.Entry) error {
-	vols, _ := disks.ListExternal()
-	var mountPoint string
-	for _, v := range vols {
-		if v.UUID == e.DiskUUID {
-			mountPoint = v.MountPoint
-			break
-		}
-	}
-	return mover.Repair(e, mountPoint)
 }
 
 func shortenVolPath(p string) string {

@@ -17,11 +17,17 @@ var (
 			Foreground(colorAccent).
 			Padding(0, 1)
 
+	// One entry per label tuiStatusLabel can emit: warn for offline (the
+	// external copy is merely unverifiable), error for the three broken
+	// states, muted for an imported entry.
 	styleStatus = map[string]lipgloss.Style{
-		"OK":      lipgloss.NewStyle().Foreground(colorOK).Bold(true),
-		"OFFLINE": lipgloss.NewStyle().Foreground(colorWarn).Bold(true),
-		"BROKEN":  lipgloss.NewStyle().Foreground(colorErr).Bold(true),
-		"IMPORT":  lipgloss.NewStyle().Foreground(colorMuted),
+		"RECOVERY": lipgloss.NewStyle().Foreground(colorWarn),
+		"OK":       lipgloss.NewStyle().Foreground(colorOK).Bold(true),
+		"OFFLINE":  lipgloss.NewStyle().Foreground(colorWarn).Bold(true),
+		"BAD LINK": lipgloss.NewStyle().Foreground(colorErr).Bold(true),
+		"NO COPY":  lipgloss.NewStyle().Foreground(colorErr).Bold(true),
+		"BROKEN":   lipgloss.NewStyle().Foreground(colorErr).Bold(true),
+		"IMPORT":   lipgloss.NewStyle().Foreground(colorMuted),
 	}
 
 	styleHelp = lipgloss.NewStyle().
@@ -39,8 +45,9 @@ var (
 	styleKey = lipgloss.NewStyle().Foreground(colorAccent)
 	styleVal = lipgloss.NewStyle().Foreground(colorText)
 
-	styleError    = lipgloss.NewStyle().Foreground(colorErr)
-	styleOK       = lipgloss.NewStyle().Foreground(colorOK)
+	styleError     = lipgloss.NewStyle().Foreground(colorErr)
+	styleOK        = lipgloss.NewStyle().Foreground(colorOK)
+	styleWarn      = lipgloss.NewStyle().Foreground(colorWarn)
 	lipglossAccent = lipgloss.NewStyle().Foreground(colorAccent)
 )
 

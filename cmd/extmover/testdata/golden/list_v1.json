@@ -1,0 +1,28 @@
+{
+  "v": 1,
+  "cmd": "list",
+  "generated_at": "2026-09-11T08:30:00Z",
+  "entries": [
+    {
+      "id": "01K5ZQ00000000000000000001",
+      "source": "/Users/demo/Projects/BigLib",
+      "external_path": "/Volumes/mac_mini_ext/extmover/BigLib",
+      "disk_uuid": "FD417272-B91F-4A56-9AA8-39F5BB8CC871",
+      "disk_name": "mac_mini_ext",
+      "size_bytes": 1073741824,
+      "moved_at": "2026-09-01T12:00:00Z",
+      "imported": false
+    },
+    {
+      "id": "01K5ZQ00000000000000000002",
+      "source": "/Users/demo/Movies/cut.mp4",
+      "external_path": "/Volumes/Backup/extmover/cut.mp4",
+      "disk_uuid": "11111111-2222-3333-4444-555555555555",
+      "disk_name": "Backup",
+      "size_bytes": 524288000,
+      "moved_at": "2026-09-01T12:00:00Z",
+      "imported": true,
+      "notes": "imported by scan"
+    }
+  ]
+}

@@ -1,0 +1,501 @@
+package mover
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"extmover/internal/registry"
+)
+
+// ErrNoStoredManifest reports that an entry has no persisted manifest, so
+// verify cannot answer anything about its external copy. This is the state
+// of every entry moved before manifests existed (and imported entries); it
+// must surface as a failure, never as a pass.
+var ErrNoStoredManifest = errors.New("no stored manifest for this entry")
+
+// manifestVersion is the stored manifest file format version.
+const manifestVersion = 1
+
+// maxStoredManifestBytesDefault caps how large a stored manifest file may
+// be. Only extmover writes these files, and manifests of real trees stay
+// far below the cap (~240 bytes of JSON per node, so the ceiling still
+// admits roughly a million nodes); anything larger is not a manifest this
+// tool wrote, and reading it into memory first would let a swapped-in file
+// dictate the process's allocation.
+const maxStoredManifestBytesDefault = 256 << 20
+
+// maxStoredManifestBytes is the ceiling in force. A variable seeded from
+// the constant only so tests can shrink it; production code must treat it
+// as the constant's value.
+var maxStoredManifestBytes = int64(maxStoredManifestBytesDefault)
+
+// ErrManifestTooLarge reports that a stored manifest file is over the byte
+// ceiling, so it was rejected before its contents were read.
+var ErrManifestTooLarge = errors.New("stored manifest exceeds size limit")
+
+// ErrManifestTrailingData reports that a stored manifest file carries bytes
+// after its single JSON document.
+var ErrManifestTrailingData = errors.New("trailing data after stored manifest")
+
+// ErrManifestIdentity reports that the manifest stored for an entry names a
+// different one: the manifest's EntryID, Source, or ExternalPath disagrees
+// with the live registry entry, so the file was copied from another entry
+// or the registry entry was edited after the manifest was written. Holding
+// the external copy to another entry's baseline could pass foreign bytes
+// off as this entry's data, so every manifest read refuses before the
+// external copy is walked or hashed.
+var ErrManifestIdentity = errors.New("stored manifest belongs to a different entry")
+
+// ManifestIdentityMismatch is the typed identity refusal; errors.Is matches
+// it to ErrManifestIdentity. The Live fields hold the registry entry's
+// values, the Stored fields the values recorded in the manifest that was
+// loaded for it.
+type ManifestIdentityMismatch struct {
+	ManifestPath       string
+	LiveEntryID        string
+	StoredEntryID      string
+	LiveSource         string
+	StoredSource       string
+	LiveExternalPath   string
+	StoredExternalPath string
+}
+
+func (e *ManifestIdentityMismatch) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s: %s", ErrManifestIdentity, e.ManifestPath)
+	if e.StoredEntryID != e.LiveEntryID {
+		fmt.Fprintf(&b, "\n  entry_id: manifest %q, registry %q", e.StoredEntryID, e.LiveEntryID)
+	}
+	if manifestIdentityPath(e.StoredSource) != manifestIdentityPath(e.LiveSource) {
+		fmt.Fprintf(&b, "\n  source: manifest %q, registry %q", e.StoredSource, e.LiveSource)
+	}
+	if manifestIdentityPath(e.StoredExternalPath) != manifestIdentityPath(e.LiveExternalPath) {
+		fmt.Fprintf(&b, "\n  external_path: manifest %q, registry %q", e.StoredExternalPath, e.LiveExternalPath)
+	}
+	b.WriteString("\nrefusing to hold this copy to another entry's baseline. If the current pairing is right, write a fresh baseline: extmover verify <source> --baseline")
+	return b.String()
+}
+
+// Unwrap keeps errors.Is(err, ErrManifestIdentity) working while the
+// concrete type stays distinguishable from drift, absence, and corruption.
+func (e *ManifestIdentityMismatch) Unwrap() error { return ErrManifestIdentity }
+
+// manifestIdentityPath normalizes a manifest identity path lexically:
+// absolute and cleaned, so trailing separators and redundant segments are
+// aliases of the same path. Symlinks are deliberately not resolved and case
+// is deliberately not folded: distinct spellings that reach distinct files
+// must stay distinct.
+func manifestIdentityPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	return abs
+}
+
+// checkStoredManifestIdentity enforces the identity a StoredManifest
+// records: a manifest loaded by entry id must name that entry, its source,
+// and its external copy. Anything else is a foreign manifest, refused with
+// a *ManifestIdentityMismatch.
+func checkStoredManifestIdentity(stored StoredManifest, e *registry.Entry) error {
+	if stored.EntryID == e.ID &&
+		manifestIdentityPath(stored.Source) == manifestIdentityPath(e.Source) &&
+		manifestIdentityPath(stored.ExternalPath) == manifestIdentityPath(e.ExternalPath) {
+		return nil
+	}
+	return &ManifestIdentityMismatch{
+		ManifestPath:       ManifestPath(e.ID),
+		LiveEntryID:        e.ID,
+		StoredEntryID:      stored.EntryID,
+		LiveSource:         e.Source,
+		StoredSource:       stored.Source,
+		LiveExternalPath:   e.ExternalPath,
+		StoredExternalPath: stored.ExternalPath,
+	}
+}
+
+// loadEntryStoredManifest loads the manifest persisted for e and refuses a
+// foreign one before the caller touches the external copy. VerifyEntry and
+// the restore/undo drift gate both load through here, so the identity
+// contract holds on every manifest read.
+func loadEntryStoredManifest(e *registry.Entry) (StoredManifest, error) {
+	stored, err := loadStoredManifest(e.ID)
+	if err != nil {
+		return StoredManifest{}, err
+	}
+	if err := checkStoredManifestIdentity(stored, e); err != nil {
+		return StoredManifest{}, err
+	}
+	return stored, nil
+}
+
+// ManifestsDir is where per-entry manifests live: beside the registry, not
+// on the external disk, so the external copy stays byte-identical to what
+// the move verified.
+func ManifestsDir() string {
+	return filepath.Join(registry.Dir(), "manifests")
+}
+
+// ManifestPath is the stored manifest of the entry with the given ID.
+func ManifestPath(entryID string) string {
+	return filepath.Join(ManifestsDir(), entryID+".json")
+}
+
+// StoredManifest is the persisted form of a manifest: the same per-node
+// records buildManifest produces, plus the identity of the entry it
+// belongs to, so a stray file can never be mistaken for another entry's
+// baseline. Paths are slash-separated and relative to the external copy,
+// with the copy root keyed as ".".
+type StoredManifest struct {
+	Version      int                      `json:"version"`
+	EntryID      string                   `json:"entry_id"`
+	Source       string                   `json:"source"`
+	ExternalPath string                   `json:"external_path"`
+	CreatedAt    time.Time                `json:"created_at"`
+	Entries      map[string]manifestEntry `json:"entries"`
+}
+
+// newStoredManifest snapshots m (the map move/verify built) into the stored
+// form. manifestEntry values are copied by value; the XAttrs maps are
+// shared, which is safe because manifests are treated as immutable once
+// written.
+func newStoredManifest(entryID, source, externalPath string, m map[string]manifestEntry) StoredManifest {
+	return StoredManifest{
+		Version:      manifestVersion,
+		EntryID:      entryID,
+		Source:       source,
+		ExternalPath: externalPath,
+		CreatedAt:    time.Now().UTC(),
+		Entries:      m,
+	}
+}
+
+// syncManifestDir fsyncs the manifests dir so a just-renamed manifest is
+// durable.
+func syncManifestDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open manifests dir: %w", err)
+	}
+	defer d.Close()
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("sync manifests dir: %w", err)
+	}
+	return nil
+}
+
+// persistManifest snapshots m and durably writes it as the entry's
+// manifest.
+func persistManifest(entryID, source, externalPath string, m map[string]manifestEntry) error {
+	return persistStoredManifest(newStoredManifest(entryID, source, externalPath, m))
+}
+
+// persistStoredManifest durably writes the manifest: serialize, write a
+// unique temp file in the manifests dir, fsync, rename over the target,
+// fsync the dir — the same crash-safety regime as the registry.
+func persistStoredManifest(stored StoredManifest) error {
+	data, err := json.MarshalIndent(stored, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal manifest: %w", err)
+	}
+	dir := ManifestsDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create manifests dir: %w", err)
+	}
+	f, err := os.CreateTemp(dir, filepath.Base(stored.EntryID)+".json.tmp-*")
+	if err != nil {
+		return fmt.Errorf("create manifest temp: %w", err)
+	}
+	tmpPath := f.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			f.Close()
+			os.Remove(tmpPath)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		return fmt.Errorf("write manifest temp: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync manifest temp: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close manifest temp: %w", err)
+	}
+	if err := os.Rename(tmpPath, ManifestPath(stored.EntryID)); err != nil {
+		return fmt.Errorf("replace manifest: %w", err)
+	}
+	committed = true
+	return syncManifestDir(dir)
+}
+
+// loadStoredManifest reads a stored manifest. A missing file is reported as
+// ErrNoStoredManifest so callers can distinguish the unbaseline-d state
+// from corruption. Files over maxStoredManifestBytes are rejected before
+// their contents are read, and the payload must be exactly one JSON object
+// with nothing but whitespace after it.
+func loadStoredManifest(entryID string) (StoredManifest, error) {
+	path := ManifestPath(entryID)
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return StoredManifest{}, fmt.Errorf("%w: moved before manifests were kept; write one with: extmover verify <source> --baseline", ErrNoStoredManifest)
+	}
+	if err != nil {
+		return StoredManifest{}, fmt.Errorf("read manifest %s: %w", path, err)
+	}
+	defer f.Close()
+
+	// The Stat check refuses an oversized file before any allocation; the
+	// limited read keeps a file grown between Stat and read from turning
+	// the same refusal back into an unbounded one.
+	fi, err := f.Stat()
+	if err != nil {
+		return StoredManifest{}, fmt.Errorf("read manifest %s: %w", path, err)
+	}
+	if fi.Size() > maxStoredManifestBytes {
+		return StoredManifest{}, fmt.Errorf("%w: %s is %d bytes, limit is %d", ErrManifestTooLarge, path, fi.Size(), maxStoredManifestBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxStoredManifestBytes+1))
+	if err != nil {
+		return StoredManifest{}, fmt.Errorf("read manifest %s: %w", path, err)
+	}
+	if int64(len(data)) > maxStoredManifestBytes {
+		return StoredManifest{}, fmt.Errorf("%w: %s is over %d bytes", ErrManifestTooLarge, path, maxStoredManifestBytes)
+	}
+
+	// Exactly one JSON object: a second Decode must hit end of input, so
+	// trailing whitespace passes and any other trailing byte is corruption.
+	dec := json.NewDecoder(bytes.NewReader(data))
+	var stored StoredManifest
+	if err := dec.Decode(&stored); err != nil {
+		return StoredManifest{}, fmt.Errorf("parse manifest %s: %w", path, err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return StoredManifest{}, fmt.Errorf("%w: %s", ErrManifestTrailingData, path)
+	}
+	if stored.Version != manifestVersion {
+		return StoredManifest{}, fmt.Errorf("manifest %s has unsupported version %d", path, stored.Version)
+	}
+	return stored, nil
+}
+
+// WriteBaselineManifest records the external copy's current state as the
+// entry's manifest. This is the documented way to give pre-manifest entries
+// a baseline: it is explicit, it hashes what is on disk right now, and it
+// deliberately overwrites any earlier baseline.
+func WriteBaselineManifest(e *registry.Entry) (StoredManifest, error) {
+	if _, err := os.Stat(e.ExternalPath); err != nil {
+		return StoredManifest{}, fmt.Errorf("%w: %s", ErrExternalMissing, e.ExternalPath)
+	}
+	m, err := buildManifest(e.ExternalPath)
+	if err != nil {
+		return StoredManifest{}, fmt.Errorf("manifest external copy: %w", err)
+	}
+	stored := newStoredManifest(e.ID, e.Source, e.ExternalPath, m)
+	if err := persistStoredManifest(stored); err != nil {
+		return StoredManifest{}, err
+	}
+	return stored, nil
+}
+
+// VerifyDiff is one changed node: its manifest-relative path and the
+// human-readable reasons it no longer matches. Details never quote content.
+type VerifyDiff struct {
+	Path    string   `json:"path"`
+	Details []string `json:"details"`
+}
+
+// VerifyResult is the per-file outcome of comparing an external copy with
+// its manifest. Missing lists manifest nodes absent from the copy,
+// Unexpected lists copy nodes absent from the manifest, and Changed lists
+// nodes present in both that differ. FilesMatched counts regular files
+// that verified; every node kind is checked, but only files are counted.
+// Verifiable is false only when no stored manifest existed, in which case
+// the lists are empty and OK is false — an unverifiable entry is never a
+// pass.
+type VerifyResult struct {
+	OK           bool         `json:"ok"`
+	Verifiable   bool         `json:"verifiable"`
+	Source       string       `json:"source,omitempty"`
+	ExternalPath string       `json:"external_path,omitempty"`
+	ManifestPath string       `json:"manifest_path,omitempty"`
+	ManifestAt   *time.Time   `json:"manifest_written_at,omitempty"`
+	FilesMatched int          `json:"files_matched"`
+	Changed      []VerifyDiff `json:"changed,omitempty"`
+	Missing      []string     `json:"missing,omitempty"`
+	Unexpected   []string     `json:"unexpected,omitempty"`
+}
+
+// VerifyEntry re-walks the external copy of a tracked entry and compares it
+// node-for-node against the manifest persisted at move time: relative
+// paths, kinds, SHA-256 content, sizes, permission modes, symlink targets,
+// and extended attributes where supported. It never writes and never
+// repairs. A manifest naming a different entry fails with a
+// *ManifestIdentityMismatch before the external copy is touched; a missing
+// external copy fails with ErrExternalMissing; a missing manifest fails
+// with ErrNoStoredManifest.
+func VerifyEntry(e *registry.Entry) (VerifyResult, error) {
+	stored, err := loadEntryStoredManifest(e)
+	if err != nil {
+		return VerifyResult{OK: false, Verifiable: false}, err
+	}
+	if _, err := os.Stat(e.ExternalPath); err != nil {
+		return VerifyResult{OK: false, Verifiable: true}, fmt.Errorf("%w: %s", ErrExternalMissing, e.ExternalPath)
+	}
+	got, err := buildManifest(e.ExternalPath)
+	if err != nil {
+		return VerifyResult{OK: false, Verifiable: true}, fmt.Errorf("manifest external copy: %w", err)
+	}
+
+	created := stored.CreatedAt
+	res := VerifyResult{
+		Verifiable:   true,
+		Source:       e.Source,
+		ExternalPath: e.ExternalPath,
+		ManifestPath: ManifestPath(e.ID),
+		ManifestAt:   &created,
+	}
+	res.Changed, res.Missing, res.Unexpected, res.FilesMatched = compareManifestDetailed(stored.Entries, got)
+	res.OK = len(res.Changed) == 0 && len(res.Missing) == 0 && len(res.Unexpected) == 0
+	return res, nil
+}
+
+// maxReportedDriftPaths bounds how many example paths a DriftError lists
+// inline; the rest are summarized as counts.
+const maxReportedDriftPaths = 5
+
+// DriftError reports that the external copy no longer matches the manifest
+// persisted at move time (or last re-baselined). Restore and Undo refuse
+// with it before anything is written: proceeding would promote the drifted
+// external bytes to the sole copy of the data. Operation names the refused
+// command ("restore" or "undo"); callers set it on the error they return.
+type DriftError struct {
+	Operation  string
+	Source     string
+	Changed    []VerifyDiff
+	Missing    []string
+	Unexpected []string
+}
+
+func (e *DriftError) Error() string {
+	op := e.Operation
+	if op == "" {
+		op = "operation"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s refused: the external copy drifted from the stored manifest (%d changed, %d missing, %d unexpected)",
+		op, len(e.Changed), len(e.Missing), len(e.Unexpected))
+	if examples, more := e.examplePaths(); len(examples) > 0 {
+		b.WriteString(":")
+		for _, p := range examples {
+			b.WriteString("\n  " + p)
+		}
+		if more > 0 {
+			fmt.Fprintf(&b, "\n  and %d more", more)
+		}
+	}
+	fmt.Fprintf(&b, "\n%s would make the drifted external copy the only copy of this data. Inspect the drift:\n  extmover verify %s\nIf the current external state is correct, accept it as the new baseline, then run %s again:\n  extmover verify %s --baseline",
+		op, e.Source, op, e.Source)
+	return b.String()
+}
+
+// examplePaths renders up to maxReportedDriftPaths example paths, changed
+// first, then missing, then unexpected, and returns the overflow count.
+func (e *DriftError) examplePaths() (paths []string, more int) {
+	for _, d := range e.Changed {
+		paths = append(paths, "changed: "+d.Path)
+	}
+	for _, p := range e.Missing {
+		paths = append(paths, "missing: "+p)
+	}
+	for _, p := range e.Unexpected {
+		paths = append(paths, "unexpected: "+p)
+	}
+	if len(paths) > maxReportedDriftPaths {
+		return paths[:maxReportedDriftPaths], len(paths) - maxReportedDriftPaths
+	}
+	return paths, 0
+}
+
+// checkStoredManifest compares the external copy's current manifest (got)
+// against the manifest persisted at move time for e. A clean copy returns
+// nil; drift returns a *DriftError. A manifest naming a different entry
+// returns a *ManifestIdentityMismatch before any comparison. An entry with
+// no stored manifest (moved before manifests were kept, or imported)
+// returns an error wrapping ErrNoStoredManifest — callers warn and keep
+// the pre-manifest behaviour.
+// Any other error, such as a corrupt manifest file, is returned as-is and
+// must refuse the operation: corruption is never a pass.
+func checkStoredManifest(e *registry.Entry, got map[string]manifestEntry) error {
+	stored, err := loadEntryStoredManifest(e)
+	if err != nil {
+		return err
+	}
+	changed, missing, unexpected, _ := compareManifestDetailed(stored.Entries, got)
+	if len(changed) == 0 && len(missing) == 0 && len(unexpected) == 0 {
+		return nil
+	}
+	return &DriftError{Source: e.Source, Changed: changed, Missing: missing, Unexpected: unexpected}
+}
+
+// storedManifestGate applies the drift gate shared by Restore and Undo,
+// right after each builds the external copy's manifest and before any
+// write. Drift refuses with the *DriftError (named for op); a missing
+// stored manifest is exactly one stderr warning line and today's
+// behaviour; any other manifest error refuses.
+func storedManifestGate(op string, e *registry.Entry, got map[string]manifestEntry) error {
+	err := checkStoredManifest(e, got)
+	if err == nil {
+		return nil
+	}
+	var drift *DriftError
+	if errors.As(err, &drift) {
+		drift.Operation = op
+		return drift
+	}
+	if errors.Is(err, ErrNoStoredManifest) {
+		fmt.Fprintf(os.Stderr, "warning: skipping stored-manifest drift check for %s: %v\n", ManifestPath(e.ID), err)
+		return nil
+	}
+	return err
+}
+
+// compareManifestDetailed classifies the differences between the recorded
+// manifest (want) and the current copy (got). Every list is sorted by path
+// for stable reporting. Changed reuses the fidelity comparison's per-entry
+// reasoning, so verify and the move-time fidelity check can never disagree
+// about what "changed" means.
+func compareManifestDetailed(want, got map[string]manifestEntry) (changed []VerifyDiff, missing, unexpected []string, matchedFiles int) {
+	for p, w := range want {
+		g, ok := got[p]
+		if !ok {
+			missing = append(missing, displayPath(p))
+			continue
+		}
+		if details := entryDiffs(p, w, g); len(details) > 0 {
+			changed = append(changed, VerifyDiff{Path: displayPath(p), Details: details})
+			continue
+		}
+		if w.Kind == "file" {
+			matchedFiles++
+		}
+	}
+	for p := range got {
+		if _, ok := want[p]; !ok {
+			unexpected = append(unexpected, displayPath(p))
+		}
+	}
+	sort.Slice(changed, func(i, j int) bool { return changed[i].Path < changed[j].Path })
+	sort.Strings(missing)
+	sort.Strings(unexpected)
+	return changed, missing, unexpected, matchedFiles
+}

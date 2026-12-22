@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "cmd": "disks",
+  "generated_at": "2026-12-22T09:00:00Z",
+  "disks": [
+    {
+      "uuid": "5E8F2A1B-C34D-4E5F-9A6B-7C8D9E0F1A2B",
+      "name": "Samsung T7",
+      "mount_point": "/Volumes/Samsung_T7",
+      "free_bytes": 1288490188800,
+      "total_bytes": 2000000000000
+    }
+  ],
+  "internal": {
+    "uuid": "A1B2C3D4-0000-4000-8000-000000000000",
+    "name": "Macintosh HD",
+    "mount_point": "/",
+    "free_bytes": 286000000000,
+    "total_bytes": 994700000000
+  }
+}

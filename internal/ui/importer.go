@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"extmover/internal/disks"
 	"extmover/internal/registry"
@@ -55,6 +56,17 @@ func (m *importModel) resize(w, h int) {
 	m.height = h
 }
 
+// sourceWidth is the display width the checklist can spend on a path: the
+// terminal width minus the "  [✓] " prefix and the " → disk" trailer,
+// floored so a narrow terminal still shows a usable path.
+func (m importModel) sourceWidth(disk string) int {
+	budget := m.width - lipgloss.Width("  [✓] ") - lipgloss.Width(" → ") - lipgloss.Width(disk)
+	if budget < 20 {
+		budget = 20
+	}
+	return budget
+}
+
 func (m importModel) doScan() tea.Cmd {
 	vols := m.vols
 	return func() tea.Msg {
@@ -70,7 +82,7 @@ func (m importModel) doScan() tea.Cmd {
 	}
 }
 
-func (m importModel) update(msg tea.Msg, reg *registry.Registry) (importModel, tea.Cmd) {
+func (m importModel) update(msg tea.Msg) (importModel, tea.Cmd) {
 	var cmd tea.Cmd
 
 	switch m.step {
@@ -109,23 +121,21 @@ func (m importModel) update(msg tea.Msg, reg *registry.Registry) (importModel, t
 					m.checked[m.cursor] = !m.checked[m.cursor]
 				}
 			case key.Matches(msg, keys.Confirm):
-				count := 0
+				var selected []*registry.Entry
 				for i, c := range m.candidates {
 					if !m.checked[i] {
 						continue
 					}
-					e := &registry.Entry{
+					selected = append(selected, &registry.Entry{
 						Source:       c.Source,
 						ExternalPath: c.ExternalPath,
 						DiskUUID:     c.DiskUUID,
 						DiskName:     c.DiskName,
 						Imported:     true,
-					}
-					reg.Add(e)
-					count++
+					})
 				}
 				return m, func() tea.Msg {
-					return importCompleteMsg{count: count}
+					return importCompleteMsg{entries: selected}
 				}
 			}
 		}
@@ -169,7 +179,7 @@ func (m importModel) view() string {
 			if m.checked[i] {
 				prefix = "  [✓] "
 			}
-			line := prefix + shortenPath(c.Source) + " → " + c.DiskName
+			line := prefix + shortenPath(c.Source, m.sourceWidth(c.DiskName)) + " → " + c.DiskName
 			if i == m.cursor {
 				b.WriteString(styleSelected.Render(line) + "\n")
 			} else {

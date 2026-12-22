@@ -2,15 +2,20 @@ package mover
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
+	"syscall"
 
+	"github.com/oklog/ulid/v2"
+
+	"extmover/internal/disks"
 	"extmover/internal/registry"
 )
 
@@ -18,97 +23,347 @@ var (
 	ErrDiskOffline     = errors.New("external disk is offline")
 	ErrExternalMissing = errors.New("external copy not found")
 	ErrAlreadySymlink  = errors.New("source is already a symlink")
+	ErrUnsafeSource    = errors.New("source path holds a real file or directory, refusing to replace it with a symlink")
+)
+
+// Temp-name conventions of the swap files Repair and Restore stage beside
+// the source before renaming it into place. Exported so read-only residue
+// detection (repair --plan) inspects exactly the paths an interrupted
+// operation would have left, instead of restating the names.
+const (
+	RepairTmpSuffix  = ".repair-tmp"
+	RestoreTmpSuffix = ".restore-tmp"
 )
 
 type MoveOptions struct {
+	Context     context.Context
 	Source      string
 	Destination string // full destination path (not parent dir)
 	DiskUUID    string
 	DiskName    string
 	ProgressFn  func(line string)
+	// ProgressCallback, when non-nil, receives structured progress events
+	// at each phase boundary and during the copy. It supplements ProgressFn
+	// (raw rsync lines) with machine-readable phase/byte/file counts.
+	ProgressCallback func(ProgressEvent)
+	// OnPlan, when non-nil, receives the shared preflight plan right before
+	// the first write of an admissible move. It is informational only: a
+	// callback can never make the move proceed or refuse — admissibility
+	// stays entirely with the plan itself.
+	OnPlan func(plan Plan)
 }
 
 type RestoreOptions struct {
-	Entry      *registry.Entry
-	KeepCopy   bool
-	ProgressFn func(line string)
+	Context         context.Context
+	Entry           *registry.Entry
+	KeepCopy        bool
+	ProgressFn      func(line string)
+	ProgressCallback func(ProgressEvent)
+}
+
+// ctxOrBackground returns opts.Context, or context.Background() when nil,
+// so existing call sites that leave Context unset keep working.
+func ctxOrBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
 }
 
 func Move(opts MoveOptions) (*registry.Entry, error) {
+	ctx := ctxOrBackground(opts.Context)
+	progress := &progressEmitter{structured: opts.ProgressCallback, raw: opts.ProgressFn}
 	src, err := filepath.Abs(opts.Source)
 	if err != nil {
 		return nil, fmt.Errorf("resolve source: %w", err)
+	}
+
+	if opts.Destination != "" {
+		opts.Destination, err = filepath.Abs(opts.Destination)
+		if err != nil {
+			return nil, fmt.Errorf("resolve destination: %w", err)
+		}
+	}
+
+	// The shared preflight decides admissibility for every entry point
+	// (CLI, TUI, Finder service): exactly these checks also back
+	// `move --dry-run --json`, so a GUI and the engine cannot disagree
+	// about what may move. Nothing has been written when it refuses.
+	plan := PlanMove(PlanOptions{
+		Source:      src,
+		Destination: opts.Destination,
+		Volume:      disks.Volume{UUID: opts.DiskUUID, Name: opts.DiskName},
+	})
+	if !plan.Admissible {
+		return nil, &PlanError{Plan: plan}
+	}
+	if opts.OnPlan != nil {
+		opts.OnPlan(plan)
+	}
+
+	// The preflight is a preview, and another process can lapse its
+	// predicates before the move's first write: deleting the source,
+	// swapping it for a symlink, or creating the destination. Copying would
+	// then overwrite or merge into the foreign state — and a later fidelity
+	// refusal would RemoveAll that destination, destroying third-party
+	// data. Re-test exactly the lapse-able predicates here; anything lapsed
+	// refuses with the plan-shaped error before any filesystem effect.
+	if lapsed := lapseRecheck(src, opts.Destination); len(lapsed) > 0 {
+		refused := plan
+		refused.Checks = lapsed
+		refused.Admissible = false
+		return nil, &PlanError{Plan: refused}
 	}
 
 	fi, err := os.Lstat(src)
 	if err != nil {
 		return nil, fmt.Errorf("stat source: %w", err)
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return nil, ErrAlreadySymlink
-	}
 
 	dst := opts.Destination
-	if _, err := os.Lstat(dst); err == nil {
-		return nil, fmt.Errorf("destination already exists: %s", dst)
+
+	if err := sameDestinationVolumePath(dst, opts.DiskUUID); err != nil {
+		return nil, err
 	}
 
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return nil, fmt.Errorf("create destination parent: %w", err)
 	}
 
-	// copy
-	if err := copyPath(src, dst, fi.IsDir(), opts.ProgressFn); err != nil {
-		os.RemoveAll(dst)
+	marker := src + MoveBackupSuffix
+	if err := os.Mkdir(marker, 0o700); err != nil {
+		return nil, fmt.Errorf("reserve recovery path %q (an existing path is never replaced): %w", marker, err)
+	}
+	markerInfo, err := os.Lstat(marker)
+	if err != nil {
+		return nil, err
+	}
+	defer removeEmptyMoveMarker(marker, markerInfo)
+
+	backup := filepath.Join(marker, "original")
+	stage, err := os.MkdirTemp(filepath.Dir(dst), ".extmover-copy-")
+	if err != nil {
+		return nil, fmt.Errorf("create private destination staging: %w", err)
+	}
+	stageInfo, err := os.Lstat(stage)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if stillSame(stage, stageInfo) == nil {
+			_ = os.RemoveAll(stage)
+		}
+	}()
+	staged := filepath.Join(stage, "copy")
+
+	// Cancellation is honoured up to the point the verified copy is
+	// published at its destination. Before that point the deferred
+	// cleanups above remove the staging directory and the empty marker,
+	// leaving the source untouched. After moveExclusive(staged, dst)
+	// the pending-move record owns recovery; ctx is not consulted between
+	// the atomic renames so a cancel cannot strand a half-published state.
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("move cancelled before copy: %w", err)
+	}
+
+	progress.emitPhase(PhaseManifest, "building source manifest")
+	srcManifest, err := buildManifest(src)
+	if err != nil {
+		return nil, fmt.Errorf("manifest source: %w", err)
+	}
+	totalBytes, totalFiles := manifestTotals(srcManifest)
+
+	progress.emit(ProgressEvent{
+		Phase:      PhaseCopy,
+		BytesTotal: totalBytes,
+		FilesTotal: totalFiles,
+		Message:    "copying to external volume",
+	})
+	if err := copyPath(ctx, src, staged, fi.IsDir(), opts.ProgressFn); err != nil {
 		return nil, fmt.Errorf("copy: %w", err)
 	}
-
-	// verify size
-	srcSize, err := dirSize(src)
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("move cancelled after copy: %w", err)
+	}
+	progress.emit(ProgressEvent{
+		Phase:      PhaseVerify,
+		BytesDone:  totalBytes,
+		BytesTotal: totalBytes,
+		FilesDone:  totalFiles,
+		FilesTotal: totalFiles,
+		Message:    "verifying copy fidelity",
+	})
+	if err := syncMoveTree(staged); err != nil {
+		return nil, fmt.Errorf("sync external copy: %w", err)
+	}
+	dstManifest, err := buildManifest(staged)
 	if err != nil {
-		os.RemoveAll(dst)
-		return nil, fmt.Errorf("measure source: %w", err)
+		return nil, fmt.Errorf("manifest copy: %w", err)
 	}
-	dstSize, err := dirSize(dst)
+	if diffs := compareManifests(srcManifest, dstManifest); len(diffs) > 0 {
+		return nil, newFidelityError("move", dst, diffs)
+	}
+	stagedInfo, err := os.Lstat(staged)
 	if err != nil {
-		os.RemoveAll(dst)
-		return nil, fmt.Errorf("measure destination: %w", err)
+		return nil, err
 	}
-	if srcSize > 0 && abs64(srcSize-dstSize)*100/srcSize > 1 {
-		os.RemoveAll(dst)
-		return nil, fmt.Errorf("size mismatch: src=%d dst=%d", srcSize, dstSize)
+	entry := &registry.Entry{
+		ID: ulid.Make().String(), Source: src, ExternalPath: dst,
+		DiskUUID: opts.DiskUUID, DiskName: opts.DiskName, SizeBytes: plan.LogicalBytes,
+	}
+	if err := persistManifest(entry.ID, src, dst, dstManifest); err != nil {
+		return nil, fmt.Errorf("persist integrity manifest before moving: %w", err)
+	}
+	intent := PendingMove{Version: pendingMoveVersion, ID: entry.ID, Source: src,
+		Original: backup, ExternalPath: dst, StagedPath: staged, DiskUUID: entry.DiskUUID}
+	if err := persistPendingMove(intent); err != nil {
+		return nil, fmt.Errorf("source unchanged; save pending-move record: %w", err)
+	}
+	if err := checkMoveNodes(src, dst, fi, marker, markerInfo, stage, stageInfo, entry.DiskUUID); err != nil {
+		return nil, fmt.Errorf("source unchanged; inspect pending move %s: %w", entry.ID, err)
+	}
+	progress.emitPhase(PhasePublish, "publishing verified copy")
+	if err := moveExclusive(staged, dst); err != nil {
+		// Exclusive publish did not happen. Nothing needs recovery.
+		if clearErr := retirePendingMove(entry.ID); clearErr != nil {
+			return nil, fmt.Errorf("destination not installed: %w; pending record not retired: %v", err, clearErr)
+		}
+		return nil, fmt.Errorf("destination not installed (existing data never overwritten): %w", err)
+	}
+	if err := syncManifestDir(filepath.Dir(dst)); err != nil {
+		return nil, fmt.Errorf("source unchanged, verified copy left at %q: syncing destination name: %w", dst, err)
+	}
+	if err := stillSame(src, fi); err != nil {
+		return nil, fmt.Errorf("verified copy left at %q: %w", dst, err)
+	}
+	if err := moveExclusive(src, backup); err != nil {
+		return nil, fmt.Errorf("verified destination retained at %q; stage original: %w", dst, err)
+	}
+	if err := installMoveLink(dst, src); err != nil {
+		if undoErr := moveExclusive(backup, src); undoErr != nil {
+			return nil, fmt.Errorf("create link: %w; rollback refused: %v; original at %q, verified copy at %q", err, undoErr, backup, dst)
+		}
+		return nil, fmt.Errorf("create link: %w; original restored, verified copy retained at %q", err, dst)
 	}
 
-	backup := src + ".pre-symlink-backup"
-	if err := os.Rename(src, backup); err != nil {
-		os.RemoveAll(dst)
-		return nil, fmt.Errorf("rename source to backup: %w", err)
+	// Do not attempt to roll back a possibly visible registry update on a
+	// failed sync. Preserve both copies and report their exact locations.
+	retained := func(err error) error {
+		return fmt.Errorf("%w; original retained at %q, verified copy at %q", err, backup, dst)
 	}
-
-	if err := os.Symlink(dst, src); err != nil {
-		// rollback
-		os.Rename(backup, src)
-		os.RemoveAll(dst)
-		return nil, fmt.Errorf("create symlink: %w", err)
+	for _, dir := range []string{marker, filepath.Dir(src)} {
+		if err := syncManifestDir(dir); err != nil {
+			return nil, retained(fmt.Errorf("sync local move: %w", err))
+		}
 	}
-
-	if err := os.RemoveAll(backup); err != nil {
-		// non-fatal: symlink is set up, backup is just disk waste
-		fmt.Fprintf(os.Stderr, "warning: could not remove backup %s: %v\n", backup, err)
+	progress.emitPhase(PhaseRegister, "registering move")
+	_, err = moveRegister(func(r *registry.Registry) error {
+		if !r.AddIfNew(entry) {
+			return fmt.Errorf("source %q already registered; no existing entry was replaced", src)
+		}
+		return nil
+	}, func() {
+		progress.emitPhase(PhaseReclaim, "reclaiming original")
+		if err := reclaimMovedOriginal(entry, backup, fi, stagedInfo, markerInfo, dstManifest); err != nil {
+			entry.ReclaimWarning = fmt.Sprintf("cleanup incomplete: %v; inspect recovery path %q and external copy %q", err, backup, dst)
+			return
+		}
+		if err := syncManifestDir(marker); err != nil {
+			entry.ReclaimWarning = fmt.Sprintf("original removed, but cleanup could not be synced; inspect pending move %s: %v", entry.ID, err)
+			return
+		}
+		if err := retirePendingMove(entry.ID); err != nil {
+			entry.ReclaimWarning = fmt.Sprintf("original reclaimed, but recovery record retirement failed for %s: %v", entry.ID, err)
+		}
+	})
+	if err != nil {
+		return nil, retained(fmt.Errorf("register verified move: %w", err))
 	}
+	progress.emit(ProgressEvent{
+		Phase:      PhaseCompleted,
+		BytesDone:  totalBytes,
+		BytesTotal: totalBytes,
+		FilesDone:  totalFiles,
+		FilesTotal: totalFiles,
+		Message:    "move completed",
+	})
+	return entry, nil
+}
 
-	return &registry.Entry{
-		Source:       src,
-		ExternalPath: dst,
-		DiskUUID:     opts.DiskUUID,
-		DiskName:     opts.DiskName,
-		SizeBytes:    dstSize,
-	}, nil
+// lapseRecheck re-tests, immediately before the first write, the plan
+// predicates another process can lapse between the shared preflight and
+// the move: the source still exists, is still not a symlink, and nothing
+// has appeared at the destination. Each lapse is reported as the failed
+// check of the same name the preflight uses, so the refusal renders — and
+// unwraps to ErrAlreadySymlink — exactly like a preflight refusal.
+func lapseRecheck(src, dst string) []PlanCheck {
+	var checks []PlanCheck
+	fi, err := os.Lstat(src)
+	switch {
+	case err != nil:
+		checks = append(checks, PlanCheck{Name: "source_exists", OK: false,
+			Detail: "source disappeared after preflight: " + src + " (" + err.Error() + ")"})
+	case fi.Mode()&os.ModeSymlink != 0:
+		checks = append(checks, PlanCheck{Name: "source_not_symlink", OK: false,
+			Detail: "source became a symlink after preflight: " + src})
+	}
+	if _, err := os.Lstat(dst); err == nil {
+		checks = append(checks, PlanCheck{Name: "destination_free", OK: false,
+			Detail: "destination appeared after preflight: " + dst})
+	}
+	return checks
+}
+
+// isMountPointPath is a package-level seam so tests can inject the
+// mount-point classification.
+var isMountPointPath = isMountPoint
+
+// isMountPoint reports whether path is the root of a mounted volume: either
+// its device differs from its parent directory's device, or the cleaned
+// path is syntactically a /Volumes/<name> root — the syntactic branch also
+// catches a vanished or unmounted mount point that Stat can no longer
+// classify.
+func isMountPoint(path string) bool {
+	cleaned := filepath.Clean(path)
+	if fi, err := os.Stat(cleaned); err == nil {
+		if parent, err := os.Stat(filepath.Dir(cleaned)); err == nil {
+			dev, devOK := devOf(fi)
+			parentDev, parentDevOK := devOf(parent)
+			if devOK && parentDevOK && dev != parentDev {
+				return true
+			}
+		}
+	}
+	rest, ok := strings.CutPrefix(cleaned, "/Volumes/")
+	return ok && rest != "" && !strings.Contains(rest, "/")
+}
+
+// devOf extracts a FileInfo's device id; ok is false when the platform's
+// syscall stat type is unavailable, so only the syntactic check applies.
+func devOf(fi os.FileInfo) (uint64, bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return uint64(st.Dev), true
 }
 
 func Restore(opts RestoreOptions) error {
+	ctx := ctxOrBackground(opts.Context)
+	progress := &progressEmitter{structured: opts.ProgressCallback, raw: opts.ProgressFn}
 	e := opts.Entry
+
+	// Defence in depth for entries that are already registered: restoring a
+	// mount point would copy the whole volume home and then RemoveAll the
+	// volume itself. Nothing is written on refusal.
+	if isMountPointPath(e.ExternalPath) {
+		return fmt.Errorf("refusing to restore: external path %s is a volume root, not a tracked external copy", e.ExternalPath)
+	}
+
 	src := e.Source
+	if _, err := os.Lstat(src + MoveBackupSuffix); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("pending move recovery at %q; inspect its original before restoring", src+MoveBackupSuffix)
+	}
 
 	fi, err := os.Lstat(src)
 	if err != nil {
@@ -127,18 +382,59 @@ func Restore(opts RestoreOptions) error {
 		return fmt.Errorf("stat external: %w", err)
 	}
 
+	// Verify the restored copy against a manifest of the external original
+	// before any destructive step: the symlink at src stays in place until
+	// the copy is proven equivalent.
+	progress.emitPhase(PhaseManifest, "building external manifest")
+	extManifest, err := buildManifest(e.ExternalPath)
+	if err != nil {
+		return fmt.Errorf("manifest external: %w", err)
+	}
+	totalBytes, totalFiles := manifestTotals(extManifest)
+
+	// Refuse drift from the manifest persisted at move time before anything
+	// is written: restoring would delete the external copy and promote
+	// these bytes to the sole copy. Entries without a stored manifest keep
+	// today's behaviour behind one warning.
+	if err := storedManifestGate("restore", e, extManifest); err != nil {
+		return err
+	}
+
 	tmp := src + ".restore-tmp"
-	if err := copyPath(e.ExternalPath, tmp, extFi.IsDir(), opts.ProgressFn); err != nil {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("restore cancelled before copy: %w", err)
+	}
+	progress.emit(ProgressEvent{
+		Phase:      PhaseCopy,
+		BytesTotal: totalBytes,
+		FilesTotal: totalFiles,
+		Message:    "copying back from external volume",
+	})
+	if err := copyPath(ctx, e.ExternalPath, tmp, extFi.IsDir(), opts.ProgressFn); err != nil {
 		os.RemoveAll(tmp)
 		return fmt.Errorf("copy back: %w", err)
 	}
-
-	// verify
-	extSize, _ := dirSize(e.ExternalPath)
-	tmpSize, _ := dirSize(tmp)
-	if extSize > 0 && abs64(extSize-tmpSize)*100/extSize > 1 {
+	if err := ctx.Err(); err != nil {
 		os.RemoveAll(tmp)
-		return fmt.Errorf("restore size mismatch: ext=%d tmp=%d", extSize, tmpSize)
+		return fmt.Errorf("restore cancelled after copy: %w", err)
+	}
+
+	progress.emit(ProgressEvent{
+		Phase:      PhaseVerify,
+		BytesDone:  totalBytes,
+		BytesTotal: totalBytes,
+		FilesDone:  totalFiles,
+		FilesTotal: totalFiles,
+		Message:    "verifying restore copy",
+	})
+	tmpManifest, err := buildManifest(tmp)
+	if err != nil {
+		os.RemoveAll(tmp)
+		return fmt.Errorf("manifest restore copy: %w", err)
+	}
+	if diffs := compareManifests(extManifest, tmpManifest); len(diffs) > 0 {
+		os.RemoveAll(tmp)
+		return newFidelityError("restore", tmp, diffs)
 	}
 
 	if err := os.Remove(src); err != nil {
@@ -148,7 +444,10 @@ func Restore(opts RestoreOptions) error {
 
 	if err := os.Rename(tmp, src); err != nil {
 		// Try to re-create symlink so we don't leave things broken
-		os.Symlink(e.ExternalPath, src)
+		if symErr := os.Symlink(e.ExternalPath, src); symErr != nil {
+			os.RemoveAll(tmp)
+			return fmt.Errorf("rename restored copy: %w (and restoring symlink failed: %v)", err, symErr)
+		}
 		os.RemoveAll(tmp)
 		return fmt.Errorf("rename restored copy: %w", err)
 	}
@@ -158,53 +457,117 @@ func Restore(opts RestoreOptions) error {
 			fmt.Fprintf(os.Stderr, "warning: could not remove external copy %s: %v\n", e.ExternalPath, err)
 		}
 	}
+	progress.emit(ProgressEvent{
+		Phase:      PhaseCompleted,
+		BytesDone:  totalBytes,
+		BytesTotal: totalBytes,
+		FilesDone:  totalFiles,
+		FilesTotal: totalFiles,
+		Message:    "restore completed",
+	})
 	return nil
 }
 
+// Repair relinks a tracked entry whose source symlink is broken or missing.
+//
+// The source path is classified with Lstat before any mutation: a real file
+// or directory there is refused with ErrUnsafeSource and left byte-for-byte
+// intact. The replacement target is the recorded external path, or — after a
+// remount — the same relative path under the disk's current mount point,
+// verified to exist before anything is written. A missing source is linked
+// directly; an existing symlink is replaced by creating the new link beside
+// it and renaming it over the old one, so a failure leaves the prior link in
+// place. The entry's ExternalPath is updated only after the replacement
+// symlink is in place — or, when the link already sits on the live target
+// (the crash window of an interrupted repair), immediately: the completion
+// is then registry-only and writes nothing to the filesystem.
 func Repair(e *registry.Entry, currentMountPoint string) error {
-	// Check if symlink target is accessible
-	if _, err := os.Stat(e.ExternalPath); err == nil {
-		return nil // already fine
+	if _, err := os.Lstat(e.Source + MoveBackupSuffix); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("pending move recovery at %q; run repair --plan before changing the link", e.Source+MoveBackupSuffix)
+	}
+	hadSymlink := false
+	fi, err := os.Lstat(e.Source)
+	switch {
+	case err == nil && fi.Mode()&os.ModeSymlink != 0:
+		hadSymlink = true
+	case err == nil:
+		return fmt.Errorf("%w: %s", ErrUnsafeSource, e.Source)
+	case errors.Is(err, fs.ErrNotExist):
+		// source missing — recreated below
+	default:
+		return fmt.Errorf("stat source: %w", err)
 	}
 
-	if currentMountPoint == "" {
-		return ErrDiskOffline
+	desired := e.ExternalPath
+	if _, err := os.Stat(desired); err != nil {
+		if currentMountPoint == "" {
+			return ErrDiskOffline
+		}
+		// Disk is mounted but the recorded path is gone — recompute the
+		// external path under the new mount point and verify it exists.
+		oldMount := volumeRoot(e.ExternalPath)
+		if oldMount == "" {
+			return ErrExternalMissing
+		}
+		rel := strings.TrimPrefix(e.ExternalPath, oldMount)
+		newExternal := filepath.Join(currentMountPoint, rel)
+		if _, err := os.Stat(newExternal); err != nil {
+			return ErrExternalMissing
+		}
+		desired = newExternal
 	}
 
-	// Disk is mounted but path changed — recompute external path under new mount point
-	// ExternalPath was <oldMount>/<rest>; find the relative part after old mount
-	oldMount := volumeRoot(e.ExternalPath)
-	if oldMount == "" {
-		return ErrExternalMissing
-	}
-	rel := strings.TrimPrefix(e.ExternalPath, oldMount)
-	newExternal := filepath.Join(currentMountPoint, rel)
-
-	if _, err := os.Stat(newExternal); err != nil {
-		return ErrExternalMissing
-	}
-
-	// Fix symlink: remove old, create new
-	if err := os.Remove(e.Source); err != nil {
-		return fmt.Errorf("remove broken symlink: %w", err)
-	}
-	if err := os.Symlink(newExternal, e.Source); err != nil {
+	if hadSymlink {
+		if target, err := os.Readlink(e.Source); err == nil &&
+			filepath.Clean(target) == filepath.Clean(desired) {
+			// Already linked to the live target — the filesystem needs no
+			// change, but a previous repair may have crashed between the
+			// link swap and the registry persist, leaving the entry
+			// recorded under the old mount point. Complete the repair
+			// registry-side only; the caller persists e.
+			if desired != e.ExternalPath {
+				e.ExternalPath = desired
+			}
+			return nil
+		}
+		// Build the replacement beside the old link and swap it in, so a
+		// failure leaves the prior link in place.
+		tmp := e.Source + RepairTmpSuffix
+		_ = os.Remove(tmp)
+		if err := os.Symlink(desired, tmp); err != nil {
+			return fmt.Errorf("create repaired symlink: %w", err)
+		}
+		if err := os.Rename(tmp, e.Source); err != nil {
+			os.Remove(tmp)
+			return fmt.Errorf("replace symlink: %w", err)
+		}
+	} else if err := os.Symlink(desired, e.Source); err != nil {
 		return fmt.Errorf("create repaired symlink: %w", err)
 	}
-	e.ExternalPath = newExternal
+
+	if desired != e.ExternalPath {
+		e.ExternalPath = desired
+	}
 	return nil
 }
 
-func copyPath(src, dst string, isDir bool, progressFn func(string)) error {
+// copyPath is a package-level variable so tests can substitute copy
+// implementations that simulate corrupted or incomplete copies. The ctx
+// parameter is honoured by the default implementation through
+// exec.CommandContext: cancelling ctx kills the copy subprocess.
+var copyPath = func(ctx context.Context, src, dst string, isDir bool, progressFn func(string)) error {
 	if isDir {
-		return rsyncDir(src, dst, progressFn)
+		return rsyncDir(ctx, src, dst, progressFn)
 	}
-	return dittoFile(src, dst)
+	return dittoFile(ctx, src, dst)
 }
 
-func rsyncDir(src, dst string, progressFn func(string)) error {
+// --extended-attributes (Apple rsync 2.6.9 -E, openrsync) preserves extended
+// attributes so copies pass the manifest's xattr comparison; -a already
+// covers modes, timestamps, and symlinks, -H hard links.
+func rsyncDir(ctx context.Context, src, dst string, progressFn func(string)) error {
 	srcArg := strings.TrimRight(src, "/") + "/"
-	cmd := exec.Command("rsync", "-aH", "--progress", srcArg, dst+"/")
+	cmd := exec.CommandContext(ctx, "rsync", "-aH", "--extended-attributes", "--progress", srcArg, dst+"/")
 	if progressFn != nil {
 		pr, pw := io.Pipe()
 		cmd.Stdout = pw
@@ -229,31 +592,8 @@ func rsyncDir(src, dst string, progressFn func(string)) error {
 	return cmd.Run()
 }
 
-func dittoFile(src, dst string) error {
-	return exec.Command("ditto", src, dst).Run()
-}
-
-func dirSize(path string) (int64, error) {
-	out, err := exec.Command("du", "-sk", path).Output()
-	if err != nil {
-		return 0, err
-	}
-	fields := strings.Fields(string(out))
-	if len(fields) == 0 {
-		return 0, fmt.Errorf("unexpected du output")
-	}
-	kb, err := strconv.ParseInt(fields[0], 10, 64)
-	if err != nil {
-		return 0, err
-	}
-	return kb * 1024, nil
-}
-
-func abs64(v int64) int64 {
-	if v < 0 {
-		return -v
-	}
-	return v
+func dittoFile(ctx context.Context, src, dst string) error {
+	return exec.CommandContext(ctx, "ditto", src, dst).Run()
 }
 
 // volumeRoot returns the /Volumes/<name> prefix of a path, or "".

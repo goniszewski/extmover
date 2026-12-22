@@ -1,0 +1,35 @@
+{
+  "v": 1,
+  "cmd": "history",
+  "generated_at": "2026-09-30T19:08:57Z",
+  "events": [
+    {
+      "at": "2026-09-30T21:07:57.978592+02:00",
+      "event": "move",
+      "entry_id": "01M3SVESM83YQXAW030V98N1Z2",
+      "source": "/tmp/extmover-q30f.Mn317b/home/src/Photos",
+      "external_path": "/Volumes/extmover-fixture/extmover/Photos"
+    },
+    {
+      "at": "2026-09-30T21:08:08.05704+02:00",
+      "event": "import",
+      "entry_id": "01M3SVF3FDK3H4EGDPSAYZCJME",
+      "source": "/tmp/extmover-q30f.Mn317b/home/src/Archive",
+      "external_path": "/Volumes/extmover-fixture/extmover/Archive"
+    },
+    {
+      "at": "2026-09-30T21:08:24.33002+02:00",
+      "event": "repair",
+      "entry_id": "01M3SVF3FDK3H4EGDPSAYZCJME",
+      "source": "/tmp/extmover-q30f.Mn317b/home/src/Archive",
+      "external_path": "/Volumes/extmover-fixture/extmover/Archive"
+    },
+    {
+      "at": "2026-09-30T21:08:24.356785+02:00",
+      "event": "undo",
+      "entry_id": "01M3SVF3FDK3H4EGDPSAYZCJME",
+      "source": "/tmp/extmover-q30f.Mn317b/home/src/Archive",
+      "external_path": "/Volumes/extmover-fixture/extmover/Archive"
+    }
+  ]
+}

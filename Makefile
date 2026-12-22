@@ -1,23 +1,88 @@
 GO := go
 BIN := bin/extmover
 INSTALL_DIR := $(HOME)/bin
+DIST_DIR := dist
 
-.PHONY: build install test clean service-install
+# Build metadata reported by `extmover version` / `version --json`.
+# Overridable; without git the fallbacks stay truthful ("dev", "unknown").
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+LDFLAGS := -X main.cliVersion=$(VERSION) -X main.buildCommit=$(COMMIT)
+
+.PHONY: build install test clean service-install \
+        build-universal dist checksums release \
+        uninstall
 
 build:
 	mkdir -p bin
-	$(GO) build -o $(BIN) ./cmd/extmover
+	$(GO) build -ldflags '$(LDFLAGS)' -o $(BIN) ./cmd/extmover
 
 install: build
 	mkdir -p $(INSTALL_DIR)
 	install -m 755 $(BIN) $(INSTALL_DIR)/extmover
+	@if [ -f docs/extmover.1 ]; then \
+		mkdir -p $(HOME)/.local/share/man/man1 && \
+		install -m 644 docs/extmover.1 $(HOME)/.local/share/man/man1/extmover.1 && \
+		echo "Installed man page to $(HOME)/.local/share/man/man1/extmover.1"; \
+	fi
 	@echo "Installed to $(INSTALL_DIR)/extmover"
 
 test:
 	$(GO) test ./...
 
 clean:
-	rm -rf bin
+	rm -rf bin $(DIST_DIR)
 
 service-install: install
 	./finder-service/install.sh
+
+# --- Release engineering (P2) ---
+
+# Build universal binary (arm64 + amd64) using Go's native cross-compilation
+# and lipo to merge. Requires Xcode command line tools for lipo.
+build-universal:
+	mkdir -p $(DIST_DIR)
+	GOARCH=arm64 $(GO) build -ldflags '$(LDFLAGS)' -o $(DIST_DIR)/extmover-arm64 ./cmd/extmover
+	GOARCH=amd64 $(GO) build -ldflags '$(LDFLAGS)' -o $(DIST_DIR)/extmover-amd64 ./cmd/extmover
+	lipo -create -output $(DIST_DIR)/extmover $(DIST_DIR)/extmover-arm64 $(DIST_DIR)/extmover-amd64
+	rm $(DIST_DIR)/extmover-arm64 $(DIST_DIR)/extmover-amd64
+	@echo "Universal binary: $(DIST_DIR)/extmover"
+	@file $(DIST_DIR)/extmover
+
+# Generate SHA-256 checksums for all files in dist/. SHA256SUMS itself is
+# excluded: a self-referential line would fail `shasum -a 256 -c SHA256SUMS`.
+checksums:
+	@echo "Generating SHA-256 checksums..."
+	@cd $(DIST_DIR) && shasum -a 256 $$(ls | grep -v '^SHA256SUMS$$') > SHA256SUMS 2>/dev/null || true
+	@cat $(DIST_DIR)/SHA256SUMS 2>/dev/null || echo "No files in $(DIST_DIR)/ to checksum"
+
+# Full release: universal binary + checksums + archive.
+dist: build-universal
+	cd $(DIST_DIR) && tar -czf extmover-$(VERSION)-darwin-universal.tar.gz extmover
+	$(MAKE) checksums
+	@echo ""
+	@echo "Release artifacts in $(DIST_DIR)/:"
+	@ls -la $(DIST_DIR)/
+
+# Alias for dist.
+release: dist
+
+# Non-destructive uninstall: removes the binary and Finder service but
+# NEVER touches the registry, journal, manifests, or any relocated data.
+uninstall:
+	@echo "Non-destructive uninstall of extmover..."
+	@echo "This removes the binary and Finder service integration."
+	@echo "Your registry, journal, manifests, and relocated data are NOT touched."
+	@echo ""
+	@if [ -f "$(INSTALL_DIR)/extmover" ]; then \
+		rm -f "$(INSTALL_DIR)/extmover" && echo "Removed $(INSTALL_DIR)/extmover"; \
+	else \
+		echo "Binary not found at $(INSTALL_DIR)/extmover (already removed?)"; \
+	fi
+	@if [ -d "$(HOME)/Library/Services/ExtMover.workflow" ]; then \
+		rm -rf "$(HOME)/Library/Services/ExtMover.workflow" && echo "Removed Finder Quick Action"; \
+	fi
+	@echo ""
+	@echo "Uninstall complete. Your data and registry are safe."
+	@echo "To fully remove all extmover state, manually delete:"
+	@echo "  ~/Library/Application Support/extmover/"

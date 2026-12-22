@@ -7,6 +7,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"extmover/internal/disks"
+	"extmover/internal/journal"
 	"extmover/internal/registry"
 )
 
@@ -18,6 +19,7 @@ const (
 	screenRestore
 	screenImport
 	screenDisks
+	screenRepair
 	screenHelp
 )
 
@@ -36,16 +38,27 @@ type moveCompleteMsg struct {
 	err   error
 }
 type restoreCompleteMsg struct {
-	entryID string
-	err     error
+	entryID      string
+	source       string
+	externalPath string
+	err          error
 }
 type importCompleteMsg struct {
-	count int
-	err   error
+	entries []*registry.Entry
+	err     error
 }
 type switchScreenMsg struct{ s screen }
 type startRestoreMsg struct{ entry *registry.Entry }
-type repairDoneMsg struct{ err error }
+type repairDoneMsg struct {
+	entryID      string
+	source       string
+	externalPath string
+	err          error
+}
+type pathActionDoneMsg struct {
+	action pathAction
+	err    error
+}
 type progressMsg struct{ line string }
 type refreshVolsMsg struct{}
 
@@ -64,12 +77,18 @@ type App struct {
 	status  string
 	errMsg  string
 	loading bool
+	// regDone/volsDone record that each startup load finished, whatever it
+	// produced: ListExternal returns a nil slice when no external disk is
+	// mounted, so nil-ness of the results cannot stand in for completion.
+	regDone  bool
+	volsDone bool
 
 	list    listModel
 	moveW   moveModel
 	restore restoreModel
 	importW importModel
 	disksP  disksPanelModel
+	repair  repairModel
 }
 
 func NewApp() *App {
@@ -78,6 +97,19 @@ func NewApp() *App {
 		loading: true,
 		list:    newListModel(),
 	}
+}
+
+// busyNotice is the footer shown while an operation runs; every key that
+// could abandon the operation is refused while it is on screen.
+const busyNotice = "operation in progress — wait for it to finish"
+
+// busy reports whether a move, restore or confirmed repair is in its
+// progress step, i.e. its operation is running and its completion message
+// has not arrived yet.
+func (a *App) busy() bool {
+	return (a.screen == screenMove && a.moveW.step == moveStepProgress) ||
+		(a.screen == screenRestore && a.restore.step == restoreStepProgress) ||
+		(a.screen == screenRepair && a.repair.step == repairStepProgress)
 }
 
 func (a *App) Init() tea.Cmd {
@@ -109,27 +141,33 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.importW.resize(msg.Width, inner)
 		case screenDisks:
 			a.disksP.resize(msg.Width, inner)
+		case screenRepair:
+			a.repair.resize(msg.Width, inner)
 		}
 		return a, nil
 
 	case regLoadedMsg:
+		a.regDone = true
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
 		} else {
 			a.reg = msg.reg
 			a.list.setEntries(a.reg, a.vols)
 		}
-		a.loading = a.vols == nil
+		a.loading = !a.regDone || !a.volsDone
 		return a, nil
 
 	case volsLoadedMsg:
-		if msg.err == nil {
+		a.volsDone = true
+		if msg.err != nil {
+			a.errMsg = msg.err.Error()
+		} else {
 			a.vols = msg.vols
 			if a.reg != nil {
 				a.list.setEntries(a.reg, a.vols)
 			}
 		}
-		a.loading = a.reg == nil
+		a.loading = !a.regDone || !a.volsDone
 		return a, nil
 
 	case refreshVolsMsg:
@@ -139,30 +177,66 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case moveCompleteMsg:
-		a.screen = screenList
+		// Return to the list only if the move's own screen is still
+		// showing; this completion also ends the busy state.
+		if a.screen == screenMove {
+			a.screen = screenList
+		}
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
-		} else if msg.entry != nil {
-			a.reg.Add(msg.entry)
-			if err := registry.Save(a.reg); err != nil {
+		} else if msg.entry == nil {
+			a.errMsg = "move finished but produced no entry — not recorded"
+		} else {
+			reg, err := registry.Load()
+			if err != nil {
 				a.errMsg = err.Error()
+			} else {
+				a.reg = reg
+				a.status = fmt.Sprintf("Moved: %s", msg.entry.Source)
+				if msg.entry.ReclaimWarning != "" {
+					a.status = "Moved; " + msg.entry.ReclaimWarning
+				}
+				// The move is complete and registered; journal it. A journal
+				// failure never fails the move (reported on stderr only).
+				journal.Event(journal.Record{
+					Event:        journal.Move,
+					EntryID:      msg.entry.ID,
+					Source:       msg.entry.Source,
+					ExternalPath: msg.entry.ExternalPath,
+				})
 			}
 			a.list.setEntries(a.reg, a.vols)
-			a.status = fmt.Sprintf("Moved: %s", msg.entry.Source)
 		}
 		return a, nil
 
 	case restoreCompleteMsg:
-		a.screen = screenList
+		// Return to the list only if the restore's own screen is still
+		// showing; this completion also ends the busy state.
+		if a.screen == screenRestore {
+			a.screen = screenList
+		}
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
 		} else {
-			a.reg.Remove(msg.entryID)
-			if err := registry.Save(a.reg); err != nil {
+			reg, err := registry.Mutate(func(r *registry.Registry) error {
+				r.Remove(msg.entryID)
+				return nil
+			})
+			if err != nil {
 				a.errMsg = err.Error()
+			} else {
+				a.reg = reg
+				a.status = "Restored successfully"
+				// The restore is complete and the entry untracked; journal it
+				// so the path's history outlives its registry entry.
+				journal.Event(journal.Record{
+					Event:        journal.Restore,
+					EntryID:      msg.entryID,
+					Source:       msg.source,
+					ExternalPath: msg.externalPath,
+				})
 			}
 			a.list.setEntries(a.reg, a.vols)
-			a.status = "Restored successfully"
 		}
 		return a, nil
 
@@ -171,11 +245,33 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
 		} else {
-			if err := registry.Save(a.reg); err != nil {
+			var added []*registry.Entry
+			reg, err := registry.Mutate(func(r *registry.Registry) error {
+				for _, e := range msg.entries {
+					if r.AddIfNew(e) {
+						added = append(added, e)
+					}
+				}
+				return nil
+			})
+			if err != nil {
 				a.errMsg = err.Error()
+			} else {
+				a.reg = reg
+				a.status = fmt.Sprintf("Imported %d entries", len(added))
+				// One record per entry actually imported; already-registered
+				// sources are skipped by AddIfNew and record nothing, matching
+				// the CLI import path and the documented contract.
+				for _, e := range added {
+					journal.Event(journal.Record{
+						Event:        journal.Import,
+						EntryID:      e.ID,
+						Source:       e.Source,
+						ExternalPath: e.ExternalPath,
+					})
+				}
 			}
 			a.list.setEntries(a.reg, a.vols)
-			a.status = fmt.Sprintf("Imported %d entries", msg.count)
 		}
 		return a, nil
 
@@ -186,14 +282,58 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.status = ""
 		return a, nil
 
+	case startRepairMsg:
+		// The preview was built read-only; a load or lookup failure keeps
+		// the list on screen and reports why in the footer.
+		if msg.err != nil {
+			a.errMsg = msg.err.Error()
+			return a, nil
+		}
+		a.repair = newRepairModel(msg.entry, msg.plan)
+		a.repair.resize(a.width, a.height-4)
+		a.screen = screenRepair
+		a.errMsg = ""
+		a.status = ""
+		return a, nil
+
 	case repairDoneMsg:
+		// Return to the list only if the repair's own screen is still
+		// showing; this completion also ends the busy state.
+		if a.screen == screenRepair {
+			a.screen = screenList
+		}
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
 		} else {
-			if err := registry.Save(a.reg); err != nil {
-				a.errMsg = err.Error()
+			// doRepair persisted the repair in its own transaction; refresh
+			// the in-memory copy from disk.
+			if r, err := registry.Load(); err == nil {
+				a.reg = r
+				a.list.setEntries(a.reg, a.vols)
 			}
 			a.status = "Repaired"
+			// The repair is persisted; journal it with the (possibly
+			// relinked) external path the link now points at.
+			journal.Event(journal.Record{
+				Event:        journal.Repair,
+				EntryID:      msg.entryID,
+				Source:       msg.source,
+				ExternalPath: msg.externalPath,
+			})
+		}
+		return a, nil
+
+	case pathActionDoneMsg:
+		// Navigation actions never touch the registry or the table, so the
+		// selection survives both success and failure. The footer always
+		// reflects the latest action outcome, so a stale error cannot mask
+		// a later success.
+		if msg.err != nil {
+			a.errMsg = msg.err.Error()
+			a.status = ""
+		} else {
+			a.errMsg = ""
+			a.status = msg.action.successLabel()
 		}
 		return a, nil
 
@@ -207,6 +347,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.moveW.resize(a.width, a.height-4)
 		}
 		if msg.s == screenImport {
+			if a.reg == nil {
+				a.errMsg = "registry not loaded — import unavailable"
+				a.screen = screenList
+				return a, nil
+			}
 			a.importW = newImportModel(a.vols, a.reg)
 			a.importW.resize(a.width, a.height-4)
 			extraCmd = tea.Batch(a.importW.spinner.Tick, a.importW.doScan())
@@ -218,8 +363,21 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, extraCmd
 
 	case tea.KeyMsg:
+		// A running move or restore owns the TUI until its completion
+		// message arrives: the registry write and journal record happen
+		// then, so leaving earlier would strand an untracked link or a
+		// half-restored source. Every key is refused; the footer carries
+		// the busy notice.
+		if a.busy() {
+			return a, nil
+		}
 		if key.Matches(msg, keys.Quit) && a.screen == screenList {
-			return a, tea.Quit
+			// The list filter owns the keyboard while it is open: every
+			// printable key (including "q") must reach the filter input,
+			// so only ctrl+c still quits here.
+			if !a.list.filtering || msg.String() == "ctrl+c" {
+				return a, tea.Quit
+			}
 		}
 		if key.Matches(msg, keys.Back) && a.screen != screenList {
 			a.screen = screenList
@@ -237,9 +395,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case screenRestore:
 		a.restore, cmd = a.restore.update(msg)
 	case screenImport:
-		a.importW, cmd = a.importW.update(msg, a.reg)
+		a.importW, cmd = a.importW.update(msg)
 	case screenDisks:
 		a.disksP, cmd = a.disksP.update(msg, a)
+	case screenRepair:
+		a.repair, cmd = a.repair.update(msg)
 	}
 	return a, cmd
 }
@@ -262,15 +422,20 @@ func (a *App) View() string {
 			body = a.importW.view()
 		case screenDisks:
 			body = a.disksP.view()
+		case screenRepair:
+			body = a.repair.view()
 		case screenHelp:
 			body = helpView()
 		}
 	}
 
 	footer := shortHelp()
-	if a.errMsg != "" {
+	switch {
+	case a.busy():
+		footer = styleWarn.Render("⏳ " + busyNotice)
+	case a.errMsg != "":
 		footer = styleError.Render("✗ " + a.errMsg)
-	} else if a.status != "" {
+	case a.status != "":
 		footer = styleOK.Render("✓ " + a.status)
 	}
 
@@ -283,9 +448,16 @@ func helpView() string {
 
   m        Move a file/directory to external disk
   r        Restore selected entry to original location
-  f        Repair a broken symlink
+  f        Preview the selected entry's repair plan, confirm to relink
+  s        Reveal the selected entry's source link in Finder
+  o        Reveal the destination (external copy) in Finder
+  O        Open the destination in Finder
+  y        Copy the source path to the clipboard
+  Y        Copy the destination path to the clipboard
+  v        Open the destination volume in Finder
   i        Import existing symlinks from disk scan
   d        Show external disks panel
+  t        Toggle the low-space warning for the selected disk (disks panel)
   /        Filter entries
   esc      Go back / cancel
   enter    Confirm action
@@ -294,4 +466,3 @@ func helpView() string {
   q        Quit
 `
 }
-
