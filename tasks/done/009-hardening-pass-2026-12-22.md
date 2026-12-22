@@ -49,7 +49,16 @@
   macOS permission prompt on the rebuilt (re-signed) test-host binary in
   this desktop session. Next step: re-run on a session where the test
   host binary is already approved, or investigate the spawn prompt;
-  do not delete or weaken the test.
+  do not delete or weaken the test. Verified instead:
+  `AppStateTests` (32) + new `PresetRemeasureTests` (2) pass with all
+  changes compiled in; the app target builds clean.
+- **FSEvents latency tests flake on this machine (environmental).**
+  `TestWatcherSymlinkReplacementLatency` (and sibling latency tests in
+  `internal/fsevents`) exceed their 1s budget in this session — and fail
+  identically on the untouched baseline commit `0218915` run in a separate
+  worktree (1.5s vs 1s budget), so this is machine/session conditions,
+  not a regression from this pass. All other Go packages pass fresh
+  (`-count=1`).
 - **Physical-drive unplug/remount** (tasks/in-progress/004) — needs a
   disposable physical drive; not touched.
 - **Finder Quick Action automated coverage** (tasks/todo/002) — manual
