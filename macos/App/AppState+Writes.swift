@@ -117,25 +117,41 @@ extension AppState {
     /// - Parameters:
     ///   - source: The absolute path to relocate.
     ///   - diskUUID: The destination disk's UUID.
-    func runMove(source: String, diskUUID: String) {
-        guard canRunWrites else { return }
+    ///   - onSettled: Optional callback invoked on the main actor once the
+    ///     operation finishes, with true when it completed and false when
+    ///     it failed or never started. Batch UIs use it to run confirmed
+    ///     items strictly one at a time: the write seam cancels any
+    ///     in-flight operation when a new one starts, so a naive loop
+    ///     would silently cancel every item but the last.
+    func runMove(source: String, diskUUID: String, onSettled: ((Bool) -> Void)? = nil) {
+        guard canRunWrites else { onSettled?(false); return }
         let command = WriteCommand.move(source: source, diskUUID: diskUUID)
         startWrite(command) { result in
             self.finishMove(source: source, result: result)
+            onSettled?(self.writePhaseSucceeded)
         } runOperation: { runner in
             await runner.run(command)
         }
     }
 
     /// Starts a restore operation. Requires explicit user confirmation.
-    func runRestore(source: String, keepCopy: Bool) {
-        guard canRunWrites else { return }
+    /// `onSettled` behaves as in `runMove`.
+    func runRestore(source: String, keepCopy: Bool, onSettled: ((Bool) -> Void)? = nil) {
+        guard canRunWrites else { onSettled?(false); return }
         let command = WriteCommand.restore(source: source, keepCopy: keepCopy)
         startWrite(command) { result in
             self.finishRestore(source: source, result: result)
+            onSettled?(self.writePhaseSucceeded)
         } runOperation: { runner in
             await runner.run(command)
         }
+    }
+
+    /// True when the last finished write published a completed phase.
+    /// Read immediately after a finish* call, inside its closure.
+    private var writePhaseSucceeded: Bool {
+        if case .completed = writePhase { return true }
+        return false
     }
 
     /// Starts a repair (mutating relink) operation. Requires explicit
@@ -235,8 +251,11 @@ extension AppState {
                     writePhase = .completed(WriteResult(
                         command: .move(source: source, diskUUID: report.disk?.uuid ?? ""),
                         report: .move(report), finishedAt: now()))
-                    // A successful move changes the registry: refresh.
+                    // A successful move changes the registry and reclaims
+                    // local space: refresh, and re-measure the suggestions
+                    // dashboard if it is showing measured sizes.
                     refresh()
+                    remeasurePresetSizesIfLoaded()
                 } else if let error = report.error {
                     writePhase = .failed(.refused(error))
                 } else {
@@ -263,8 +282,10 @@ extension AppState {
                     writePhase = .completed(WriteResult(
                         command: .restore(source: source, keepCopy: report.keptCopy),
                         report: .restore(report), finishedAt: now()))
-                    // A successful restore removes the entry: refresh.
+                    // A successful restore removes the entry and returns
+                    // local data: refresh and re-measure if loaded.
                     refresh()
+                    remeasurePresetSizesIfLoaded()
                 } else if let error = report.error {
                     writePhase = .failed(.refused(error))
                 } else {
@@ -325,6 +346,7 @@ extension AppState {
                         command: .undo,
                         report: .undo(report), finishedAt: now()))
                     refresh()
+                    remeasurePresetSizesIfLoaded()
                 } else if let error = report.error {
                     writePhase = .failed(.refused(error))
                 } else {
