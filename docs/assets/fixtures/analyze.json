@@ -1,0 +1,94 @@
+{
+  "v": 1,
+  "cmd": "analyze",
+  "generated_at": "2026-12-22T09:00:00Z",
+  "path": "/Users/demo/Library/Caches",
+  "logical_bytes": 15608000000,
+  "file_count": 48112,
+  "dir_count": 1893,
+  "symlink_count": 12,
+  "truncated": false,
+  "errs": [],
+  "tree": {
+    "name": "Caches",
+    "path": "/Users/demo/Library/Caches",
+    "kind": "directory",
+    "size_bytes": 15608000000,
+    "children": [
+      {
+        "name": "build",
+        "path": "/Users/demo/Library/Caches/build",
+        "kind": "directory",
+        "size_bytes": 10860000000,
+        "children": [
+          {
+            "name": "swift-modulecache",
+            "path": "/Users/demo/Library/Caches/build/swift-modulecache",
+            "kind": "directory",
+            "size_bytes": 6120000000,
+            "children": []
+          },
+          {
+            "name": "clang",
+            "path": "/Users/demo/Library/Caches/build/clang",
+            "kind": "directory",
+            "size_bytes": 4740000000,
+            "children": []
+          }
+        ]
+      },
+      {
+        "name": "CrashReporter",
+        "path": "/Users/demo/Library/Caches/CrashReporter",
+        "kind": "directory",
+        "size_bytes": 2300000000,
+        "children": []
+      },
+      {
+        "name": "pip",
+        "path": "/Users/demo/Library/Caches/pip",
+        "kind": "directory",
+        "size_bytes": 1200000000,
+        "children": []
+      },
+      {
+        "name": "com.apple.Safari",
+        "path": "/Users/demo/Library/Caches/com.apple.Safari",
+        "kind": "directory",
+        "size_bytes": 890000000,
+        "children": []
+      },
+      {
+        "name": "Homebrew",
+        "path": "/Users/demo/Library/Caches/Homebrew",
+        "kind": "directory",
+        "size_bytes": 310000000,
+        "children": [
+          {
+            "name": "api",
+            "path": "/Users/demo/Library/Caches/Homebrew/api",
+            "kind": "directory",
+            "size_bytes": 190000000,
+            "children": []
+          },
+          {
+            "name": "downloads",
+            "path": "/Users/demo/Library/Caches/Homebrew/downloads",
+            "kind": "directory",
+            "size_bytes": 120000000,
+            "children": []
+          }
+        ]
+      },
+      {
+        "name": "CocoaPods",
+        "path": "/Users/demo/Library/Caches/CocoaPods",
+        "kind": "directory",
+        "size_bytes": 48000000,
+        "children": []
+      }
+    ],
+    "other_bytes": 0,
+    "other_count": 0
+  }
+}

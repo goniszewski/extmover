@@ -1,0 +1,110 @@
+{
+  "v": 1,
+  "cmd": "presets",
+  "generated_at": "2026-12-22T09:00:00Z",
+  "presets": null,
+  "detected": [
+    {
+      "id": "npm-cache",
+      "name": "npm cache",
+      "description": "Downloaded package tarballs and metadata. Fully regenerable on the next install.",
+      "category": "package-manager",
+      "method": "symlink",
+      "paths": ["~/.npm"],
+      "found_path": "/Users/demo/.npm",
+      "regenerable": true,
+      "size_bytes": 16660000000
+    },
+    {
+      "id": "build-caches",
+      "name": "Generic Build Caches",
+      "description": "Compiler and build-tool caches shared by several toolchains. Regenerable on demand.",
+      "category": "build-cache",
+      "method": "symlink",
+      "paths": ["~/Library/Caches/build"],
+      "found_path": "/Users/demo/Library/Caches/build",
+      "regenerable": true,
+      "size_bytes": 10860000000
+    },
+    {
+      "id": "pnpm-store",
+      "name": "pnpm store",
+      "description": "Content-addressable package store used by pnpm projects. Regenerable on the next install.",
+      "category": "package-manager",
+      "method": "symlink",
+      "paths": ["~/.local/share/pnpm"],
+      "found_path": "/Users/demo/.local/share/pnpm",
+      "regenerable": true,
+      "size_bytes": 4770000000
+    },
+    {
+      "id": "lm-studio-models",
+      "name": "LM Studio models",
+      "description": "Downloaded LLM weights used by LM Studio.",
+      "category": "ai-models",
+      "method": "native-config",
+      "paths": ["~/.lmstudio/models"],
+      "found_path": "/Users/demo/.lmstudio/models",
+      "native_config_hint": "Change the model download directory in LM Studio Settings → Advanced → Model download path, pointing it at the external disk.",
+      "regenerable": false,
+      "warning": "Relocate via LM Studio's own settings rather than a symlink — the app resolves model paths itself and a symlink can confuse its model browser.",
+      "size_bytes": 2840000000
+    },
+    {
+      "id": "cargo-cache",
+      "name": "Cargo cache",
+      "description": "Registry index, crate downloads, and build artifacts for Rust projects.",
+      "category": "package-manager",
+      "method": "symlink",
+      "paths": ["~/.cargo"],
+      "found_path": "/Users/demo/.cargo",
+      "regenerable": true,
+      "size_bytes": 1470000000
+    },
+    {
+      "id": "xcode-derived-data",
+      "name": "Xcode DerivedData",
+      "description": "Xcode build cache and intermediate files. Fully regenerable on next build.",
+      "category": "build-cache",
+      "method": "native-config",
+      "paths": ["Library/Developer/Xcode/DerivedData"],
+      "found_path": "/Users/demo/Library/Developer/Xcode/DerivedData",
+      "native_config_hint": "Set a custom DerivedData location in Xcode Preferences → Locations → Derived Data → Custom, pointing to the external path.",
+      "regenerable": true,
+      "size_bytes": 620000000
+    },
+    {
+      "id": "homebrew-cache",
+      "name": "Homebrew cache",
+      "description": "Downloaded bottles and casks. Fully regenerable on the next install or upgrade.",
+      "category": "package-manager",
+      "method": "symlink",
+      "paths": ["~/Library/Caches/Homebrew"],
+      "found_path": "/Users/demo/Library/Caches/Homebrew",
+      "regenerable": true,
+      "size_bytes": 310000000
+    },
+    {
+      "id": "cocoapods-cache",
+      "name": "CocoaPods cache",
+      "description": "Podspec repository cache and downloaded pod archives.",
+      "category": "mobile-dev",
+      "method": "symlink",
+      "paths": ["~/Library/Caches/CocoaPods"],
+      "found_path": "/Users/demo/Library/Caches/CocoaPods",
+      "regenerable": true,
+      "size_bytes": 48000000
+    },
+    {
+      "id": "huggingface-cache",
+      "name": "HuggingFace cache",
+      "description": "Downloaded models and datasets cached by the transformers libraries.",
+      "category": "ai-models",
+      "method": "symlink",
+      "paths": ["~/.cache/huggingface"],
+      "found_path": "/Users/demo/.cache/huggingface",
+      "regenerable": true,
+      "size_bytes": 6000000
+    }
+  ]
+}

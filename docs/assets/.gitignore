@@ -1,0 +1,6 @@
+# Off-screen debug-capture artifacts, not used by the README.
+# AppKit-backed controls (segmented pickers, search field) and the panel's
+# scroll content render as placeholders in ImageRenderer, so these two
+# PNGs are not README material. links.png is captured natively instead.
+manager.png
+panel.png

@@ -97,7 +97,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // unless the user opted out — the toggle lives in the tutorial
         // window itself and in Settings, and persists across launches.
         // Dispatched after the Manager open so the tutorial ends frontmost.
-        if TutorialLaunch.shouldShowOnLaunch() {
+        // A debug capture run never shows it: the capture renders the
+        // tutorial off-screen itself and terminates.
+        #if DEBUG
+        let isCapturing = DebugCapture.requested()
+        #else
+        let isCapturing = false
+        #endif
+        if TutorialLaunch.shouldShowOnLaunch() && !isCapturing {
             DispatchQueue.main.async { [weak self] in
                 self?.tutorialWindow.open()
             }

@@ -14,7 +14,10 @@ struct DashboardView: View {
     /// ManagerView owns the top-level tab selection; the dashboard asks
     /// it to switch when a suggestion is reviewed.
     var onReviewPath: (String) -> Void
-
+    /// Off-screen renderers (ImageRenderer) draw ScrollView content
+    /// blank; the debug capture sets this false to render the same
+    /// content directly and drives the data loading explicitly.
+    var wrapsInScrollView = true
     /// The suggestion whose Quick move popover is presented, if any.
     @State private var quickMoveSuggestion: AppState.SpaceSuggestion?
 
@@ -34,32 +37,42 @@ struct DashboardView: View {
     }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    headlineSection(scrollToSuggestions: {
+        if wrapsInScrollView {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    contentStack {
                         withAnimation(.easeInOut(duration: 0.25)) {
                             proxy.scrollTo("suggestions", anchor: .top)
                         }
-                    })
-                    suggestionsSection.id("suggestions")
-                    activitySection
-                    diskHealthSection
+                    }
                 }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .onAppear { loadOnAppear() }
             }
-            .onAppear {
-                // Auto-measure only when nothing was ever measured: a fresh
-                // survey walks multi-GB caches, so re-running it on every
-                // appearance would hammer the disk. Re-measuring is an
-                // explicit action (Measure again / Try again).
-                if state.presetSizes == nil, case .idle = state.presetSizesPhase {
-                    state.loadPresetSizes()
-                }
-                state.loadActivityFeed()
-            }
+        } else {
+            contentStack(scrollToSuggestions: {})
         }
+    }
+
+    private func contentStack(scrollToSuggestions: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            headlineSection(scrollToSuggestions: scrollToSuggestions)
+            suggestionsSection.id("suggestions")
+            activitySection
+            diskHealthSection
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func loadOnAppear() {
+        // Auto-measure only when nothing was ever measured: a fresh
+        // survey walks multi-GB caches, so re-running it on every
+        // appearance would hammer the disk. Re-measuring is an
+        // explicit action (Measure again / Try again).
+        if state.presetSizes == nil, case .idle = state.presetSizesPhase {
+            state.loadPresetSizes()
+        }
+        state.loadActivityFeed()
     }
 
     // MARK: - Headline

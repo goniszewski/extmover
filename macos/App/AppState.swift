@@ -736,7 +736,8 @@ struct EntryDiagnostics: Equatable {
 #if DEBUG
 /// DEBUG-only diagnostics runner serving golden fixture files from launch
 /// arguments (`--fixture-verify <file> --fixture-history <file>
-/// --fixture-plan <file>`): the detail UI can be exercised and captured
+/// --fixture-plan <file> --fixture-presets <file> --fixture-analyze <file>`):
+/// the detail UI can be exercised and captured
 /// without spawning any child and without touching a real registry. The
 /// file's bytes come back as a captured exit-0 stdout — the identical
 /// decode path as production.
@@ -745,7 +746,7 @@ struct FixtureDiagnosticRunner: DiagnosticRunning {
 
     init(arguments: [String] = ProcessInfo.processInfo.arguments) {
         var map: [String: URL] = [:]
-        for command in ["verify", "history", "plan"] {
+        for command in ["verify", "history", "plan", "presets", "analyze"] {
             guard let i = arguments.firstIndex(of: "--fixture-\(command)"), i + 1 < arguments.count else { continue }
             map[command] = URL(fileURLWithPath: arguments[i + 1])
         }

@@ -89,15 +89,15 @@ struct ProcessCLIRunner: CLIRunning {
 
 #if DEBUG
 /// Debug-only runner serving golden fixture files from launch arguments:
-/// `--fixture-version <path> --fixture-status <path> --fixture-disks <path>`.
-/// Lets the UI be exercised (screenshots, demos) without spawning a child;
-/// the decode path is identical to production.
+/// `--fixture-version <path> --fixture-status <path> --fixture-disks <path>
+/// --fixture-presets <path>`. Lets the UI be exercised (screenshots, demos)
+/// without spawning a child; the decode path is identical to production.
 struct FixtureCLIRunner: CLIRunning {
     let fixtures: [String: URL]
 
     init(arguments: [String] = ProcessInfo.processInfo.arguments) {
         var map: [String: URL] = [:]
-        for command in ["version", "status", "disks"] {
+        for command in ["version", "status", "disks", "presets"] {
             guard let i = arguments.firstIndex(of: "--fixture-\(command)"), i + 1 < arguments.count else { continue }
             map[command] = URL(fileURLWithPath: arguments[i + 1])
         }
