@@ -47,8 +47,10 @@ Session: P0+P1 complete, P2 release engineering substantially complete
 ### P2 — Documentation
 - [x] **README overhaul** — Updated with all new features and commands.
 - [x] **Man page** — `docs/extmover.1` for Unix man system.
-- [ ] **Security review** — Formal security audit of the move engine,
-  especially the pending-move recovery paths.
+- [x] **Security review** — Done 2026-12-22 (Sunfire depth scan, 93 files,
+  24 sub-agents): 0 critical/high/medium, 3 low findings — see
+  `tasks/backlog/006-security-review-findings.md`. Report artifacts under
+  `.sunfire/runs/20261222-124812-49359b/` (git-ignored).
 
 ### P3 — Future Enhancements
 - [x] **FSEvents-based monitoring** — Done 2026-12-20 (ADR-0011):
