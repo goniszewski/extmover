@@ -16,25 +16,31 @@ struct DashboardView: View {
     var onReviewPath: (String) -> Void
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                headlineSection
-                suggestionsSection
-                activitySection
-                diskHealthSection
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    headlineSection(scrollToSuggestions: {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            proxy.scrollTo("suggestions", anchor: .top)
+                        }
+                    })
+                    suggestionsSection.id("suggestions")
+                    activitySection
+                    diskHealthSection
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .onAppear {
-            // Auto-measure only when nothing was ever measured: a fresh
-            // survey walks multi-GB caches, so re-running it on every
-            // appearance would hammer the disk. Re-measuring is an
-            // explicit action (Measure again / Try again).
-            if state.presetSizes == nil, case .idle = state.presetSizesPhase {
-                state.loadPresetSizes()
+            .onAppear {
+                // Auto-measure only when nothing was ever measured: a fresh
+                // survey walks multi-GB caches, so re-running it on every
+                // appearance would hammer the disk. Re-measuring is an
+                // explicit action (Measure again / Try again).
+                if state.presetSizes == nil, case .idle = state.presetSizesPhase {
+                    state.loadPresetSizes()
+                }
+                state.loadActivityFeed()
             }
-            state.loadActivityFeed()
         }
     }
 
@@ -55,7 +61,7 @@ struct DashboardView: View {
         }
     }
 
-    private var headlineSection: some View {
+    private func headlineSection(scrollToSuggestions: @escaping () -> Void) -> some View {
         HStack(alignment: .center, spacing: 16) {
             ZStack {
                 Circle()
@@ -69,6 +75,16 @@ struct DashboardView: View {
                 headlineContent
             }
             Spacer()
+            // The donut only exists when both numbers are real: a
+            // measured reclaimable total and the internal volume's used
+            // bytes. Otherwise the right side stays empty.
+            if let bytes = state.potentialFreeBytes,
+               let internalVolume = state.disks?.internalVolume,
+               let slices = DonutSplit.slices(reclaimable: bytes,
+                                              used: internalVolume.usedBytes) {
+                ReclaimDonutChart(slices: slices,
+                                  onSelectReclaimable: scrollToSuggestions)
+            }
         }
         .padding(16)
         .extTintedCard(color: headlineColor)
