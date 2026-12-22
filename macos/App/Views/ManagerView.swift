@@ -28,18 +28,6 @@ struct ManagerView: View {
             toolbar
             Divider()
             if app.phase == .ready, let status = app.status {
-                // Top-level view switcher (Links / Transfer)
-                Picker("View", selection: $selectedView) {
-                    ForEach(ManagerTopLevelView.allCases) { view in
-                        Label(view.label, systemImage: view.icon).tag(view)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                Divider()
-
                 switch selectedView {
                 case .dashboard:
                     DashboardView(state: app) { path in
@@ -300,16 +288,38 @@ struct ManagerView: View {
 
     private var filterBar: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) { filterControls }
-            VStack(alignment: .leading, spacing: 8) { filterControls }
+            // One compact row at the default window width: filters on the
+            // left, path search on the right. Picker labels are hidden —
+            // the segmented values are self-describing and each picker
+            // keeps an explicit accessibility label — and the fixed
+            // min/ideal widths are gone: they totalled ~900pt, wider than
+            // the window, which is what forced the stacked fallback.
+            HStack(spacing: 8) {
+                sortPicker
+                scopePicker
+                diskPicker
+                Spacer(minLength: 0)
+                searchField
+                resetButton
+            }
+            // Narrow windows: two compact rows, still label-free.
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    sortPicker
+                    scopePicker
+                    diskPicker
+                }
+                HStack(spacing: 8) {
+                    searchField
+                    resetButton
+                }
+            }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
     }
 
-    @ViewBuilder
-    private var filterControls: some View {
-        // Sort picker (Gap 12)
+    private var sortPicker: some View {
         Picker("Sort", selection: $filter.sort) {
             ForEach(ManagerSort.allCases) { sort in
                 Text(sort.label).tag(sort)
@@ -317,10 +327,12 @@ struct ManagerView: View {
         }
         .pickerStyle(.segmented)
         .controlSize(.small)
-        .frame(minWidth: 180, idealWidth: 220)
+        .labelsHidden()
         .accessibilityLabel("Sort order")
         .accessibilityValue(filter.sort.label)
+    }
 
+    private var scopePicker: some View {
         Picker("Show", selection: $filter.scope) {
             ForEach(ManagerScope.allCases) { scope in
                 Text(scope.label).tag(scope)
@@ -328,14 +340,13 @@ struct ManagerView: View {
         }
         .pickerStyle(.segmented)
         .controlSize(.small)
-        .frame(minWidth: 190, idealWidth: 210)
+        .labelsHidden()
         .accessibilityLabel("Show")
         .accessibilityValue(filter.scope.label)
+    }
 
-        diskPicker
-
-        searchField
-
+    @ViewBuilder
+    private var resetButton: some View {
         if filter.isActive {
             Button("Reset") { filter = ManagerFilter() }
                 .controlSize(.small)
@@ -354,7 +365,7 @@ struct ManagerView: View {
         }
         .pickerStyle(.menu)
         .controlSize(.small)
-        .frame(minWidth: 140, idealWidth: 180)
+        .labelsHidden()
         .accessibilityLabel("Disk")
         .disabled(disks.isEmpty)
     }
@@ -382,7 +393,7 @@ struct ManagerView: View {
         .padding(.horizontal, 6)
         .padding(.vertical, 3)
         .background(.quinary, in: RoundedRectangle(cornerRadius: 6))
-        .frame(minWidth: 170, idealWidth: 230, maxWidth: 300)
+        .frame(minWidth: 160, idealWidth: 240, maxWidth: 320)
     }
 
     // MARK: - Empty state (Gap 11)
@@ -409,10 +420,28 @@ struct ManagerView: View {
     // MARK: - Toolbar
 
     private var toolbar: some View {
-        HStack {
-            Text("Extmover Manager").font(.headline)
-            LastCheckedLabel(date: app.lastChecked, isRefreshing: app.isRefreshing)
-            Spacer()
+        // The view switcher carries four segments, so at the minimum window
+        // width the full toolbar cannot fit: ViewThatFits drops the
+        // last-checked label first rather than clipping any control.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                viewPicker
+                LastCheckedLabel(date: app.lastChecked, isRefreshing: app.isRefreshing)
+                Spacer()
+                toolbarActions
+            }
+            HStack(spacing: 10) {
+                viewPicker
+                Spacer()
+                toolbarActions
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private var toolbarActions: some View {
+        HStack(spacing: 8) {
             WriteOperationButtons(
                 state: app,
                 selectedEntry: app.status?.entries.first { $0.id == app.selectedEntryID }
@@ -421,7 +450,24 @@ struct ManagerView: View {
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(app.phase != .ready)
         }
-        .padding(10)
+    }
+
+    /// Top-level view switcher (Links / Transfer), carried by the toolbar
+    /// so it costs no dedicated row. The native title bar already shows
+    /// the window title, so the content no longer repeats it; the picker
+    /// label is hidden (its values are self-describing) while the
+    /// accessibility label is kept explicit.
+    private var viewPicker: some View {
+        Picker("View", selection: $selectedView) {
+            ForEach(ManagerTopLevelView.allCases) { view in
+                Label(view.label, systemImage: view.icon).tag(view)
+            }
+        }
+        .pickerStyle(.segmented)
+        .controlSize(.small)
+        .labelsHidden()
+        .disabled(app.phase != .ready)
+        .accessibilityLabel("View")
     }
 
     // MARK: - Gate

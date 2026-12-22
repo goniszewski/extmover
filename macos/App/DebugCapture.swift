@@ -30,11 +30,13 @@ enum DebugCapture {
 
             // Manager: rendered with the same light-scheme off-screen setup;
             // wrapsInScrollView=false because ImageRenderer draws ScrollView
-            // content blank.
+            // content blank. The frame matches the Manager window's default
+            // content size (see ManagerWindowController.makeWindow) so the
+            // capture shows the layout users actually get on first open.
             let managerView = ManagerView(wrapsInScrollView: false)
                 .environmentObject(app)
                 .environment(\.colorScheme, .light)
-                .frame(width: 640, height: 720)
+                .frame(width: 820, height: 780)
                 .background(Color.white)
             let manager = ImageRenderer(content: managerView)
             manager.scale = 2
