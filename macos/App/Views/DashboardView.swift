@@ -15,6 +15,24 @@ struct DashboardView: View {
     /// it to switch when a suggestion is reviewed.
     var onReviewPath: (String) -> Void
 
+    /// The suggestion whose Quick move popover is presented, if any.
+    @State private var quickMoveSuggestion: AppState.SpaceSuggestion?
+
+    private var writeInFlight: Bool {
+        if case .running = state.writePhase { return true }
+        return false
+    }
+
+    /// Why Quick move is disabled right now, nil when it can run. The
+    /// button stays visible but disabled with this as its tooltip —
+    /// never a silent no-op.
+    private var quickMoveDisabledReason: String? {
+        if writeInFlight { return "A write operation is already running — wait for it to finish." }
+        if state.disks?.disks.isEmpty ?? true { return "No external disk is mounted." }
+        if !state.canRunWrites { return "Write operations are unavailable (CLI not ready)." }
+        return nil
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -242,6 +260,9 @@ struct DashboardView: View {
             legendRow
             suggestionRows
         }
+        .popover(item: $quickMoveSuggestion) { suggestion in
+            QuickMovePopover(state: state, suggestion: suggestion)
+        }
     }
 
     private var suggestionRows: some View {
@@ -341,6 +362,13 @@ struct DashboardView: View {
                 onReviewPath(suggestion.path)
             }
             .controlSize(.small)
+            Button("Move…") {
+                quickMoveSuggestion = suggestion
+            }
+            .controlSize(.small)
+            .disabled(quickMoveDisabledReason != nil)
+            .help(quickMoveDisabledReason
+                  ?? "Quick move: pick a destination and confirm — the data is copied and verified, and a symlink is left at the original path.")
         }
         .padding(10)
         .extCard()

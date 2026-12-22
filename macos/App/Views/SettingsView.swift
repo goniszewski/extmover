@@ -10,6 +10,9 @@ struct SettingsView: View {
     /// `ProcessCLIRunner.bundled()` reads; an empty string means the
     /// bundled CLI (the runner treats empty and absent identically).
     @AppStorage(CLIPathHealth.overrideDefaultsKey) private var cliPathOverride = ""
+    /// The Quick move default destination — the same UserDefaults key
+    /// QuickMovePopover reads; empty means automatic (fullest disk).
+    @AppStorage(DefaultDestination.defaultsKey) private var defaultDestinationUUID = ""
 
     var body: some View {
         Form {
@@ -36,6 +39,18 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
+            }
+            Section("Quick move") {
+                Picker("Default destination", selection: $defaultDestinationUUID) {
+                    Text("Automatic — fullest disk").tag("")
+                    ForEach(app.disks?.disks ?? [], id: \.uuid) { disk in
+                        Text("\(disk.name) · \(DiskCard.bytes(disk.freeBytes)) free").tag(disk.uuid)
+                    }
+                }
+                .pickerStyle(.menu)
+                Text("Preselected destination for Move… on the Home suggestions. A different disk can always be picked for a single move — or set as the new default right in the Move… popover.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
