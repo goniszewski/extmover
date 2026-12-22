@@ -53,11 +53,12 @@ killall Finder
 A SwiftUI + AppKit app (menu-bar popover + Manager window) that bundles the CLI: a Home dashboard with measured reclaim suggestions and one-click Quick move, a Links browser with Verify/Restore/Repair, Transfer, and a Space treemap analyzer.
 
 ```sh
-make -C macos build
+make -C macos build        # dev build → macos/build/DerivedData/.../Extmover.app
+make -C macos dmg          # shippable self-signed DMG → dist/Extmover-<version>.dmg
 open macos/build/DerivedData/Build/Products/Debug/Extmover.app
 ```
 
-Requires Xcode (ad-hoc signing, local build only). Details: [macos/README.md](macos/README.md).
+Requires Xcode (ad-hoc signing, local build only). The DMG is ad-hoc signed (no Apple Developer account): a locally created image opens directly; a downloaded copy prompts once — right-click → Open. Details: [macos/README.md](macos/README.md).
 
 ## What it does
 

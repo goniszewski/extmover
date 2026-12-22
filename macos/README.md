@@ -37,13 +37,33 @@ make -C macos all          # builds CLI (GOMODCACHE override), runs tests, build
 open macos/build/DerivedData/Build/Products/Debug/Extmover.app
 ```
 
-- Requires Xcode with a macOS SDK. Signing is ad-hoc (`-` identity) — local
-  build only, no distribution readiness is implied or claimed.
+- Requires Xcode with a macOS SDK. Signing is ad-hoc (`-` identity) — no
+  Apple Developer account (see `docs/adr/0009`; Developer ID signing and
+  notarization stay deferred).
 - The Go CLI is embedded after `xcodebuild` by the `assemble` step in
   `macos/Makefile` (ad-hoc-signed at `<bundle>/Contents/Resources/cli/extmover`,
   then the bundle is re-sealed); `make -C macos build` is the entry point.
 - This host's default Go module cache is corrupted; `GOMODCACHE`
   defaults to the documented workaround override in `macos/Makefile`.
+
+## Distribution (self-signed DMG)
+
+```sh
+make -C macos dmg          # Release build → ad-hoc sign → dist/Extmover-<version>.dmg
+```
+
+Produces `dist/Extmover-<version>.dmg` (gitignored artifact directory) with
+the Release-built app and an `Applications` symlink for drag-install. The
+app, the embedded CLI, and the DMG file itself are all ad-hoc signed, and
+`dist/SHA256SUMS` is refreshed so the artifact is verifiable with
+`shasum -a 256 -c dist/SHA256SUMS`.
+
+Gatekeeper behavior, stated truthfully: a locally created DMG carries no
+quarantine flag, so it opens directly. A copy downloaded by someone else
+prompts once — **right-click → Open** accepts the ad-hoc signature (or
+`xattr -d com.apple.quarantine` on the app). This is not Developer ID
+signing and not notarization; it identifies the build as yours, nothing
+more.
 
 ## What the app shows
 
@@ -84,9 +104,13 @@ tccutil reset SystemPolicyRemovableVolumes dev.goniszewski.extmover.app
 
 ## Debug affordances (DEBUG builds only)
 
-`--fixture-version <file> --fixture-status <file> --fixture-disks <file>`
-launch arguments serve golden JSON fixture files instead of spawning the CLI
-(same decode path), useful for screenshots and UI states.
+`--fixture-version <file> --fixture-status <file> --fixture-disks <file>
+--fixture-presets <file>` launch arguments serve golden JSON fixture files
+instead of spawning the CLI (same decode path), useful for screenshots and
+UI states; `--fixture-verify/--fixture-history/--fixture-plan/--fixture-analyze`
+serve the diagnostic seams. `--debug-capture <dir>` renders the Manager,
+panel, Home dashboard, Space analyzer, and tutorial window to PNGs off-screen
+and terminates — see `docs/assets/fixtures/` for the README screenshot set.
 
 ## Layout
 

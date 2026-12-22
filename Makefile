@@ -49,10 +49,11 @@ build-universal:
 	@echo "Universal binary: $(DIST_DIR)/extmover"
 	@file $(DIST_DIR)/extmover
 
-# Generate SHA-256 checksums for all files in dist/.
+# Generate SHA-256 checksums for all files in dist/. SHA256SUMS itself is
+# excluded: a self-referential line would fail `shasum -a 256 -c SHA256SUMS`.
 checksums:
 	@echo "Generating SHA-256 checksums..."
-	@cd $(DIST_DIR) && shasum -a 256 * > SHA256SUMS 2>/dev/null || true
+	@cd $(DIST_DIR) && shasum -a 256 $$(ls | grep -v '^SHA256SUMS$$') > SHA256SUMS 2>/dev/null || true
 	@cat $(DIST_DIR)/SHA256SUMS 2>/dev/null || echo "No files in $(DIST_DIR)/ to checksum"
 
 # Full release: universal binary + checksums + archive.
