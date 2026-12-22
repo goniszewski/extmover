@@ -196,6 +196,22 @@ extension AppState {
         let category: String
         let regenerable: Bool
         let method: String
+        /// The preset's own caution text, when it carries one (e.g.
+        /// "LM Studio may not follow symlinks for model loading").
+        let warning: String?
+
+        /// The hover tooltip for the row's icon and regenerable badge:
+        /// what the icon means, plus the preset's own warning when it
+        /// carries one. Kept on the model so tests can pin the copy.
+        var iconHelpText: String {
+            let meaning = regenerable
+                ? "Regenerable — the tool that owns this data recreates it on its own after a move (re-download, rebuild, or prune)."
+                : "Not regenerable — moving this data will not bring it back automatically."
+            if let warning, !warning.isEmpty {
+                return "\(meaning) Warning: \(warning)"
+            }
+            return meaning
+        }
     }
 
     /// Detected candidates ranked by measured size, largest first.
@@ -208,7 +224,8 @@ extension AppState {
                                    sizeBytes: $0.sizeBytes ?? 0,
                                    category: $0.category,
                                    regenerable: $0.regenerable,
-                                   method: $0.method) }
+                                   method: $0.method,
+                                   warning: $0.warning) }
             .sorted { a, b in
                 if a.sizeBytes != b.sizeBytes { return a.sizeBytes > b.sizeBytes }
                 return a.name < b.name

@@ -175,13 +175,13 @@ struct DashboardView: View {
                 if state.presetSizes == nil {
                     measuringPlaceholder(measured: measured, total: total)
                 } else {
-                    suggestionRows
+                    suggestionList
                 }
             case let .failed(message):
                 if state.presetSizes == nil {
                     failurePlaceholder(message)
                 } else {
-                    suggestionRows
+                    suggestionList
                 }
             case .idle, .loaded:
                 if state.suggestions.isEmpty {
@@ -191,9 +191,40 @@ struct DashboardView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    suggestionRows
+                    suggestionList
                 }
             }
+        }
+    }
+
+    /// The icon legend, shown above the rows whenever suggestions are
+    /// listed. The icons encode regenerability; each row's icon and
+    /// badge also carry a hover tooltip with the full explanation
+    /// (SpaceSuggestion.iconHelpText).
+    private var legendRow: some View {
+        HStack(spacing: 16) {
+            Label {
+                Text("regenerable — comes back on its own")
+            } icon: {
+                Image(systemName: "arrow.clockwise.circle")
+                    .foregroundStyle(DesignSystem.success)
+            }
+            Label {
+                Text("not regenerable — won't come back automatically")
+            } icon: {
+                Image(systemName: "folder.circle")
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+    }
+
+    private var suggestionList: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            legendRow
+            suggestionRows
         }
     }
 
@@ -268,6 +299,7 @@ struct DashboardView: View {
             Image(systemName: suggestion.regenerable ? "arrow.clockwise.circle" : "folder.circle")
                 .foregroundStyle(suggestion.regenerable ? DesignSystem.success : .secondary)
                 .frame(width: 20)
+                .help(suggestion.iconHelpText)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(suggestion.name)
@@ -280,6 +312,7 @@ struct DashboardView: View {
                             .padding(.vertical, 1)
                             .background(DesignSystem.successLight, in: Capsule())
                             .foregroundStyle(DesignSystem.success)
+                            .help(suggestion.iconHelpText)
                     }
                 }
                 MonoText(suggestion.path, size: MonoSize.caption2, color: .secondary)

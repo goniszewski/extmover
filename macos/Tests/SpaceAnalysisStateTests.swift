@@ -54,6 +54,7 @@ final class SpaceAnalysisStateTests: XCTestCase {
       {"id":"xcode-archives","name":"Xcode Archives","description":"d","category":"build-output",
        "method":"symlink","paths":["Library/Developer/Xcode/Archives"],
        "found_path":"/Users/test/Library/Developer/Xcode/Archives","regenerable":false,
+       "warning":"Archives are needed for App Store submission and crash symbolication.",
        "size_bytes":2000000000}
     ]}
     """
@@ -174,6 +175,44 @@ final class SpaceAnalysisStateTests: XCTestCase {
         let app = appWith(diagnostics: FakeDiagnosticRunner())
         XCTAssertNil(app.potentialFreeBytes)
         XCTAssertTrue(app.suggestions.isEmpty)
+    }
+
+    // MARK: - Suggestion icon tooltips
+
+    func testSuggestionIconHelpTextExplainsRegenerability() {
+        let regenerable = AppState.SpaceSuggestion(id: "a", name: "A", path: "/a", sizeBytes: 1,
+                                                   category: "c", regenerable: true, method: "m",
+                                                   warning: nil)
+        XCTAssertTrue(regenerable.iconHelpText.contains("recreates it on its own"))
+        XCTAssertFalse(regenerable.iconHelpText.contains("Warning:"),
+                       "no warning means no warning suffix")
+
+        let plain = AppState.SpaceSuggestion(id: "b", name: "B", path: "/b", sizeBytes: 1,
+                                             category: "c", regenerable: false, method: "m",
+                                             warning: nil)
+        XCTAssertTrue(plain.iconHelpText.contains("will not bring it back automatically"))
+        XCTAssertFalse(plain.iconHelpText.contains("Warning:"))
+    }
+
+    func testSuggestionHelpTextAppendsPresetWarning() {
+        let fake = FakeDiagnosticRunner(presets: .captured(.json(Self.presetsJSON)))
+        let app = appWith(diagnostics: fake)
+        app.loadPresetSizes()
+        XCTAssertTrue(pump { app.presetSizes != nil })
+
+        guard let archives = app.suggestions.first(where: { $0.name == "Xcode Archives" }) else {
+            return XCTFail("expected the Xcode Archives suggestion")
+        }
+        XCTAssertEqual(archives.warning,
+                       "Archives are needed for App Store submission and crash symbolication.")
+        XCTAssertTrue(archives.iconHelpText.contains(
+            "Warning: Archives are needed for App Store submission"))
+
+        guard let npm = app.suggestions.first(where: { $0.name == "npm Cache" }) else {
+            return XCTFail("expected the npm Cache suggestion")
+        }
+        XCTAssertNil(npm.warning)
+        XCTAssertFalse(npm.iconHelpText.contains("Warning:"))
     }
 
     func testActivityFeedLoadsNewestLastAsEmitted() {
