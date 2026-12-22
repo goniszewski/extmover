@@ -135,7 +135,7 @@ make test          # Go tests
 make -C macos all  # embed CLI, run Swift tests, build the app
 ```
 
-CI runs locally only (private repository) — run lint, tests, and build before pushing. Architecture decisions live in [docs/adr/](docs/adr/). README screenshots regenerate from the synthetic fixtures in [docs/assets/fixtures/](docs/assets/fixtures/): home/space/tutorial via the app's DEBUG capture mode (see `macos/App/DebugCapture.swift`), links as a native window capture (AppKit-backed pickers don't render off-screen).
+CI runs locally first — run lint, tests, and build before pushing (see [AGENTS.md](AGENTS.md)). Architecture decisions live in [docs/adr/](docs/adr/). README screenshots regenerate from the synthetic fixtures in [docs/assets/fixtures/](docs/assets/fixtures/): home/space/tutorial via the app's DEBUG capture mode (see `macos/App/DebugCapture.swift`), links as a native window capture (AppKit-backed pickers don't render off-screen).
 
 ## License
 
