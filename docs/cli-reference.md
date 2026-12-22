@@ -130,25 +130,26 @@ extmover
 ```bash
 extmover list [--json]                  # list tracked entries
 extmover status [--json]                # live state of every entry (always exits 0)
-extmover move <src> [--to <disk>] [--dry-run] [--json]
+extmover move <src> [--to <disk>] [--dry-run] [--json] [--progress-json]
                                         # plan (--dry-run) or perform a move
 extmover plan <root>... [--to <disk>] [--json]
                                         # reclaimable-space planner: what could
                                         # be moved out of the chosen folders
                                         # (strictly read-only)
-extmover undo [--dry-run|--apply] [--json]
+extmover undo [--dry-run|--apply] [--json] [--progress-json]
                                         # reverse the most recent move
 extmover verify <src> [--baseline] [--json]
                                         # compare the external copy with its SHA-256 manifest
 extmover history [<src>] [--json]       # lifecycle journal, optionally filtered to one source
-extmover restore <src> [--keep]         # restore in place
+extmover restore <src> [--keep] [--json] [--progress-json]
+                                        # restore in place
 extmover repair [--plan] [<src>] [--json]
                                         # repair center: --plan is the read-only
                                         # plan; without it, relink one source
                                         # after a fresh preflight
 extmover import [<root>...]             # scan roots for unregistered symlinks
 extmover disks [--json]                 # list mounted externals
-extmover presets [--json] [--detected] [--sizes]
+extmover presets [--json] [--detected] [--sizes] [--progress-json]
                                         # list safe-to-relocate locations;
                                         # --sizes measures their disk usage
 extmover analyze <path> [--json] [--depth N] [--max-nodes N]
@@ -172,6 +173,14 @@ either the external disk's displayed name or its volume UUID:
 extmover move --to mac_mini_ext ~/large-directory
 extmover move ~/large-directory --to FD417272-B91F-4A56-9AA8-39F5BB8CC871
 ```
+
+### Structured progress (`--progress-json`)
+
+`move`, `restore`, `undo`, and `presets --sizes` accept `--progress-json`,
+which emits one NDJSON `ProgressEvent` per line on **stderr** (phase, byte
+and file counts, current file, message) while the final JSON envelope stays
+alone on stdout. This is the stream the macOS app's write seam consumes to
+drive its live progress UI; without the flag stderr carries only warnings.
 
 ### JSON output contract
 

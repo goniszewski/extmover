@@ -43,13 +43,13 @@ _extmover_completion() {
 
     case "${COMP_WORDS[1]}" in
         move)
-            COMPREPLY=( $(compgen -W "--to --dry-run --json" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--to --dry-run --json --progress-json" -- "$cur") )
             ;;
         plan)
             COMPREPLY=( $(compgen -W "--to --json" -- "$cur") )
             ;;
         undo)
-            COMPREPLY=( $(compgen -W "--dry-run --apply --json" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--dry-run --apply --json --progress-json" -- "$cur") )
             ;;
         verify)
             COMPREPLY=( $(compgen -W "--baseline --json" -- "$cur") )
@@ -58,7 +58,7 @@ _extmover_completion() {
             COMPREPLY=( $(compgen -W "--json" -- "$cur") )
             ;;
         restore)
-            COMPREPLY=( $(compgen -W "--keep" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--keep --json --progress-json" -- "$cur") )
             ;;
         repair)
             COMPREPLY=( $(compgen -W "--plan --json" -- "$cur") )
@@ -125,13 +125,16 @@ _extmover() {
 
     case $words[2] in
         move)
-            _arguments '--to[destination disk]:disk:' '--dry-run[plan only]' '--json[JSON output]'
+            _arguments '--to[destination disk]:disk:' '--dry-run[plan only]' '--json[JSON output]' '--progress-json[NDJSON progress events to stderr]'
             ;;
         plan)
             _arguments '--to[destination disk]:disk:' '--json[JSON output]'
             ;;
         undo)
-            _arguments '--dry-run[plan only]' '--apply[execute]' '--json[JSON output]'
+            _arguments '--dry-run[plan only]' '--apply[execute]' '--json[JSON output]' '--progress-json[NDJSON progress events to stderr]'
+            ;;
+        restore)
+            _arguments '--keep[keep external copy]' '--json[JSON output]' '--progress-json[NDJSON progress events to stderr]'
             ;;
         verify)
             _arguments '--baseline[record current state]' '--json[JSON output]'
@@ -197,6 +200,8 @@ complete -c extmover -n "__fish_seen_subcommand_from move undo" -l dry-run -d "P
 complete -c extmover -n "__fish_seen_subcommand_from undo" -l apply -d "Execute"
 complete -c extmover -n "__fish_seen_subcommand_from verify" -l baseline -d "Record current state"
 complete -c extmover -n "__fish_seen_subcommand_from restore" -l keep -d "Keep external copy"
+complete -c extmover -n "__fish_seen_subcommand_from restore" -l json -d "JSON output"
+complete -c extmover -n "__fish_seen_subcommand_from move restore undo" -l progress-json -d "NDJSON progress events to stderr"
 complete -c extmover -n "__fish_seen_subcommand_from repair" -l plan -d "Read-only preview"
 complete -c extmover -n "__fish_seen_subcommand_from presets" -l detected -d "Only detected presets"
 complete -c extmover -n "__fish_seen_subcommand_from presets" -l sizes -d "Measure detected sizes"

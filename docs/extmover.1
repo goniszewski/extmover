@@ -23,15 +23,16 @@ List tracked entries.
 .BR status " [\--json]"
 Live state of every entry (ok/offline/broken_*). Always exits 0.
 .TP
-.BR move " <src> [\--to <disk>] [\--dry-run] [\--json]"
+.BR move " <src> [\--to <disk>] [\--dry-run] [\--json] [\--progress-json]"
 Plan (\--dry-run) or perform a move. Cancelling with Ctrl-C cleans up
-partial copies automatically.
+partial copies automatically. \--progress-json emits NDJSON progress
+events on stderr (also accepted by restore, undo, and presets --sizes).
 .TP
 .BR plan " <root>... [\--to <disk>] [\--json]"
 Reclaimable-space planner. Strictly read-only. SIGINT reports partial
 scan, exit 130.
 .TP
-.BR undo " [\--dry-run|\--apply] [\--json]"
+.BR undo " [\--dry-run|\--apply] [\--json] [\--progress-json]"
 Reverse the most recent move.
 .TP
 .BR verify " <src> [\--baseline] [\--json]"
@@ -41,7 +42,7 @@ any difference. \--baseline records the copy as it stands now.
 .BR history " [<src>] [\--json]"
 Append-only lifecycle journal (move, undo, restore, repair, import).
 .TP
-.BR restore " <src> [\--keep]"
+.BR restore " <src> [\--keep] [\--json] [\--progress-json]"
 Restore to original location. \--keep retains the external copy.
 .TP
 .BR repair " [\--plan] [<source>] [\--json]"

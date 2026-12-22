@@ -304,7 +304,7 @@ func runMove(w io.Writer, args []string) int {
 	mf, err := parseMoveArgs(args)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprintln(os.Stderr, "usage: extmover move <source> [--to <disk>] [--dry-run] [--json]")
+		fmt.Fprintln(os.Stderr, "usage: extmover move <source> [--to <disk>] [--dry-run] [--json] [--progress-json]")
 		return 1
 	}
 
@@ -600,9 +600,10 @@ func parseMoveArgs(args []string) (moveFlags, error) {
 // undoFlags carries the parsed `undo` command line. Undo takes no path
 // argument: it always targets the single latest move in the registry.
 type undoFlags struct {
-	dryRun bool
-	apply  bool
-	asJSON bool
+	dryRun       bool
+	apply        bool
+	asJSON       bool
+	progressJSON bool
 }
 
 // runUndo reverses the most recent completed move and returns the process
@@ -612,7 +613,7 @@ func runUndo(w io.Writer, args []string) int {
 	uf, err := parseUndoArgs(args)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprintln(os.Stderr, "usage: extmover undo [--dry-run|--apply] [--json]")
+		fmt.Fprintln(os.Stderr, "usage: extmover undo [--dry-run|--apply] [--json] [--progress-json]")
 		return 1
 	}
 
@@ -652,6 +653,15 @@ func runUndo(w io.Writer, args []string) int {
 		ProgressFn: func(line string) {
 			if !uf.asJSON {
 				fmt.Fprintln(w, line)
+			}
+		},
+		ProgressCallback: func(ev mover.ProgressEvent) {
+			if uf.progressJSON {
+				// Emit NDJSON progress event to stderr so stdout stays
+				// clean for the final JSON envelope.
+				if b, err := json.Marshal(ev); err == nil {
+					fmt.Fprintln(os.Stderr, string(b))
+				}
 			}
 		},
 	}); err != nil {
@@ -771,6 +781,7 @@ func parseUndoArgs(args []string) (undoFlags, error) {
 	fs.BoolVar(&uf.dryRun, "dry-run", false, "plan the undo without performing it")
 	fs.BoolVar(&uf.apply, "apply", false, "perform the undo (the default without --dry-run)")
 	fs.BoolVar(&uf.asJSON, "json", false, "output JSON")
+	fs.BoolVar(&uf.progressJSON, "progress-json", false, "emit NDJSON progress events to stderr")
 	if err := fs.Parse(args); err != nil {
 		return uf, err
 	}
@@ -1406,9 +1417,10 @@ func parseHistoryArgs(args []string) (historyFlags, error) {
 
 // restoreFlags carries the parsed `restore` command line.
 type restoreFlags struct {
-	keep   bool
-	source string
-	asJSON bool
+	keep         bool
+	source       string
+	asJSON       bool
+	progressJSON bool
 }
 
 // parseRestoreArgs accepts --keep before or after the source, the way
@@ -1421,6 +1433,7 @@ func parseRestoreArgs(args []string) (restoreFlags, error) {
 	fs.SetOutput(io.Discard)
 	fs.BoolVar(&rf.keep, "keep", false, "keep external copy after restore")
 	fs.BoolVar(&rf.asJSON, "json", false, "output JSON")
+	fs.BoolVar(&rf.progressJSON, "progress-json", false, "emit NDJSON progress events to stderr")
 
 	var flagArgs, positionals []string
 	seen := false
@@ -1439,6 +1452,14 @@ func parseRestoreArgs(args []string) (restoreFlags, error) {
 		seenJSON = true
 		return nil
 	}
+	seenProgress := false
+	seenProgressFlag := func(arg string) error {
+		if seenProgress {
+			return fmt.Errorf("option --progress-json specified more than once (%s)", arg)
+		}
+		seenProgress = true
+		return nil
+	}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
@@ -1455,6 +1476,11 @@ func parseRestoreArgs(args []string) (restoreFlags, error) {
 				return rf, err
 			}
 			flagArgs = append(flagArgs, "--json")
+		case arg == "--progress-json" || arg == "-progress-json":
+			if err := seenProgressFlag(arg); err != nil {
+				return rf, err
+			}
+			flagArgs = append(flagArgs, "--progress-json")
 		case strings.HasPrefix(arg, "--keep=") || strings.HasPrefix(arg, "-keep="):
 			if err := seenKeep(arg); err != nil {
 				return rf, err
@@ -1462,6 +1488,11 @@ func parseRestoreArgs(args []string) (restoreFlags, error) {
 			flagArgs = append(flagArgs, "--"+strings.TrimLeft(arg, "-"))
 		case strings.HasPrefix(arg, "--json=") || strings.HasPrefix(arg, "-json="):
 			if err := seenJSONFlag(arg); err != nil {
+				return rf, err
+			}
+			flagArgs = append(flagArgs, "--"+strings.TrimLeft(arg, "-"))
+		case strings.HasPrefix(arg, "--progress-json=") || strings.HasPrefix(arg, "-progress-json="):
+			if err := seenProgressFlag(arg); err != nil {
 				return rf, err
 			}
 			flagArgs = append(flagArgs, "--"+strings.TrimLeft(arg, "-"))
@@ -1502,7 +1533,7 @@ func runRestore(w io.Writer, args []string) int {
 	rf, err := parseRestoreArgs(args)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprintln(os.Stderr, "usage: extmover restore <source> [--keep]")
+		fmt.Fprintln(os.Stderr, "usage: extmover restore <source> [--keep] [--json] [--progress-json]")
 		return 1
 	}
 	src := expandHome(rf.source)
@@ -1533,6 +1564,15 @@ func runRestore(w io.Writer, args []string) int {
 		ProgressFn: func(line string) {
 			if !rf.asJSON {
 				fmt.Fprintln(w, line)
+			}
+		},
+		ProgressCallback: func(ev mover.ProgressEvent) {
+			if rf.progressJSON {
+				// Emit NDJSON progress event to stderr so stdout stays
+				// clean for the final JSON envelope.
+				if b, err := json.Marshal(ev); err == nil {
+					fmt.Fprintln(os.Stderr, string(b))
+				}
 			}
 		},
 	}); err != nil {
@@ -3029,14 +3069,14 @@ Usage:
   extmover                    open TUI
   extmover list [--json]      list tracked entries
   extmover status [--json]    live state of every entry (ok/offline/broken_*)
-  extmover move <src> [--to <disk>] [--dry-run] [--json]
+  extmover move <src> [--to <disk>] [--dry-run] [--json] [--progress-json]
                               plan (--dry-run) or perform a move
   extmover plan <root>... [--to <disk>] [--json]
                               show what could be moved out of the chosen
                               folders and what it would reclaim (strictly
                               read-only; SIGINT reports the partial scan,
                               exit 130)
-  extmover undo [--dry-run|--apply] [--json]
+  extmover undo [--dry-run|--apply] [--json] [--progress-json]
                               reverse the most recent move (no path: it
                               always targets the single latest move)
   extmover verify <src> [--baseline] [--json]
@@ -3047,7 +3087,8 @@ Usage:
                               show the append-only lifecycle journal (move,
                               undo, restore, repair, import), optionally
                               filtered to one source path
-  extmover restore <src> [--keep]    restore to original
+  extmover restore <src> [--keep] [--json] [--progress-json]
+                              restore to original
   extmover repair [--plan] [<source>] [--json]
                               repair center: --plan shows every entry's
                               repair-center state, the bounded actions it
