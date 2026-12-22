@@ -151,8 +151,14 @@ struct GuidanceCard: View {
 }
 
 /// Section showing all detected native-config guidance cards.
+///
+/// Collapsed by default behind a "Show recommendations" toggle: when
+/// expanded unconditionally it sat between the category tabs and the
+/// entry list and read as if it were the tab's content, which confused
+/// users about what the tabs filtered.
 struct GuidanceSection: View {
     let presets: [DetectedPreset]
+    @State private var isExpanded = false
 
     /// Only show native-config presets — symlink-method presets are
     /// handled by the normal move flow.
@@ -163,18 +169,47 @@ struct GuidanceSection: View {
     var body: some View {
         if !nativeConfigPresets.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                SectionHeader(
-                    title: "Recommended: use native settings",
-                    metadata: "\(nativeConfigPresets.count) detected"
-                )
-                Text("These tools support relocating data through their own configuration — more reliable than symlinks.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                toggleButton
+                if isExpanded {
+                    Text("These tools support relocating data through their own configuration — more reliable than symlinks.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
 
-                ForEach(nativeConfigPresets, id: \.id) { preset in
-                    GuidanceCard(preset: preset)
+                    ForEach(nativeConfigPresets, id: \.id) { preset in
+                        GuidanceCard(preset: preset)
+                    }
                 }
             }
         }
+    }
+
+    private var toggleButton: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                isExpanded.toggle()
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "lightbulb")
+                    .foregroundStyle(DesignSystem.accent)
+                Text(isExpanded ? "Hide recommendations" : "Show recommendations")
+                    .font(.caption)
+                    .fontWeight(.semibold)
+                Text("\(nativeConfigPresets.count) detected")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(DesignSystem.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Recommendations, \(nativeConfigPresets.count) detected")
+        .accessibilityHint(isExpanded ? "Collapse recommendations" : "Show relocation guidance for detected tools")
+        .accessibilityAddTraits(isExpanded ? [.isSelected] : [])
     }
 }

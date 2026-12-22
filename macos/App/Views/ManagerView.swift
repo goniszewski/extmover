@@ -220,6 +220,11 @@ struct ManagerView: View {
                                     lineWidth: 1
                                 )
                         }
+                        // Without an explicit content shape, a plain-style
+                        // button on macOS hit-tests only the drawn glyphs,
+                        // not the padded pill — clicks on the pill's padding
+                        // fell through. The whole pill must be clickable.
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(filter.category == category ? .primary : .secondary)
