@@ -11,6 +11,7 @@ LDFLAGS := -X main.cliVersion=$(VERSION) -X main.buildCommit=$(COMMIT)
 
 .PHONY: build install test clean service-install \
         build-universal dist checksums release \
+        formula formula-check \
         uninstall
 
 build:
@@ -66,6 +67,23 @@ dist: build-universal
 
 # Alias for dist.
 release: dist
+	@echo ""
+	@echo "Next: commit, tag (git tag vX.Y.Z) and push the tag."
+	@echo "The CI release workflow then builds the artifacts, updates"
+	@echo "Formula/extmover.rb with the real SHA-256 via scripts/formula.sh,"
+	@echo "commits it to main, and publishes the GitHub release."
+
+# Update Formula/extmover.rb from the release tarball in dist/.
+# VERSION must be a clean tag, e.g. `make formula VERSION=v1.2.3`.
+# Local preview / tap testing only: the CI release workflow performs the
+# authoritative update (local and CI builds differ) and commits it to main.
+formula:
+	@./scripts/formula.sh update $(VERSION) $(DIST_DIR)/extmover-$(VERSION)-darwin-universal.tar.gz
+
+# Guard: fail if the formula contains a placeholder stub or malformed
+# version/sha256 fields. Runs in CI on every push and pull request.
+formula-check:
+	@./scripts/formula.sh lint
 
 # Non-destructive uninstall: removes the binary and Finder service but
 # NEVER touches the registry, journal, manifests, or any relocated data.

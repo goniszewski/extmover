@@ -121,6 +121,15 @@ extmover analyze <path> --json                  # structured disk-usage survey
 
 Full command reference, JSON output contract, and read-model semantics: **[docs/cli-reference.md](docs/cli-reference.md)** · man page: [docs/extmover.1](docs/extmover.1) · `extmover <command> --help`
 
+## Documentation
+
+- [Docs index](docs/README.md) — all guides, ADRs, and references
+- [CLI reference](docs/cli-reference.md) — every command and the JSON contract
+- [Architecture Decision Records](docs/adr/) — numbered design decisions
+- [Security policy](SECURITY.md) — trust model and reporting
+- [Contributing guide](CONTRIBUTING.md) — setup, ground rules, workflow
+- [Changelog](CHANGELOG.md) — release history
+
 ## Data & safety
 
 - Registry: `~/Library/Application Support/extmover/registry.json`; append-only journal: `journal.jsonl` next to it

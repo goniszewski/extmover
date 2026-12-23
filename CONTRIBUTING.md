@@ -35,8 +35,6 @@ so correctness and data safety outrank feature velocity.
   (`fix(mover): …`, `feat(macos): …`, `docs(adr): …`).
 - Significant decisions get an ADR in [docs/adr/](docs/adr/) (numbered,
   `NNNN-short-slug.md`, with Context / Decision / Consequences).
-- Task tracking lives on the Markdown board in [tasks/](tasks/)
-  (`backlog/`, `todo/`, `in-progress/`, `blocked/`, `done/`).
 - Update the docs you changed behavior in: `README.md`,
   `docs/cli-reference.md`, `docs/extmover.1`, and shell completions
   (`cmd/extmover/completion.go`) all describe the same CLI.

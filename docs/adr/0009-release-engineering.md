@@ -39,14 +39,16 @@ Target `dist` produces:
 
 ### Homebrew formula (`Formula/extmover.rb`)
 
-Standard Homebrew formula that builds from source. Includes:
+Standard Homebrew formula that installs the prebuilt universal binary.
+Includes:
 - macOS dependency declaration
-- Build with version/commit ldflags
 - Informative caveats about backup safety
-- Test block verifying version, JSON contract, and presets
+- Test block verifying version and JSON contract
 
-The formula's SHA-256 is a placeholder to be replaced at release time
-with the actual tarball checksum.
+~~The formula's SHA-256 is a placeholder to be replaced at release time
+with the actual tarball checksum.~~ Superseded by ADR-0015: the CI release
+workflow now writes the real SHA-256 via `scripts/formula.sh` and commits
+it to `main`; `make formula-check` fails on any placeholder stub.
 
 ### Non-destructive uninstall (Makefile `uninstall`)
 
