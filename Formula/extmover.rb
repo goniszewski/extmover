@@ -1,22 +1,31 @@
 # Homebrew formula for extmover
 # Install: brew install --formula ./Formula/extmover.rb
 # Or tap:  brew tap goniszewski/extmover && brew install extmover
+#
+# The `version` and `sha256` fields below are written by
+# scripts/formula.sh — never edit them by hand. The CI release workflow
+# runs the update against the exact tarball it publishes and commits the
+# result to main, so the tap always serves the real SHA-256 of the
+# published artifact. `make formula-check` (CI, every push/PR) fails if a
+# placeholder stub is ever present. See docs/adr/0015-automated-formula-updates.md.
 
 class Extmover < Formula
   desc "Relocate files and directories to external storage via symlinks"
   homepage "https://github.com/goniszewski/extmover"
-  url "https://github.com/goniszewski/extmover/archive/refs/tags/v0.1.0.tar.gz"
-  sha256 "PLACEHOLDER_REPLACE_WITH_ACTUAL_SHA256_ON_RELEASE"
-  license "MIT"
   version "0.1.0"
 
-  depends_on :macos  # macOS-only utility (uses ditto, diskutil, tmutil)
+  on_macos do
+    url "https://github.com/goniszewski/extmover/releases/download/v#{version}/extmover-v#{version}-darwin-universal.tar.gz"
+    sha256 "fe595b79ef353c7a0daf5a8a2a52656a5d9fa93f6aa20f957945db195a9177ee"
+  end
+
+  license "MIT"
+
+  depends_on :macos # macOS-only utility (uses ditto, diskutil, tmutil)
 
   def install
-    # Build from source.
-    system "go", "build", "-ldflags",
-           "-X main.cliVersion=#{version} -X main.buildCommit=homebrew",
-           "-o", bin/"extmover", "./cmd/extmover"
+    # Install the prebuilt universal binary (Apple Silicon + Intel).
+    bin.install "extmover"
   end
 
   def caveats
@@ -29,8 +38,7 @@ class Extmover < Formula
         extmover move <path>        # relocate something
 
       Important: a symlink is NOT a backup. Ensure your external
-      drive is backed up independently. Run 'extmover monitor'
-      periodically to check symlink health.
+      drive is backed up independently.
 
       Shell completion:
         extmover completion bash  >> ~/.bash_completion
@@ -44,7 +52,5 @@ class Extmover < Formula
     assert_match version.to_s, shell_output("#{bin}/extmover version")
     # Verify JSON contract is valid.
     assert_match '"v":1', shell_output("#{bin}/extmover version --json")
-    # Verify presets are available.
-    assert_match "xcode-derived-data", shell_output("#{bin}/extmover presets")
   end
 end

@@ -27,6 +27,9 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Check Homebrew formula (no placeholder stub)
+        run: make formula-check
+
       - name: Test
         run: go test -v -race ./...
 
@@ -69,6 +72,8 @@ jobs:
     runs-on: macos-14
     needs: build-universal
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write # push the formula update to main + create the release
     steps:
       - uses: actions/checkout@v4
 
@@ -78,12 +83,37 @@ jobs:
           go-version: '1.22'
 
       - name: Build release artifacts
-        run: make dist
+        run: |
+          make dist VERSION="${GITHUB_REF#refs/tags/}"
+          cd dist && shasum -a 256 -c SHA256SUMS
+
+      - name: Update Homebrew formula with the release SHA-256
+        # The formula must never ship a placeholder stub: this step writes the
+        # SHA-256 of the exact tarball published below and commits it to main.
+        # Local and CI builds differ (Go toolchain/build paths are embedded),
+        # so this CI-built tarball is the only authoritative source.
+        # Assumes releases are cut from main; fails loudly otherwise.
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF#refs/tags/}"
+          TARBALL="dist/extmover-${VERSION}-darwin-universal.tar.gz"
+          git fetch origin main
+          git checkout -B main origin/main
+          ./scripts/formula.sh update "$VERSION" "$TARBALL"
+          ./scripts/formula.sh lint
+          git add Formula/extmover.rb
+          if git diff --cached --quiet; then
+            echo "Formula already up to date for ${VERSION}."
+          else
+            git commit -m "chore(formula): release ${VERSION}"
+            git push origin main
+          fi
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            dist/extmover
             dist/extmover-*.tar.gz
             dist/SHA256SUMS
           generate_release_notes: true
