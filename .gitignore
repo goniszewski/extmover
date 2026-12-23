@@ -4,6 +4,8 @@ bin/
 dist/
 bin/
 research/
+tasks/
+docs/reports/
 
 # LLVM instrumentation profile from test runs
 default.profraw
