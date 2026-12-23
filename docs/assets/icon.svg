@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">ExtMover</title>
+  <desc id="desc">Mac mini with two front USB-C ports, a status LED and headphone jack, connected to an external drive through a rear Thunderbolt port. Full-bleed variant: background fills the canvas so macOS can apply its own squircle mask; foreground scaled to preserve original proportions.</desc>
+  <!-- full-bleed background (no inset, no pre-rounded corners) -->
+  <rect x="0" y="0" width="512" height="512" fill="#192b3a"/>
+  <g transform="translate(256 256) scale(1.0667) translate(-256 -256)">
+    <!-- cable arcing from the mini's rear over to the drive -->
+    <path d="M142 170v-24a31 31 0 0 1 31-31h190a31 31 0 0 1 31 31v111" fill="none" stroke="#52d9c4" stroke-width="16" stroke-linecap="round"/>
+    <!-- Mac mini: body + top face -->
+    <rect x="76" y="164" width="214" height="202" rx="30" fill="#9bafbf"/>
+    <rect x="76" y="164" width="214" height="166" rx="30" fill="#e1e7eb"/>
+    <!-- front panel: two USB-C ports, headphone jack, status LED -->
+    <g fill="#465f70">
+      <rect x="96" y="342" width="23" height="9" rx="4.5"/>
+      <rect x="127" y="342" width="23" height="9" rx="4.5"/>
+      <circle cx="266" cy="346.5" r="5.5"/>
+    </g>
+    <circle cx="244" cy="346.5" r="2.7" fill="#f3f8fb"/>
+    <!-- external drive -->
+    <rect x="337" y="247" width="114" height="119" rx="19" fill="#6c8594"/>
+    <path d="M358 268h72" fill="none" stroke="#496573" stroke-width="8" stroke-linecap="round"/>
+    <circle cx="394" cy="340" r="6" fill="#52d9c4"/>
+  </g>
+</svg>

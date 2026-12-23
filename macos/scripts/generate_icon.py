@@ -1,126 +1,115 @@
 #!/usr/bin/env python3
-"""Generate ExtMover app icon at all required macOS sizes.
+"""Regenerate the ExtMover app icon from the canonical SVG source.
 
-Design: teal gradient rounded square with a white external drive glyph
-and an arrow pointing right (data moving to external storage).
+Source: docs/assets/icon.svg (full-bleed; macOS applies its own squircle
+mask, so the SVG background must fill the whole canvas).
+
+Outputs:
+  - macos/App/Assets.xcassets/AppIcon.appiconset/  (Xcode asset catalog
+    PNGs + Contents.json)
+  - macos/App/Extmover.icns                        (the icon the bundle
+    actually uses, via CFBundleIconFile in App/Info.plist)
+
+Requires macOS tools: qlmanage (SVG rasterization) and iconutil (.icns).
+Run from anywhere:  python3 macos/scripts/generate_icon.py
 """
+import json
 import os
-from PIL import Image, ImageDraw, ImageFont
+import shutil
+import subprocess
+import sys
+import tempfile
 
-SIZES = [16, 32, 64, 128, 256, 512, 1024]
-OUT_DIR = "App/Assets.xcassets/AppIcon.appiconset"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+MACOS_DIR = os.path.dirname(SCRIPT_DIR)
+REPO_ROOT = os.path.dirname(MACOS_DIR)
 
-# Brand colors (matching DesignSystem.swift)
-TEAL = (26, 166, 166)       # #1AA6A6
-TEAL_DEEP = (15, 115, 128)  # #0F7380
-WHITE = (255, 255, 255)
+SOURCE_SVG = os.path.join(REPO_ROOT, "docs", "assets", "icon.svg")
+APPICONSET_DIR = os.path.join(MACOS_DIR, "App", "Assets.xcassets", "AppIcon.appiconset")
+ICNS_OUT = os.path.join(MACOS_DIR, "App", "Extmover.icns")
+
+# Pixel sizes to rasterize from the SVG.
+PIXEL_SIZES = [16, 32, 64, 128, 256, 512, 1024]
+
+# Xcode asset catalog entries: (point size, scale) -> pixel size.
+CATALOG_ENTRIES = [
+    (16, 1), (16, 2), (32, 1), (32, 2), (64, 1), (64, 2),
+    (128, 1), (128, 2), (256, 1), (256, 2), (512, 1), (512, 2),
+]
+
+# iconutil .iconset entries: filename -> pixel size.
+ICNS_ENTRIES = [
+    ("icon_16x16.png", 16),
+    ("icon_16x16@2x.png", 32),
+    ("icon_32x32.png", 32),
+    ("icon_32x32@2x.png", 64),
+    ("icon_128x128.png", 128),
+    ("icon_128x128@2x.png", 256),
+    ("icon_256x256.png", 256),
+    ("icon_256x256@2x.png", 512),
+    ("icon_512x512.png", 512),
+    ("icon_512x512@2x.png", 1024),
+]
 
 
-def lerp(a, b, t):
-    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+def render_sizes(workdir):
+    """Rasterize the SVG at every needed pixel size; returns {px: png_path}."""
+    rendered = {}
+    for px in PIXEL_SIZES:
+        out_dir = os.path.join(workdir, str(px))
+        os.makedirs(out_dir, exist_ok=True)
+        subprocess.run(
+            ["qlmanage", "-t", "-s", str(px), "-o", out_dir, SOURCE_SVG],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        png = os.path.join(out_dir, os.path.basename(SOURCE_SVG) + ".png")
+        if not os.path.exists(png):
+            sys.exit(f"error: qlmanage did not produce {png}")
+        rendered[px] = png
+        print(f"  rendered {px}x{px}")
+    return rendered
 
 
-def make_icon(size):
-    """Render the app icon at the given size (square)."""
-    # Render at 4x for antialiasing, then downscale
-    ss = 4
-    s = size * ss
-    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
+def write_appiconset(rendered):
+    os.makedirs(APPICONSET_DIR, exist_ok=True)
+    images = []
+    for size, scale in CATALOG_ENTRIES:
+        px = min(size * scale, 1024)
+        filename = f"icon_{size}x{size}@{scale}x.png" if scale == 2 else f"icon_{size}x{size}.png"
+        shutil.copyfile(rendered[px], os.path.join(APPICONSET_DIR, filename))
+        images.append({"filename": filename, "idiom": "mac",
+                       "scale": f"{scale}x", "size": f"{size}x{size}"})
+        print(f"  appiconset: {filename} ({px}x{px})")
+    # 1024 master (1x only).
+    shutil.copyfile(rendered[1024], os.path.join(APPICONSET_DIR, "icon_1024x1024.png"))
+    images.append({"filename": "icon_1024x1024.png", "idiom": "mac",
+                   "scale": "1x", "size": "1024x1024"})
+    contents = {"images": images, "info": {"author": "xcode", "version": 1}}
+    with open(os.path.join(APPICONSET_DIR, "Contents.json"), "w") as f:
+        json.dump(contents, f, indent=2)
+    print(f"  wrote Contents.json ({len(images)} images)")
 
-    # Rounded rectangle mask
-    corner = int(s * 0.22)
-    mask = Image.new("L", (s, s), 0)
-    mask_draw = ImageDraw.Draw(mask)
-    mask_draw.rounded_rectangle([0, 0, s - 1, s - 1], radius=corner, fill=255)
 
-    # Diagonal gradient background (top-left teal -> bottom-right deep teal)
-    grad = Image.new("RGBA", (s, s))
-    gd = ImageDraw.Draw(grad)
-    for y in range(s):
-        for x in range(0, s, 4):
-            t = (x + y) / (2 * s)
-            color = lerp(TEAL, TEAL_DEEP, t)
-            gd.rectangle([x, y, x + 4, y + 1], fill=color + (255,))
-
-    img.paste(grad, (0, 0), mask)
-
-    # Draw the drive + arrow glyph in white
-    draw = ImageDraw.Draw(img)
-    cx, cy = s // 2, s // 2
-    u = s / 1024.0  # unit scale based on 1024pt design
-
-    # External drive body (rounded rectangle, horizontal)
-    drive_w = int(380 * u)
-    drive_h = int(220 * u)
-    drive_x = cx - drive_w // 2 - int(40 * u)
-    drive_y = cy - drive_h // 2
-    draw.rounded_rectangle(
-        [drive_x, drive_y, drive_x + drive_w, drive_y + drive_h],
-        radius=int(30 * u),
-        outline=WHITE,
-        width=max(2, int(28 * u)),
-    )
-
-    # Drive activity LED (small filled circle on the right side of drive)
-    led_r = int(18 * u)
-    led_x = drive_x + drive_w - int(50 * u)
-    led_y = drive_y + drive_h // 2
-    draw.ellipse(
-        [led_x - led_r, led_y - led_r, led_x + led_r, led_y + led_r],
-        fill=WHITE,
-    )
-
-    # Arrow pointing right (data flowing out to external)
-    arrow_color = WHITE
-    arrow_stroke = max(2, int(28 * u))
-    ax_start = cx + int(80 * u)
-    ax_end = cx + int(320 * u)
-    ay = cy
-    # Arrow shaft
-    draw.line([ax_start, ay, ax_end - int(60 * u), ay], fill=arrow_color, width=arrow_stroke)
-    # Arrow head
-    head_size = int(70 * u)
-    draw.polygon([
-        (ax_end, ay),
-        (ax_end - head_size, ay - head_size),
-        (ax_end - head_size, ay + head_size),
-    ], fill=arrow_color)
-
-    # Downscale with antialiasing
-    img = img.resize((size, size), Image.LANCZOS)
-    return img
+def write_icns(rendered, workdir):
+    iconset = os.path.join(workdir, "Extmover.iconset")
+    os.makedirs(iconset, exist_ok=True)
+    for filename, px in ICNS_ENTRIES:
+        shutil.copyfile(rendered[px], os.path.join(iconset, filename))
+    subprocess.run(["iconutil", "-c", "icns", iconset, "-o", ICNS_OUT], check=True)
+    print(f"  wrote {ICNS_OUT}")
 
 
 def main():
-    os.makedirs(OUT_DIR, exist_ok=True)
-
-    entries = []
-    for size in SIZES:
-        for scale in (1, 2):
-            px = size * scale
-            if px > 1024:
-                continue
-            icon = make_icon(px)
-            filename = f"icon_{size}x{size}@{scale}x.png" if scale == 2 else f"icon_{size}x{size}.png"
-            icon.save(os.path.join(OUT_DIR, filename))
-            entries.append((filename, size, scale))
-            print(f"  {filename} ({px}x{px})")
-
-    # Write Contents.json
-    import json
-    images = []
-    for filename, size, scale in entries:
-        images.append({
-            "filename": filename,
-            "idiom": "mac",
-            "scale": f"{scale}x",
-            "size": f"{size}x{size}",
-        })
-    contents = {"images": images, "info": {"author": "xcode", "version": 1}}
-    with open(os.path.join(OUT_DIR, "Contents.json"), "w") as f:
-        json.dump(contents, f, indent=2)
-    print(f"\nWrote {len(entries)} icons + Contents.json to {OUT_DIR}")
+    if not os.path.exists(SOURCE_SVG):
+        sys.exit(f"error: source SVG not found: {SOURCE_SVG}")
+    for tool in ("qlmanage", "iconutil"):
+        if shutil.which(tool) is None:
+            sys.exit(f"error: required tool not found: {tool}")
+    with tempfile.TemporaryDirectory() as workdir:
+        rendered = render_sizes(workdir)
+        write_appiconset(rendered)
+        write_icns(rendered, workdir)
+    print("\nIcon regenerated from docs/assets/icon.svg")
 
 
 if __name__ == "__main__":
