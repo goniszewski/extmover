@@ -31,10 +31,14 @@ var (
 	ErrLinkRetargeted = errors.New("source symlink no longer points at the recorded external copy")
 )
 
-// Temp-name conventions of the swap files Repair and Restore stage beside
-// the source before renaming it into place. Exported so read-only residue
-// detection (repair --plan) inspects exactly the paths an interrupted
-// operation would have left, instead of restating the names.
+// Operation-marker conventions. Move reserves <source>.pre-symlink-backup
+// as its recovery directory; Restore and Undo reserve <source>.restore-tmp
+// and <source>.undo-tmp as exclusive operation markers (created with
+// os.Mkdir, so a pre-existing marker refuses the operation) that hold their
+// unique staging directory and, during the swap, the parked previous
+// symlink. Exported so read-only residue detection (repair --plan)
+// inspects exactly the paths an interrupted operation would have left,
+// instead of restating the names.
 const (
 	RepairTmpSuffix  = ".repair-tmp"
 	RestoreTmpSuffix = ".restore-tmp"
@@ -374,6 +378,36 @@ func requireRecordedLinkTarget(src, externalPath string) error {
 	return nil
 }
 
+// Restore copies the recorded external copy back over the managed symlink,
+// verified byte-for-byte before anything destructive happens, and — unless
+// KeepCopy is set — removes the external copy only after the promoted copy
+// is durable.
+//
+// Guard matrix:
+//
+//   - A volume-root external path refuses before any write (restoring a
+//     mount point would copy the whole volume home and then delete it).
+//   - The operation marker <source>.restore-tmp is reserved with an
+//     exclusive Mkdir: a pre-existing marker (another restore in flight,
+//     or a crashed one) refuses, and the residue is never cleaned up by
+//     the refusal. A foreign-marker scan after the reservation closes the
+//     reserve/scan race, so at most one restore/undo per entry proceeds.
+//   - The source must still be the recorded symlink, re-validated after
+//     the minutes-long copy immediately before the swap.
+//   - The external copy is compared against the stored move-time manifest
+//     before staging (drift gate), and re-verified unchanged immediately
+//     before the swap: edits through the managed symlink while the copy
+//     ran land in the external tree, and deleting that tree would destroy
+//     them. A mismatch refuses cleanly — symlink, external copy and
+//     registry untouched, only the staging copy discarded.
+//   - The staging copy lives in a unique directory inside the reserved
+//     marker, so concurrent operations never share a staging path.
+//   - The promoted copy is synced (files and directories) and the swap's
+//     directory entries are synced before the external copy is removed;
+//     a sync failure keeps the external copy and reports exact locations.
+//   - The swap parks the outgoing symlink inside the marker and promotes
+//     the verified copy with atomic renames; a failed promotion puts the
+//     parked link back, so the source is never left missing.
 func Restore(opts RestoreOptions) error {
 	ctx := ctxOrBackground(opts.Context)
 	progress := &progressEmitter{structured: opts.ProgressCallback, raw: opts.ProgressFn}
@@ -387,17 +421,53 @@ func Restore(opts RestoreOptions) error {
 	}
 
 	src := e.Source
-	// Any staging marker at the entry's paths means another operation is
-	// in flight or crashed; restoring now would merge into or remove its
-	// state. This extends the pending-move check to restore's own staging
-	// path and undo's, mirroring the markers PlanUndo refuses on. The
-	// pending-move marker keeps its specific recovery message.
-	for _, marker := range operationMarkers(e) {
-		if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
-			if marker == src+MoveBackupSuffix {
-				return fmt.Errorf("pending move recovery at %q; inspect its original before restoring", marker)
+
+	// Mutual exclusion: the marker is reserved with an exclusive Mkdir, so
+	// two restores of the same entry — or a restore racing an undo — can
+	// never both reach the destructive swap. A pre-existing marker means
+	// another operation is in flight or crashed; the refusal never removes
+	// it (a crashed operation's residue is evidence, not garbage).
+	marker := src + RestoreTmpSuffix
+	if err := os.Mkdir(marker, 0o700); err != nil {
+		return fmt.Errorf("restore refused: operation marker at %q already exists — another restore may be in progress or crashed; inspect it before restoring: %w", marker, err)
+	}
+	markerInfo, err := os.Lstat(marker)
+	if err != nil {
+		return fmt.Errorf("stat restore marker: %w", err)
+	}
+	// keepMarker retains the marker (with the parked previous link) on the
+	// post-swap error paths, whose messages point at it for manual recovery.
+	// Every other exit removes only what this call created, guarded by
+	// stillSame so a substituted path is never removed.
+	keepMarker := false
+	stage := ""
+	var stageInfo fs.FileInfo
+	cleanup := func() {
+		if stage != "" && stillSame(stage, stageInfo) == nil {
+			_ = os.RemoveAll(stage)
+		}
+		if stillSame(marker, markerInfo) == nil {
+			_ = os.RemoveAll(marker)
+		}
+	}
+	defer func() {
+		if !keepMarker {
+			cleanup()
+		}
+	}()
+
+	// Scanning for foreign markers after reserving our own closes the
+	// reserve/scan race: whichever operation scans last sees the other's
+	// marker and refuses, so at most one operation per entry proceeds.
+	for _, foreign := range operationMarkers(e) {
+		if foreign == marker {
+			continue
+		}
+		if _, err := os.Lstat(foreign); !errors.Is(err, os.ErrNotExist) {
+			if foreign == src+MoveBackupSuffix {
+				return fmt.Errorf("pending move recovery at %q; inspect its original before restoring", foreign)
 			}
-			return fmt.Errorf("operation marker at %q; another move, restore, or undo may be in progress or crashed — inspect it before restoring", marker)
+			return fmt.Errorf("restore refused: operation marker at %q — another move, restore, or undo may be in progress or crashed; inspect it before restoring", foreign)
 		}
 	}
 
@@ -445,7 +515,18 @@ func Restore(opts RestoreOptions) error {
 		return err
 	}
 
-	tmp := src + ".restore-tmp"
+	// The verified copy is staged in a unique directory inside the reserved
+	// marker, so concurrent operations can never share a staging path.
+	stage, err = os.MkdirTemp(marker, "copy-")
+	if err != nil {
+		return fmt.Errorf("create restore staging: %w", err)
+	}
+	stageInfo, err = os.Lstat(stage)
+	if err != nil {
+		return fmt.Errorf("stat restore staging: %w", err)
+	}
+	staged := filepath.Join(stage, "copy")
+
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("restore cancelled before copy: %w", err)
 	}
@@ -455,12 +536,10 @@ func Restore(opts RestoreOptions) error {
 		FilesTotal: totalFiles,
 		Message:    "copying back from external volume",
 	})
-	if err := copyPath(ctx, e.ExternalPath, tmp, extFi.IsDir(), opts.ProgressFn); err != nil {
-		os.RemoveAll(tmp)
+	if err := copyPath(ctx, e.ExternalPath, staged, extFi.IsDir(), opts.ProgressFn); err != nil {
 		return fmt.Errorf("copy back: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
-		os.RemoveAll(tmp)
 		return fmt.Errorf("restore cancelled after copy: %w", err)
 	}
 
@@ -472,45 +551,76 @@ func Restore(opts RestoreOptions) error {
 		FilesTotal: totalFiles,
 		Message:    "verifying restore copy",
 	})
-	tmpManifest, err := buildManifest(tmp)
+	tmpManifest, err := buildManifest(staged)
 	if err != nil {
-		os.RemoveAll(tmp)
 		return fmt.Errorf("manifest restore copy: %w", err)
 	}
 	if diffs := compareManifests(extManifest, tmpManifest); len(diffs) > 0 {
-		os.RemoveAll(tmp)
-		return newFidelityError("restore", tmp, diffs)
+		return newFidelityError("restore", staged, diffs)
 	}
 
 	// Re-validate the link after the copy: a retarget (or a real file
 	// swapped in for the link) while the copy ran must refuse here,
 	// leaving the foreign state and the external copy untouched and
-	// discarding only the staging copy. This is the last check before
-	// the destructive steps, which follow it with no intervening waits.
+	// discarding only the staging copy.
 	if err := requireRecordedLinkTarget(src, e.ExternalPath); err != nil {
-		os.RemoveAll(tmp)
 		return err
 	}
 
-	if err := os.Remove(src); err != nil {
-		os.RemoveAll(tmp)
-		return fmt.Errorf("remove symlink: %w", err)
+	// Re-verify the external copy is unchanged since the manifest the
+	// staging copy was verified against. Edits made through the managed
+	// symlink while the copy ran land in the external tree; deleting that
+	// tree would destroy edits the promoted copy does not contain. The
+	// refusal is clean: symlink, external copy and registry untouched,
+	// only the staging copy discarded. (With KeepCopy the external tree is
+	// not deleted, so the re-verify is skipped.)
+	if !opts.KeepCopy {
+		if err := verifyExternalUnchanged("restore", e.ExternalPath, extManifest); err != nil {
+			return err
+		}
 	}
 
-	if err := os.Rename(tmp, src); err != nil {
-		// Try to re-create symlink so we don't leave things broken
-		if symErr := os.Symlink(e.ExternalPath, src); symErr != nil {
-			os.RemoveAll(tmp)
-			return fmt.Errorf("rename restored copy: %w (and restoring symlink failed: %v)", err, symErr)
+	// Durability before destruction: the promoted copy must be on stable
+	// storage before the external original is removed — the same ordering
+	// the forward move enforces before touching the source.
+	if err := syncMoveTree(staged); err != nil {
+		return fmt.Errorf("sync restored copy: %w", err)
+	}
+
+	// Swap: park the outgoing symlink inside the marker, then promote the
+	// verified copy. Each step is an atomic rename; a failed promotion puts
+	// the parked link back, so the source is never left missing.
+	previousLink := filepath.Join(marker, "previous-link")
+	if err := os.Rename(src, previousLink); err != nil {
+		return fmt.Errorf("remove symlink: %w", err)
+	}
+	if err := os.Rename(staged, src); err != nil {
+		if rerr := os.Rename(previousLink, src); rerr != nil {
+			keepMarker = true
+			return fmt.Errorf("rename restored copy: %w (and rolling back the symlink failed: %v; previous link retained at %q, restored copy at %q)", err, rerr, previousLink, staged)
 		}
-		os.RemoveAll(tmp)
 		return fmt.Errorf("rename restored copy: %w", err)
 	}
 
+	// The swap is done; from here on, failures report exact locations and
+	// keep the external copy rather than destroying the only durable copy.
+	if err := syncManifestDir(filepath.Dir(src)); err != nil {
+		keepMarker = true
+		return fmt.Errorf("restored copy installed at %q but syncing the original location failed: %w — external copy retained at %q; previous link at %q", src, err, e.ExternalPath, previousLink)
+	}
+
 	if !opts.KeepCopy {
-		if err := os.RemoveAll(e.ExternalPath); err != nil {
+		if err := stillSame(e.ExternalPath, extFi); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: external copy %s changed during the restore; leaving it in place: %v\n", e.ExternalPath, err)
+		} else if err := os.RemoveAll(e.ExternalPath); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: could not remove external copy %s: %v\n", e.ExternalPath, err)
 		}
+	}
+
+	cleanup()
+	keepMarker = true
+	if err := syncManifestDir(filepath.Dir(marker)); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: restore completed but syncing the cleanup failed: %v\n", err)
 	}
 	progress.emit(ProgressEvent{
 		Phase:      PhaseCompleted,
@@ -570,6 +680,15 @@ func Repair(e *registry.Entry, currentMountPoint string) error {
 			return ErrExternalMissing
 		}
 		desired = newExternal
+	}
+
+	// Defence in depth, mirroring Restore's volume-root refusal: relinking
+	// a mount point would make the managed symlink point at an entire
+	// volume, and a later restore or undo of that entry would copy the
+	// volume home and then delete the volume itself. Refuse before
+	// anything is written.
+	if isMountPointPath(desired) {
+		return fmt.Errorf("refusing to repair: relink target %s is a volume root, not a tracked external copy", desired)
 	}
 
 	if hadSymlink {

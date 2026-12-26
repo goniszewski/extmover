@@ -447,6 +447,31 @@ func checkStoredManifest(e *registry.Entry, got map[string]manifestEntry) error 
 	return &DriftError{Source: e.Source, Changed: changed, Missing: missing, Unexpected: unexpected}
 }
 
+// ErrExternalChangedMidOperation marks an external copy that changed while
+// a restore or undo was copying from it. Edits through the managed symlink
+// land in the external tree, so deleting that tree after the copy would
+// destroy edits the verified staging copy does not contain.
+var ErrExternalChangedMidOperation = errors.New("external copy changed while the operation was in progress")
+
+// verifyExternalUnchanged re-builds the external copy's manifest and
+// compares it against the baseline the staging copy was verified against.
+// Restore and Undo call it immediately before their destructive step: any
+// difference refuses the operation cleanly — symlink, external copy and
+// registry untouched, only the staging copy discarded. This closes the
+// window the pre-copy drift gate cannot see: edits made through the
+// managed symlink while the minutes-long copy ran.
+func verifyExternalUnchanged(op, externalPath string, baseline map[string]manifestEntry) error {
+	now, err := buildManifest(externalPath)
+	if err != nil {
+		return fmt.Errorf("%s: re-verify external copy before deleting it: %w", op, err)
+	}
+	if diffs := compareManifests(baseline, now); len(diffs) > 0 {
+		return fmt.Errorf("%w: %s changed during the %s — edits through the managed symlink land in the external tree, and deleting it would destroy them; nothing was modified, re-run the operation: %s",
+			ErrExternalChangedMidOperation, externalPath, op, strings.Join(diffs, "; "))
+	}
+	return nil
+}
+
 // storedManifestGate applies the drift gate shared by Restore and Undo,
 // right after each builds the external copy's manifest and before any
 // write. Drift refuses with the *DriftError (named for op); a missing
