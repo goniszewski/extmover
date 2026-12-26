@@ -87,6 +87,11 @@ formula-check:
 
 # Non-destructive uninstall: removes the binary and Finder service but
 # NEVER touches the registry, journal, manifests, or any relocated data.
+# The Finder Quick Action is removed through the CLI's own
+# `service uninstall` (HOME passed explicitly) so the removed path can
+# never drift from what `service install` creates
+# (~/Library/Services/Move to External.workflow); when no built CLI is
+# available, falls back to removing that exact path.
 uninstall:
 	@echo "Non-destructive uninstall of extmover..."
 	@echo "This removes the binary and Finder service integration."
@@ -97,8 +102,15 @@ uninstall:
 	else \
 		echo "Binary not found at $(INSTALL_DIR)/extmover (already removed?)"; \
 	fi
-	@if [ -d "$(HOME)/Library/Services/ExtMover.workflow" ]; then \
-		rm -rf "$(HOME)/Library/Services/ExtMover.workflow" && echo "Removed Finder Quick Action"; \
+	@if [ -d "$(HOME)/Library/Services/Move to External.workflow" ]; then \
+		if [ -x "$(BIN)" ]; then \
+			HOME="$(HOME)" ./$(BIN) service uninstall || exit 1; \
+		else \
+			rm -rf "$(HOME)/Library/Services/Move to External.workflow" || exit 1; \
+		fi; \
+		echo "Removed Finder Quick Action"; \
+	else \
+		echo "Finder Quick Action not found (already removed?)"; \
 	fi
 	@echo ""
 	@echo "Uninstall complete. Your data and registry are safe."
