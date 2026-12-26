@@ -82,6 +82,11 @@ func (m *restoreModel) startRestore() tea.Cmd {
 			Entry:      entry,
 			KeepCopy:   keep,
 			ProgressFn: send,
+			// Untrack inside the engine's own registry transaction, before
+			// the external copy is deleted, with swap rollback on failure —
+			// the same atomicity the CLI gets. The completion message then
+			// means the entry is already gone; the app only reloads its view.
+			Untrack: true,
 		})
 		return restoreCompleteMsg{
 			entryID:      entry.ID,

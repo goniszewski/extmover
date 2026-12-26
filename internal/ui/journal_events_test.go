@@ -8,7 +8,10 @@ import (
 	"testing"
 
 	"extmover/internal/journal"
+	"extmover/internal/mover"
 	"extmover/internal/registry"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 // The TUI is the default entry point (bare `extmover`), so its lifecycle
@@ -111,11 +114,18 @@ func TestTUIMoveErrorJournalsNothing(t *testing.T) {
 	}
 }
 
+// TestTUIRestoreJournalsWithPathsAfterUntracking pins the completion
+// contract: restoreCompleteMsg means the ENGINE already untracked the entry
+// inside its own registry transaction (RestoreOptions.Untrack, with swap
+// rollback on failure) before deleting the external copy. The app only
+// journals the operation and reloads its view — it never removes entries
+// itself, so a crash can no longer leave the external copy deleted while
+// the entry is still tracked (or vice versa).
 func TestTUIRestoreJournalsWithPathsAfterUntracking(t *testing.T) {
 	inTempHome(t)
 	a := newTestApp()
 
-	// Seed the registry with the entry restore will remove.
+	// Seed the registry with the entry the engine's restore removed.
 	entry := &registry.Entry{
 		ID:           "E-restore",
 		Source:       "/Users/demo/Projects/Lib",
@@ -129,6 +139,14 @@ func TestTUIRestoreJournalsWithPathsAfterUntracking(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Simulate what the engine did before sending the completion message:
+	// the entry is already untracked.
+	if _, err := registry.Mutate(func(r *registry.Registry) error {
+		r.Remove(entry.ID)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	a.Update(restoreCompleteMsg{
 		entryID:      entry.ID,
@@ -136,13 +154,9 @@ func TestTUIRestoreJournalsWithPathsAfterUntracking(t *testing.T) {
 		externalPath: entry.ExternalPath,
 	})
 
-	// The entry is gone from the registry...
-	reg, err := registry.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reg.FindByID(entry.ID) != nil {
-		t.Fatalf("restore did not untrack the entry: %+v", reg.Entries)
+	// The app reloaded its view: the entry is gone from what it shows...
+	if a.reg.FindByID(entry.ID) != nil {
+		t.Fatalf("app view still shows the untracked entry: %+v", a.reg.Entries)
 	}
 	// ...but the journal still carries its full past.
 	recs := loadJournal(t)
@@ -152,6 +166,45 @@ func TestTUIRestoreJournalsWithPathsAfterUntracking(t *testing.T) {
 	r := recs[0]
 	if r.Event != journal.Restore || r.Source != entry.Source || r.ExternalPath != entry.ExternalPath {
 		t.Fatalf("restore record = %+v, want restore/%s/%s", r, entry.Source, entry.ExternalPath)
+	}
+}
+
+// TestTUIStartRestoreUntracksInsideEngine pins that the TUI delegates the
+// untrack to the engine's atomic transaction instead of removing the entry
+// itself after the fact.
+func TestTUIStartRestoreUntracksInsideEngine(t *testing.T) {
+	entry := &registry.Entry{
+		ID:           "E-restore",
+		Source:       "/Users/demo/Projects/Lib",
+		ExternalPath: "/Volumes/ext/extmover/Lib",
+		DiskUUID:     "V-1",
+		DiskName:     "ext",
+	}
+	m := newRestoreModel(entry)
+	m.step = restoreStepProgress
+
+	prev := restoreOp
+	var got mover.RestoreOptions
+	restoreOp = func(opts mover.RestoreOptions) error {
+		got = opts
+		return nil
+	}
+	t.Cleanup(func() { restoreOp = prev })
+
+	for cmd := m.startRestore(); cmd != nil; {
+		msg := cmd()
+		if msg == nil {
+			break
+		}
+		if _, ok := msg.(restoreCompleteMsg); ok {
+			break
+		}
+		var next tea.Cmd
+		m, next = m.update(msg)
+		cmd = next
+	}
+	if !got.Untrack {
+		t.Fatal("startRestore must pass Untrack:true so the engine untracks atomically")
 	}
 }
 

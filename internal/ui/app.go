@@ -230,20 +230,20 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
 		} else {
-			// The restore completed on disk, so journal it unconditionally:
-			// a registry untrack failure below must not suppress the record
-			// of an operation that already happened. The untrack failure
-			// itself still reaches the footer.
+			// The engine untracked the entry inside its own registry
+			// transaction (RestoreOptions.Untrack), atomically with the
+			// external-copy removal and with swap rollback on failure, so
+			// by now the entry is already gone. Journal the operation
+			// unconditionally — a view-reload failure below must not
+			// suppress the record of an operation that already happened —
+			// then simply reload the registry view.
 			journal.Event(journal.Record{
 				Event:        journal.Restore,
 				EntryID:      msg.entryID,
 				Source:       msg.source,
 				ExternalPath: msg.externalPath,
 			})
-			reg, err := registry.Mutate(func(r *registry.Registry) error {
-				r.Remove(msg.entryID)
-				return nil
-			})
+			reg, err := registry.Load()
 			if err != nil {
 				a.errMsg = err.Error()
 			} else {

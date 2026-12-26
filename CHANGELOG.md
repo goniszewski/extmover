@@ -67,6 +67,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [ADR-0015](docs/adr/0015-automated-formula-updates.md).
 
 ### Fixed
+- The TUI restore now delegates the entry untrack to the engine's atomic
+  transaction (`RestoreOptions.Untrack`) instead of removing the entry
+  itself after the restore completed — previously a crash between the
+  external-copy deletion and the app's separate registry write could leave
+  the entry tracked while its external copy was gone (or the reverse).
 - Restore now untracks the registry entry inside the engine's own
   transaction, before the external copy is deleted, and rolls the swap
   back on failure — previously the CLI untracked in a separate step
