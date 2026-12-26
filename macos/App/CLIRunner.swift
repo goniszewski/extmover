@@ -52,7 +52,7 @@ struct ProcessCLIRunner: CLIRunning {
         do {
             try process.run()
         } catch {
-            throw ContractError.binaryNotFound(path: executableURL.path)
+            throw Self.spawnError(error, path: executableURL.path)
         }
         // Drain BOTH pipes concurrently. Reading stdout to EOF before
         // touching stderr deadlocks against any child that emits more than
@@ -84,6 +84,34 @@ struct ProcessCLIRunner: CLIRunning {
                                           stderr: String(decoding: captured.stderr, as: UTF8.self))
         }
         return captured.stdout
+    }
+
+    /// Maps a spawn failure honestly: only a genuinely missing binary is
+    /// `binaryNotFound`; permission-denied, exec-format and every other
+    /// exec failure are reported as what they are, with the system's own
+    /// reason — never mislabeled "not found".
+    ///
+    /// Foundation does not deliver these failures uniformly (on current
+    /// macOS a missing file and a non-executable file both surface as
+    /// `NSCocoaErrorDomain` code 4, while an exec-format error surfaces
+    /// as POSIX `ENOEXEC`), so the mapping consults the filesystem
+    /// itself: existence decides "not found", the executable bit decides
+    /// "permission denied", and anything else carries the system's
+    /// reason verbatim.
+    private static func spawnError(_ error: Error, path: String) -> ContractError {
+        let nsError = error as NSError
+        if nsError.domain == NSPOSIXErrorDomain, Int32(nsError.code) == ENOENT {
+            return .binaryNotFound(path: path)
+        }
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: path) else {
+            return .binaryNotFound(path: path)
+        }
+        guard fileManager.isExecutableFile(atPath: path) else {
+            return .cliNotExecutable(path: path,
+                                     reason: "permission denied (file is not executable)")
+        }
+        return .cliNotExecutable(path: path, reason: nsError.localizedDescription)
     }
 }
 

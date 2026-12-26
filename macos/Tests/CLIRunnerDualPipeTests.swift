@@ -162,6 +162,45 @@ final class CLIRunnerDualPipeTests: XCTestCase {
             XCTAssertEqual(error as? ContractError, .binaryNotFound(path: missing.path))
         }
     }
+
+    /// A binary that EXISTS but cannot be exec'd (no permission bit) is
+    /// reported honestly as `cliNotExecutable` — never mislabeled
+    /// "not found", which would send the user chasing a missing file
+    /// when the real problem is permissions. (Foundation reports this
+    /// identically to a missing file on current macOS, so the mapping
+    /// consults the filesystem itself.)
+    func testPermissionDeniedMapsToCliNotExecutable() throws {
+        let notExecutable = tempDir.appendingPathComponent("no-exec-bit")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: notExecutable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644],
+                                              ofItemAtPath: notExecutable.path)
+        XCTAssertThrowsError(try runner(executable: notExecutable).run([])) { error in
+            guard case let .cliNotExecutable(path, reason) = error as? ContractError else {
+                return XCTFail("expected cliNotExecutable, got \(error)")
+            }
+            XCTAssertEqual(path, notExecutable.path)
+            XCTAssertTrue(reason.lowercased().contains("permission")
+                            || reason.lowercased().contains("executable"),
+                          "the reason names the actual failure: \(reason)")
+        }
+    }
+
+    /// An executable file with an unresolvable format (no shebang, not a
+    /// binary) fails with exec-format — reported as `cliNotExecutable`
+    /// with the system's reason, never as "not found".
+    func testExecFormatErrorMapsToCliNotExecutable() throws {
+        let badFormat = tempDir.appendingPathComponent("bad-format")
+        try Data("this is neither a script nor a binary".utf8).write(to: badFormat)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755],
+                                              ofItemAtPath: badFormat.path)
+        XCTAssertThrowsError(try runner(executable: badFormat).run([])) { error in
+            guard case let .cliNotExecutable(path, reason) = error as? ContractError else {
+                return XCTFail("expected cliNotExecutable, got \(error)")
+            }
+            XCTAssertEqual(path, badFormat.path)
+            XCTAssertFalse(reason.isEmpty, "the system's reason travels verbatim")
+        }
+    }
 }
 
 /// The old production read order, retained only as the bounded negative control.

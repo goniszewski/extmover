@@ -65,6 +65,11 @@ enum ContractError: Error, Equatable, CustomStringConvertible, LocalizedError {
     case malformed(String)
     case cliFailed(exitCode: Int, stderr: String)
     case binaryNotFound(path: String)
+    /// The bundled CLI exists but the exec failed (permission denied, bad
+    /// executable format, resource exhaustion) — distinct from
+    /// `binaryNotFound` so a permission problem is never misreported as a
+    /// missing binary.
+    case cliNotExecutable(path: String, reason: String)
 
     /// NSError bridging surfaces `description`, not the generic message.
     var errorDescription: String? { description }
@@ -81,6 +86,8 @@ enum ContractError: Error, Equatable, CustomStringConvertible, LocalizedError {
             return "extmover CLI exited with status \(code)\(stderr.isEmpty ? "" : ": \(stderr)")"
         case let .binaryNotFound(path):
             return "Bundled extmover CLI not found at \(path)."
+        case let .cliNotExecutable(path, reason):
+            return "Bundled extmover CLI at \(path) could not be started: \(reason)."
         }
     }
 }
