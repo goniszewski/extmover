@@ -654,3 +654,53 @@ func TestRepairRefusesOperationMarkers(t *testing.T) {
 		})
 	}
 }
+
+// TestMoveRefusesOperationMarkers pins that Move refuses when an operation
+// marker sits at the source — previously Move reserved only its own
+// .pre-symlink-backup and never scanned for a leftover .restore-tmp or
+// .undo-tmp, so moving onto an interrupted restore/undo's source stranded
+// that operation's staging and parked symlink (downstream guards failed
+// closed, but the half-state confused every later recovery path). The
+// refusal is plan-shaped, before any write, and leaves the source, the
+// marker, and its contents byte-identical.
+func TestMoveRefusesOperationMarkers(t *testing.T) {
+	for _, suffix := range []string{RestoreTmpSuffix, UndoTmpSuffix, MoveBackupSuffix} {
+		t.Run(suffix, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			root := t.TempDir()
+			src := filepath.Join(root, "src")
+			writeFile(t, filepath.Join(src, "doc.txt"), testPayload)
+			dst := filepath.Join(root, "Volumes", "Ext", "item")
+
+			// The interrupted operation's marker with a partial copy inside.
+			marker := src + suffix
+			writeFile(t, filepath.Join(marker, "half.txt"), "partial")
+
+			_, err := Move(MoveOptions{Source: src, Destination: dst})
+			if err == nil {
+				t.Fatal("move must refuse while an operation marker sits at the source")
+			}
+			var pe *PlanError
+			if !errors.As(err, &pe) {
+				t.Fatalf("error = %v, want a plan-shaped PlanError refusal", err)
+			}
+			found := false
+			for _, c := range pe.Plan.Checks {
+				if c.Name == "no_operation_marker" && !c.OK {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("plan checks do not name the marker guard: %+v", pe.Plan.Checks)
+			}
+			// Byte-identical refusal: source, marker contents, no destination,
+			// and no move marker created (except the planted one itself).
+			assertFileContent(t, filepath.Join(src, "doc.txt"), testPayload)
+			assertFileContent(t, filepath.Join(marker, "half.txt"), "partial")
+			requireNotExist(t, dst, "destination")
+			if suffix != MoveBackupSuffix {
+				requireNotExist(t, src+MoveBackupSuffix, "move marker")
+			}
+		})
+	}
+}

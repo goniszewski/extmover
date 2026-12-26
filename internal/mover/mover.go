@@ -157,6 +157,20 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 	}
 	defer removeEmptyMoveMarker(marker, markerInfo)
 
+	// Symmetric with Restore/Undo (reserve exclusively, then scan): a
+	// foreign operation marker that appeared between the preflight recheck
+	// and this reservation means another operation started on this source
+	// in that window — refuse rather than race it. The deferred cleanup
+	// above removes our own empty marker on the way out.
+	for _, suffix := range []string{RestoreTmpSuffix, UndoTmpSuffix} {
+		foreign := src + suffix
+		if _, err := os.Lstat(foreign); err == nil {
+			return nil, fmt.Errorf("operation marker at %q appeared while reserving the move (restore or undo in flight or interrupted); inspect it with repair --plan before moving", foreign)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("inspect operation markers at %q: %w", foreign, err)
+		}
+	}
+
 	backup := filepath.Join(marker, "original")
 	stage, err := os.MkdirTemp(filepath.Dir(dst), ".extmover-copy-")
 	if err != nil {
@@ -359,6 +373,21 @@ func lapseRecheck(src, dst string) []PlanCheck {
 	case reg.FindBySource(src) != nil:
 		checks = append(checks, PlanCheck{Name: "source_not_registered", OK: false,
 			Detail: "source is already registered: " + src})
+	}
+	// Operation markers at the source mean a move, restore, or undo is in
+	// flight or was interrupted there: moving now would strand that
+	// operation's staging and parked symlink. Refuse before any write.
+	// (Move re-scans after reserving its own marker below, closing the
+	// window between this recheck and the reservation.)
+	for _, suffix := range []string{MoveBackupSuffix, RestoreTmpSuffix, UndoTmpSuffix} {
+		marker := src + suffix
+		if _, err := os.Lstat(marker); err == nil {
+			checks = append(checks, PlanCheck{Name: "no_operation_marker", OK: false,
+				Detail: "operation marker present at " + marker + " (move, restore, or undo in flight or interrupted); inspect it with repair --plan before moving"})
+		} else if !errors.Is(err, os.ErrNotExist) {
+			checks = append(checks, PlanCheck{Name: "no_operation_marker", OK: false,
+				Detail: "cannot inspect for operation markers at " + marker + ": " + err.Error()})
+		}
 	}
 	return checks
 }
