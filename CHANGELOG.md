@@ -89,6 +89,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refuses volume-root relink targets; a registry persist failure after the
   undo commit body now rolls the filesystem swap back; the promoted copy is
   synced before the external copy is removed.
+- `profile export` refuses a registry spanning multiple volumes (a profile
+  carries a single volume, so exporting would silently retarget every entry
+  to the first entry's disk on apply).
 - `profile apply --dry-run` works in both argument orders (previously every
   invocation failed at argument parsing); all profile subcommands accept
   flags before or after the file; `profile export` refuses a positional

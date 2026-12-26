@@ -230,3 +230,38 @@ func TestSplitInterspersed(t *testing.T) {
 		t.Errorf("after -- positionals = %v", pos)
 	}
 }
+
+// TestProfileExportRefusesMultiVolumeRegistry pins the fail-closed export:
+// a registry spanning several disks must not export a profile that would
+// silently retarget every entry to the first entry's disk on apply.
+func TestProfileExportRefusesMultiVolumeRegistry(t *testing.T) {
+	inTempHome(t)
+	_, err := registry.Mutate(func(r *registry.Registry) error {
+		r.Add(&registry.Entry{ID: "01K5ZQ00000000000000000E1", Source: "/a", ExternalPath: "/Volumes/One/extmover/a", DiskUUID: "U-1", DiskName: "One"})
+		r.Add(&registry.Entry{ID: "01K5ZQ00000000000000000E2", Source: "/b", ExternalPath: "/Volumes/Two/extmover/b", DiskUUID: "U-2", DiskName: "Two"})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if code := runProfileExport(&buf, nil); code != 1 {
+		t.Fatalf("exit = %d, want 1 for a multi-volume registry; output:\n%s", code, buf.String())
+	}
+	// Single-volume registries still export fine (positive control).
+	_, err = registry.Mutate(func(r *registry.Registry) error {
+		r.Remove("01K5ZQ00000000000000000E2")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf2 bytes.Buffer
+	if code := runProfileExport(&buf2, []string{"--json"}); code != 0 {
+		t.Fatalf("single-volume export exit = %d; output:\n%s", code, buf2.String())
+	}
+	if !strings.Contains(buf2.String(), "U-1") {
+		t.Errorf("single-volume export lost the volume reference:\n%s", buf2.String())
+	}
+}

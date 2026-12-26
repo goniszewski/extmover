@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"slices"
 	"strings"
 	"sync"
@@ -3032,6 +3033,26 @@ func runProfileExport(w io.Writer, args []string) int {
 	vols, _ := listExternal()
 	for i := range vols {
 		volMap[vols[i].UUID] = &vols[i]
+	}
+
+	// A profile carries a single volume reference, and Resolve applies it
+	// to every entry without an explicit destination. Exporting a registry
+	// that spans several disks would silently retarget all entries to the
+	// first entry's disk on apply — refuse loudly instead of producing a
+	// lossy profile (ADR-0006's round-trip claim only holds per volume).
+	volumeIDs := map[string]string{} // uuid -> display name
+	for _, e := range reg.Entries {
+		volumeIDs[e.DiskUUID] = e.DiskName
+	}
+	if len(volumeIDs) > 1 {
+		var names []string
+		for uuid, name := range volumeIDs {
+			names = append(names, name+" ("+uuid+")")
+		}
+		sort.Strings(names)
+		fmt.Fprintf(os.Stderr, "error: the registry spans %d volumes (%s); a profile carries a single volume, so exporting would retarget every entry to one disk on apply — export per volume instead\n",
+			len(volumeIDs), strings.Join(names, ", "))
+		return 1
 	}
 
 	for _, e := range reg.Entries {
