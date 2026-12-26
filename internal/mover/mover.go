@@ -73,8 +73,9 @@ type RestoreOptions struct {
 	// the swap is rolled back (the parked symlink goes back, the staged
 	// copy returns to staging) and the external copy is left intact, so
 	// the refusal leaves the filesystem and registry exactly as they
-	// were. Callers that manage the registry themselves (the TUI) leave
-	// it false and untrack separately.
+	// were. All shipped callers (CLI and TUI) pass true; the completion
+	// then means the entry is already gone and callers only reload
+	// their view.
 	Untrack bool
 }
 

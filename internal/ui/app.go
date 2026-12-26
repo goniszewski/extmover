@@ -41,6 +41,7 @@ type restoreCompleteMsg struct {
 	entryID      string
 	source       string
 	externalPath string
+	keptCopy     bool
 	err          error
 }
 type importCompleteMsg struct {
@@ -246,9 +247,22 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			reg, err := registry.Load()
 			if err != nil {
 				a.errMsg = err.Error()
+				// The engine already untracked the entry; drop it from
+				// the in-memory view too, so the list does not keep
+				// showing a restored entry until the next successful
+				// reload.
+				if a.reg != nil {
+					a.reg.Remove(msg.entryID)
+				}
 			} else {
 				a.reg = reg
-				a.status = "Restored successfully"
+				if msg.keptCopy {
+					// The engine's stderr warning is invisible under the
+					// alt screen, so surface the retained copy here.
+					a.status = "Restored — external copy kept, no longer managed"
+				} else {
+					a.status = "Restored successfully"
+				}
 			}
 			a.list.setEntries(a.reg, a.vols)
 		}

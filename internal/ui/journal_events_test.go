@@ -341,3 +341,66 @@ func TestTUIJournalFailureNeverFailsTheOperation(t *testing.T) {
 		t.Fatalf("move must still register its entry when the journal write fails: %+v", reg.Entries)
 	}
 }
+
+// TestTUIRestoreKeepCopyStatusWarnsUnmanaged pins that a keep-copy
+// restore surfaces the retained, unmanaged external copy in the app
+// status — the engine's stderr warning is invisible under the alt
+// screen, so without this the TUI user is told only "Restored
+// successfully" while an unmanaged copy sits on the external disk.
+func TestTUIRestoreKeepCopyStatusWarnsUnmanaged(t *testing.T) {
+	inTempHome(t)
+	a := newTestApp()
+	a.Update(restoreCompleteMsg{
+		entryID:      "E-keep",
+		source:       "/Users/demo/Projects/Lib",
+		externalPath: "/Volumes/ext/extmover/Lib",
+		keptCopy:     true,
+	})
+	if !strings.Contains(a.status, "no longer managed") {
+		t.Fatalf("status = %q, want the unmanaged-copy warning", a.status)
+	}
+
+	// A plain restore keeps the plain status.
+	a2 := newTestApp()
+	a2.Update(restoreCompleteMsg{entryID: "E-plain", source: "/x", externalPath: "/y"})
+	if a2.status != "Restored successfully" {
+		t.Fatalf("status = %q, want %q", a2.status, "Restored successfully")
+	}
+}
+
+// TestTUIRestoreReloadFailureDropsEntryFromView pins that when the
+// post-restore registry reload fails, the app still drops the restored
+// entry from its in-memory view — the engine already untracked it, so
+// keeping it listed would show a restored entry as still tracked until
+// the next successful reload.
+func TestTUIRestoreReloadFailureDropsEntryFromView(t *testing.T) {
+	inTempHome(t)
+	a := newTestApp()
+	entry := &registry.Entry{
+		ID:           "E-gone",
+		Source:       "/Users/demo/Projects/Lib",
+		ExternalPath: "/Volumes/ext/extmover/Lib",
+		DiskUUID:     "V-1",
+		DiskName:     "ext",
+	}
+	a.reg.AddIfNew(entry)
+
+	a.list.setEntries(a.reg, a.vols)
+	breakRegistry(t)
+
+	a.Update(restoreCompleteMsg{
+		entryID:      entry.ID,
+		source:       entry.Source,
+		externalPath: entry.ExternalPath,
+	})
+	if a.errMsg == "" {
+		t.Fatal("expected the reload failure in the footer")
+	}
+	if a.reg.FindByID(entry.ID) != nil {
+		t.Fatal("restored entry still listed after the reload failure")
+	}
+	// The journal still records the operation that already happened.
+	if recs := loadJournal(t); len(recs) != 1 {
+		t.Fatalf("journal has %d records, want 1", len(recs))
+	}
+}

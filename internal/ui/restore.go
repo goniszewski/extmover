@@ -92,6 +92,7 @@ func (m *restoreModel) startRestore() tea.Cmd {
 			entryID:      entry.ID,
 			source:       entry.Source,
 			externalPath: entry.ExternalPath,
+			keptCopy:     keep,
 			err:          err,
 		}
 	})
