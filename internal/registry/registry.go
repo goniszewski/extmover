@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -14,6 +15,24 @@ import (
 )
 
 const currentVersion = 1
+
+// maxRegistryBytesDefault caps how large registry.json may be. Only
+// extmover writes this file, and entries are small (~250 bytes of JSON
+// each), so the ceiling admits roughly a quarter-million entries — far
+// above any real registry. Anything larger is not a registry this tool
+// wrote, and reading it into memory first would let a swapped-in file
+// dictate the process's allocation. Mirrors the stored-manifest ceiling
+// (mover.maxStoredManifestBytes): pre-read Stat, then a limited read.
+const maxRegistryBytesDefault = 64 << 20
+
+// maxRegistryBytes is the ceiling in force. A variable seeded from the
+// constant only so tests can shrink it; production code must treat it as
+// the constant's value.
+var maxRegistryBytes = int64(maxRegistryBytesDefault)
+
+// ErrRegistryTooLarge reports that registry.json is over the byte
+// ceiling, so it was refused before its contents were read.
+var ErrRegistryTooLarge = errors.New("registry exceeds size limit")
 
 // tempPrefix is the naming scheme for the unique temp files used by the
 // atomic replacement. Stale files matching it are never read back and are
@@ -82,21 +101,14 @@ func Load() (*Registry, error) {
 	if err := os.MkdirAll(Dir(), 0o700); err != nil {
 		return nil, fmt.Errorf("create registry dir: %w", err)
 	}
-	data, err := os.ReadFile(Path())
-	if os.IsNotExist(err) {
+	r, err := loadFromPath(Path())
+	if errors.Is(err, os.ErrNotExist) {
 		return &Registry{Version: currentVersion, Entries: []*Entry{}}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read registry: %w", err)
 	}
-	var r Registry
-	if err := json.Unmarshal(data, &r); err != nil {
-		return nil, fmt.Errorf("parse registry: %w", err)
-	}
-	if r.Entries == nil {
-		r.Entries = []*Entry{}
-	}
-	return &r, nil
+	return r, nil
 }
 
 // LoadReadOnly loads the registry without creating its parent directory.
@@ -162,7 +174,7 @@ func mutateWithAfter(regPath string, fn func(*Registry) error, after func()) (*R
 
 	reg, err := loadFromPath(regPath)
 	if err != nil {
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("reload registry: %w", err)
 		}
 		reg = &Registry{Version: currentVersion, Entries: []*Entry{}}
@@ -453,17 +465,36 @@ func marshalRegistry(r *Registry) ([]byte, error) {
 	return json.MarshalIndent(r, "", "  ")
 }
 
-// loadFromPath reads and parses a registry JSON file (used by mutatePath and
-// tests). A missing file is reported as a not-exist error; callers decide
-// whether that means a fresh registry.
+// loadFromPath reads and parses a registry JSON file (used by Load,
+// LoadReadOnly, mutatePath and tests). A missing file is reported as a
+// not-exist error; callers decide whether that means a fresh registry.
+// Files over maxRegistryBytes are refused before their contents are read:
+// the size is checked with a pre-read Stat and the read itself is
+// limited, so a swapped-in oversized file cannot dictate the process's
+// allocation.
 func loadFromPath(path string) (*Registry, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat registry: %w", err)
+	}
+	if fi.Size() > maxRegistryBytes {
+		return nil, fmt.Errorf("%w: %s is %d bytes, limit is %d", ErrRegistryTooLarge, path, fi.Size(), maxRegistryBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxRegistryBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read registry: %w", err)
+	}
+	if int64(len(data)) > maxRegistryBytes {
+		return nil, fmt.Errorf("%w: %s is over %d bytes", ErrRegistryTooLarge, path, maxRegistryBytes)
+	}
 	var r Registry
 	if err := json.Unmarshal(data, &r); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parse registry: %w", err)
 	}
 	if r.Entries == nil {
 		r.Entries = []*Entry{}
