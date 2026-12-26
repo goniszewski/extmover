@@ -67,6 +67,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [ADR-0015](docs/adr/0015-automated-formula-updates.md).
 
 ### Fixed
+- Second adversarial-review pass fixes: pre-publish move refusals now
+  leave no residue (pending-record and manifest retirement on clean
+  refusals, recovery handles kept on volume loss, created destination
+  parent dirs removed); stored manifests are removed on untrack instead
+  of orphaning forever; setuid/setgid/sticky bits are recorded in
+  manifests so silent metadata loss is caught; copy-subprocess kills are
+  attributed to the cancellation (real rsync/ditto, exit 130 not a
+  generic error); the TUI surfaces the keep-copy unmanaged-copy warning
+  and drops restored entries when the registry reload fails; profile
+  apply keeps partial results visible on interruption and journals each
+  completed move; `make build` verifies the deployment target like
+  `build-universal` does.
 - Adversarial-review hardening of the move engine (each regression-tested
   and negative-controlled against the pre-fix code): Restore now
   re-verifies the external copy's *content* after the swap and before

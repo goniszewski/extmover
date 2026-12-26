@@ -2894,13 +2894,25 @@ func runProfileApply(w io.Writer, args []string) int {
 			cancelMu.Unlock()
 			return ctx.Err()
 		}
-		_, err := moverMove(mover.MoveOptions{
+		entry, err := moverMove(mover.MoveOptions{
 			Context:     ctx,
 			Source:      r.ExpandedSource,
 			Destination: r.ResolvedDest,
 			DiskUUID:    r.VolumeUUID,
 			DiskName:    r.VolumeName,
 		})
+		if err == nil && entry != nil {
+			// Journal each completed move — the journal contract is one
+			// record per completed lifecycle operation, whichever entry
+			// point performed it (previously profile apply journaled
+			// nothing at all).
+			journalEvent(journal.Record{
+				Event:        journal.Move,
+				EntryID:      entry.ID,
+				Source:       entry.Source,
+				ExternalPath: entry.ExternalPath,
+			})
+		}
 		if errors.Is(err, context.Canceled) {
 			cancelMu.Lock()
 			cancelFailures++
@@ -2910,12 +2922,27 @@ func runProfileApply(w io.Writer, args []string) int {
 	})
 
 	// When every failure was the SIGINT itself, report the interruption
-	// with the conventional exit code instead of a results payload (the
-	// interrupted envelope carries the error member machine consumers
-	// expect). Mixed real+cancel failures and success-despite-cancel are
-	// reported honestly below.
+	// with the conventional exit code — but keep the results visible:
+	// entries that completed before the cancel are registered, and
+	// machine consumers must be able to tell what completed. Mixed
+	// real+cancel failures and success-despite-cancel are reported
+	// honestly below.
 	if failures > 0 && cancelFailures == failures && ctx.Err() != nil {
-		return interrupted(w, "profile apply", *asJSON, ctx.Err())
+		if *asJSON {
+			payload := map[string]any{
+				"profile":  p.Name,
+				"results":  results,
+				"failures": failures,
+				"error":    "interrupted: " + ctx.Err().Error(),
+			}
+			if err := contract.Write(w, "profile-apply", payload); err != nil {
+				fmt.Fprintln(os.Stderr, "error:", err)
+				return 1
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "profile apply: interrupted — %d/%d moves completed before the interrupt; stopped at a safe boundary\n", len(results)-failures, len(results))
+		}
+		return 130
 	}
 
 	if *asJSON {
@@ -2972,10 +2999,11 @@ type applyResult struct {
 // The move function is injectable for tests; production passes mover.Move.
 //
 // Concurrency safety: mover.Move's shared-state touchpoints serialize
-// themselves — registry mutations and journal appends take exclusive
-// flock locks (briefly blocking concurrent movers at the register step,
-// never clobbering), pending-move records and manifests are per-operation
-// ULID files, and the backup caches are mutex-guarded.
+// themselves — registry mutations take exclusive flock locks (briefly
+// blocking concurrent movers at the register step, never clobbering),
+// pending-move records and manifests are per-operation ULID files, and
+// the backup caches are mutex-guarded. Journal appends happen in the
+// caller's move closure (runProfileApply), serialized the same way.
 func applyResolved(resolved []profiles.ResolvedEntry, parallel int, move func(profiles.ResolvedEntry) error) (results []applyResult, failures int) {
 	if parallel < 1 {
 		parallel = 1

@@ -357,11 +357,21 @@ func TestRunProfileApplyAllCancelledExits130(t *testing.T) {
 		if !strings.Contains(o.out, "interrupted") {
 			t.Fatalf("JSON output missing the interruption envelope: %s", o.out)
 		}
-		if strings.Contains(o.out, "results") {
-			t.Fatalf("JSON output carries a results payload alongside the interruption envelope: %s", o.out)
+		// The results stay visible: entries that completed before the
+		// cancel are registered, and machine consumers must be able to
+		// tell what happened (adversarial-review finding: hiding them
+		// made partial success invisible).
+		if !strings.Contains(o.out, "results") {
+			t.Fatalf("JSON output hides the results payload: %s", o.out)
 		}
-		if strings.Count(o.out, "{") != 1 {
-			t.Fatalf("expected exactly one JSON envelope, got: %s", o.out)
+		// Exactly one contract envelope: the output must be a single
+		// JSON object with nothing after it.
+		var envelope map[string]any
+		if err := json.Unmarshal([]byte(o.out), &envelope); err != nil {
+			t.Fatalf("output is not a single JSON envelope: %v\n%s", err, o.out)
+		}
+		if _, ok := envelope["error"]; !ok {
+			t.Fatalf("envelope missing the error member: %s", o.out)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("runProfileApply did not return after SIGINT")
