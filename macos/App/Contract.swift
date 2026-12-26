@@ -70,6 +70,10 @@ enum ContractError: Error, Equatable, CustomStringConvertible, LocalizedError {
     /// `binaryNotFound` so a permission problem is never misreported as a
     /// missing binary.
     case cliNotExecutable(path: String, reason: String)
+    /// The bounded read path's deadline passed; the owned child was
+    /// terminated (TERM, then KILL after the grace window) and reaped
+    /// rather than blocking the caller forever.
+    case cliTimedOut(path: String, after: TimeInterval)
 
     /// NSError bridging surfaces `description`, not the generic message.
     var errorDescription: String? { description }
@@ -88,6 +92,8 @@ enum ContractError: Error, Equatable, CustomStringConvertible, LocalizedError {
             return "Bundled extmover CLI not found at \(path)."
         case let .cliNotExecutable(path, reason):
             return "Bundled extmover CLI at \(path) could not be started: \(reason)."
+        case let .cliTimedOut(path, after):
+            return "Bundled extmover CLI at \(path) did not answer within \(after) s; the child was terminated."
         }
     }
 }

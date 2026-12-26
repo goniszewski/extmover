@@ -105,7 +105,7 @@ struct PanelView: View {
             Spacer()
             LastCheckedLabel(date: app.lastChecked, isRefreshing: app.isRefreshing)
             Button {
-                app.refresh()
+                Task { await app.refresh() }
             } label: {
                 Image(systemName: "arrow.clockwise")
             }
@@ -135,7 +135,7 @@ struct PanelView: View {
                 detail: "This app expects contract v\(expected); the bundled CLI reports v\(received). Status and disks are disabled until they match.",
                 actionTitle: "Retry handshake"
             ) {
-                app.retryHandshake()
+                Task { await app.retryHandshake() }
             }
         case let .failed(message):
             GateCard(
@@ -145,7 +145,7 @@ struct PanelView: View {
                 detail: message,
                 actionTitle: "Retry handshake"
             ) {
-                app.retryHandshake()
+                Task { await app.retryHandshake() }
             }
         case .ready:
             EmptyView()

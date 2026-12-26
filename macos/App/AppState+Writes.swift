@@ -282,9 +282,10 @@ extension AppState {
                         command: .move(source: source, diskUUID: report.disk?.uuid ?? ""),
                         report: .move(report), finishedAt: now()))
                     // A successful move changes the registry and reclaims
-                    // local space: refresh, and re-measure the suggestions
-                    // dashboard if it is showing measured sizes.
-                    refresh()
+                    // local space: refresh (off the main actor, fire and
+                    // forget), and re-measure the suggestions dashboard
+                    // if it is showing measured sizes.
+                    Task { [weak self] in await self?.refresh() }
                     remeasurePresetSizesIfLoaded()
                 } else if let error = report.error {
                     writePhase = .failed(.refused(error))
@@ -313,8 +314,9 @@ extension AppState {
                         command: .restore(source: source, keepCopy: report.keptCopy),
                         report: .restore(report), finishedAt: now()))
                     // A successful restore removes the entry and returns
-                    // local data: refresh and re-measure if loaded.
-                    refresh()
+                    // local data: refresh (off the main actor) and
+                    // re-measure if loaded.
+                    Task { [weak self] in await self?.refresh() }
                     remeasurePresetSizesIfLoaded()
                 } else if let error = report.error {
                     writePhase = .failed(.refused(error))
@@ -348,7 +350,7 @@ extension AppState {
                     writePhase = .completed(WriteResult(
                         command: .repair(source: source),
                         report: .repair(report), finishedAt: now()))
-                    refresh()
+                    Task { [weak self] in await self?.refresh() }
                 } else if let error = report.error {
                     writePhase = .failed(.refused(error))
                 } else {
@@ -375,7 +377,7 @@ extension AppState {
                     writePhase = .completed(WriteResult(
                         command: .undo,
                         report: .undo(report), finishedAt: now()))
-                    refresh()
+                    Task { [weak self] in await self?.refresh() }
                     remeasurePresetSizesIfLoaded()
                 } else if let error = report.error {
                     writePhase = .failed(.refused(error))

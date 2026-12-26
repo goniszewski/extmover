@@ -83,7 +83,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.openManager()
         })
         DispatchQueue.main.async { [app] in
-            app.startIfNeeded()
+            // The handshake runs its children off the main actor under
+            // the bounded read path; the actor stays responsive.
+            Task { await app.startIfNeeded() }
         }
         mountWatcher = MountWatcher { [weak self] in
             self?.app.requestRefresh()
