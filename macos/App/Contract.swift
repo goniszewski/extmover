@@ -147,6 +147,29 @@ struct StatusReport: Equatable {
     var generatedAt: Date
 }
 
+extension StatusReport {
+    /// The entry the CLI's `undo` will reverse: the registry's `Latest()` —
+    /// the greatest `movedAt`, with ties broken by the lexicographically
+    /// greatest `id` (ULIDs encode their creation time, so the greater ID
+    /// is the later-issued entry). Registry append order is NOT move
+    /// order, so this is computed from the entry fields, never
+    /// `entries.first`.
+    var latestEntry: StatusEntry? {
+        var latest: StatusEntry?
+        for entry in entries {
+            guard let current = latest else {
+                latest = entry
+                continue
+            }
+            if entry.movedAt > current.movedAt ||
+                (entry.movedAt == current.movedAt && entry.id > current.id) {
+                latest = entry
+            }
+        }
+        return latest
+    }
+}
+
 struct DiskVolume: Equatable, Identifiable {
     var uuid: String
     var name: String
