@@ -11,6 +11,16 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 LDFLAGS := -X main.cliVersion=$(VERSION) -X main.buildCommit=$(COMMIT)
 
+# Deployment target for the bundled CLI, pinned to the app's
+# MACOSX_DEPLOYMENT_TARGET (13.0, see project.pbxproj) and Go's own
+# darwin floor. Without the pin the cgo-built CLI inherits the Xcode SDK
+# default (Xcode 27.3: macOS 27.0) — the app would launch on macOS 13–26
+# but its CLI child would refuse to exec. CGO_ENABLED=1 is explicit so
+# the build can never silently fall back to the non-cgo FSEvents stub.
+# Mirrors the root Makefile (commit 748a4e5); overridable.
+MACOS_MIN_VERSION ?= 13.0
+CGO_ENV := CGO_ENABLED=1 CGO_CFLAGS="-mmacosx-version-min=$(MACOS_MIN_VERSION)" CGO_LDFLAGS="-mmacosx-version-min=$(MACOS_MIN_VERSION)"
+
 XCODEBUILD ?= xcodebuild
 PROJECT := Extmover.xcodeproj
 # Overridable: `make test DERIVED=/tmp/...` keeps symbolication I/O off the
@@ -25,10 +35,26 @@ DMG := $(DIST_DIR)/Extmover-$(VERSION).dmg
 
 .PHONY: cli build test all assemble dmg
 
-# Builds the Go CLI for bundling (arm64; universal is a follow-up).
+# Builds the Go CLI for bundling (arm64, matching the app's own
+# architectures; universal app+CLI is a follow-up). Verified fail-closed:
+# the build refuses if the CLI would ship without FSEvents or with an
+# unpinned deployment target.
 cli:
-	@(cd .. && $(GO) build -ldflags '$(LDFLAGS)' -o macos/$(CLI) ./cmd/extmover)
+	@(cd .. && $(CGO_ENV) $(GO) build -ldflags '$(LDFLAGS)' -o macos/$(CLI) ./cmd/extmover)
 	@file $(CLI)
+	@files=$$(cd .. && $(CGO_ENV) $(GO) list -f '{{.GoFiles}}' ./internal/fsevents); \
+	case "$$files" in \
+	*fsevents_darwin.go*) ;; \
+	*) echo "ERROR: bundled CLI would ship WITHOUT FSEvents (stub selected: $$files)." >&2; \
+	   echo "FSEvents needs a cgo-enabled darwin build; install the Xcode command line tools." >&2; \
+	   exit 1;; \
+	esac
+	@minos=$$(otool -l $(CLI) | awk '/minos/{print $$2; exit}'); \
+	if [ "$$minos" != "$(MACOS_MIN_VERSION)" ]; then \
+		echo "ERROR: bundled CLI has minos $$minos, expected $(MACOS_MIN_VERSION) — the deployment-target pin did not take effect." >&2; \
+		exit 1; \
+	fi; \
+	echo "bundled CLI: FSEvents enabled, min macOS $$minos"
 
 build: cli
 	$(XCODEBUILD) -project $(PROJECT) -scheme Extmover -configuration $(CONFIG) -derivedDataPath $(DERIVED) build
