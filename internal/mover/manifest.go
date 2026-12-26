@@ -75,7 +75,12 @@ type manifestEntry struct {
 // buildManifest walks root (symlinks are not followed) and records a
 // manifestEntry for every node, keyed by slash-separated path relative to
 // root, with the root itself keyed as ".".
-func buildManifest(root string) (map[string]manifestEntry, error) {
+//
+// It is a package-level variable so tests can wrap it (e.g. to count how
+// many times an operation hashes a tree — the remount repair must hash
+// once, not twice, while holding the registry lock), matching the seam
+// pattern used for copyPath and seamCommit.
+var buildManifest = func(root string) (map[string]manifestEntry, error) {
 	m := make(map[string]manifestEntry)
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {

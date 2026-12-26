@@ -176,3 +176,41 @@ func TestRepairAlreadyLinkedReanchorsManifest(t *testing.T) {
 	}
 	_ = oldDst
 }
+
+// TestRepairRemountHashesTreeOnce pins the single-hash property of the
+// remount repair: checkRemountContent verifies the content at the new
+// mount point and reanchorStoredManifest re-persists that verified
+// manifest with the new path identity WITHOUT hashing the tree again.
+// Previously both functions built a full manifest, so a remount repair
+// hashed the tree twice while holding the exclusive registry lock.
+// (Move in the fixture is allowed to hash as much as it likes — the
+// counter starts after it.)
+func TestRepairRemountHashesTreeOnce(t *testing.T) {
+	fx, entry, _, newMount, _ := remountFixture(t)
+
+	orig := buildManifest
+	calls := 0
+	buildManifest = func(root string) (map[string]manifestEntry, error) {
+		calls++
+		return orig(root)
+	}
+	t.Cleanup(func() { buildManifest = orig })
+
+	if err := Repair(entry, newMount); err != nil {
+		t.Fatalf("Repair: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("remount repair hashed the tree %d times, want exactly 1 (check + re-anchor must share one verification)", calls)
+	}
+	// The re-anchor still happened: the stored manifest carries the new path.
+	stored, err := loadStoredManifest(entry.ID)
+	if err != nil {
+		t.Fatalf("loadStoredManifest: %v", err)
+	}
+	if stored.ExternalPath != entry.ExternalPath {
+		t.Errorf("stored manifest not re-anchored: external_path = %q, want %q", stored.ExternalPath, entry.ExternalPath)
+	}
+	if got := linkTarget(t, fx.root); got != entry.ExternalPath {
+		t.Errorf("link target = %q, want %q", got, entry.ExternalPath)
+	}
+}

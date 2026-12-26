@@ -818,9 +818,14 @@ func Repair(e *registry.Entry, currentMountPoint string) error {
 	// Remount: the relink target moved to a new mount point. Verify the
 	// content there against the stored manifest before relinking (read-
 	// only), so the repair never points the managed link at bytes the
-	// baseline does not know.
+	// baseline does not know. The verified manifest is carried through to
+	// the re-anchor below so the tree is hashed once, not twice, while
+	// the registry lock is held.
+	var remountStored *StoredManifest
 	if desired != e.ExternalPath {
-		if err := checkRemountContent(e, desired); err != nil {
+		var err error
+		remountStored, err = checkRemountContent(e, desired)
+		if err != nil {
 			return err
 		}
 	}
@@ -838,7 +843,7 @@ func Repair(e *registry.Entry, currentMountPoint string) error {
 			// re-running repair.
 			if desired != e.ExternalPath {
 				e.ExternalPath = desired
-				if err := reanchorStoredManifest(e); err != nil {
+				if err := reanchorStoredManifest(e, remountStored); err != nil {
 					return fmt.Errorf("link already points at the remounted path %s, but re-anchoring the stored manifest failed: %w", desired, err)
 				}
 			}
@@ -864,9 +869,10 @@ func Repair(e *registry.Entry, currentMountPoint string) error {
 		// Re-anchor the stored manifest to the new mount point so later
 		// verify, restore, and undo keep working instead of refusing on
 		// a stale manifest identity. The content was verified against
-		// the baseline before the swap; reanchorStoredManifest re-checks
-		// it before persisting.
-		if err := reanchorStoredManifest(e); err != nil {
+		// the baseline before the swap; the verified manifest is
+		// re-persisted with the new path identity without hashing the
+		// tree again (see reanchorStoredManifest).
+		if err := reanchorStoredManifest(e, remountStored); err != nil {
 			return fmt.Errorf("link repaired to %s, but re-anchoring the stored manifest failed: %w — re-run repair to complete the registry side", desired, err)
 		}
 	}
