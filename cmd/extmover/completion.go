@@ -63,8 +63,11 @@ _extmover_completion() {
         repair)
             COMPREPLY=( $(compgen -W "--plan --json" -- "$cur") )
             ;;
-        import|list|status|disks|doctor|version)
+        list|status|disks|doctor|version)
             COMPREPLY=( $(compgen -W "--json" -- "$cur") )
+            ;;
+        import)
+            # import takes roots, not options: offer no flags.
             ;;
         presets)
             COMPREPLY=( $(compgen -W "--json --detected --sizes --progress-json" -- "$cur") )
@@ -160,8 +163,16 @@ _extmover() {
         completion)
             _arguments '1:shell:(bash zsh fish)'
             ;;
-        *)
+        history|list|status|disks|doctor|version)
             _arguments '--json[JSON output]'
+            ;;
+        import)
+            # import takes roots, not options: offer no flags.
+            ;;
+        *)
+            # No fallback flags: offering --json for commands that reject
+            # it (import, service, completion, help) completes to a command
+            # that exits 1.
             ;;
     esac
 }
@@ -212,7 +223,11 @@ complete -c extmover -n "__fish_seen_subcommand_from monitor" -l watch -d "Watch
 complete -c extmover -n "__fish_seen_subcommand_from monitor" -l interval -d "Polling interval" -r
 complete -c extmover -n "__fish_seen_subcommand_from monitor" -l backend -d "Watch backend" -r -a "auto polling fsevents"
 complete -c extmover -n "__fish_seen_subcommand_from monitor" -l auto-resolve -d "Automatically resolve symlink-missing conflicts"
-complete -c extmover -l json -d "JSON output"
+# --json is offered only for commands that actually implement it; import,
+# service, completion and help reject it.
+complete -c extmover -n "__fish_seen_subcommand_from list status move plan undo verify history restore repair disks presets analyze monitor doctor version profile" -l json -d "JSON output"
+complete -c extmover -n "__fish_seen_subcommand_from apply" -l dry-run -d "Plan only, do not execute"
+complete -c extmover -n "__fish_seen_subcommand_from apply" -l parallel -d "Max concurrent moves" -r
 
 # Profile subcommands
 complete -c extmover -n "__fish_seen_subcommand_from profile" -a "validate" -d "Validate a profile"

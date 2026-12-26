@@ -66,14 +66,19 @@ tree (like du, but machine-readable). Read-only; symlinks are never
 followed. \--depth bounds recorded levels (sizes stay exact; deeper
 entries are aggregated), \--max-nodes caps recorded nodes.
 .TP
-.BR profile " <validate|plan|apply|export|diff> <file> [\--json]"
+.BR profile " <validate|plan|apply|export|diff> ..."
 Declarative profile operations. Profiles use portable volume mappings
-(UUID/name resolved at apply time).
+(UUID/name resolved at apply time). Subcommands: validate <file> [\--json];
+plan <file> [\--json]; apply <file> [\--dry-run] [\--json] [\--parallel <n>]
+(\--dry-run prints the plan without moving anything); export
+[\--name <n>] [\--out <file>] [\--json]; diff <file-a> <file-b> (exit 1
+when the profiles differ). Flags may appear before or after the file.
 .TP
 .BR monitor " [\--json] [\--watch] [\--interval <dur>] [\--backend auto|polling|fsevents] [\--auto-resolve]"
 Scan for symlink conflicts (replaced, retargeted, missing). \--watch
 detects changes via FSEvents when available (auto), falling back to
-polling; \--backend selects explicitly. \--auto-resolve opts in to
+polling; \--backend selects explicitly (\--interval and \--backend require
+\--watch; a one-shot scan refuses them). \--auto-resolve opts in to
 automatic resolution of simple conflicts: only symlink-missing is
 resolved, by recreating the link through the same guarded repair path as
 \fBextmover repair\fR (fresh preflight inside the registry transaction,
@@ -83,8 +88,10 @@ reported and left for manual resolution. Exit 1 when conflicts found.
 .BR completion " <bash|zsh|fish>"
 Generate shell completion script.
 .TP
-.BR doctor ""
-Validate all entries. Exit 1 when any entry needs attention.
+.BR doctor " [\--json]"
+Validate all entries. Exit 1 when any entry needs attention. \--json emits
+a doctor envelope with the entries read model, a problems count, and the
+size re-measurement outcome.
 .TP
 .BR version " [\--json]"
 Build info and JSON contract version.
@@ -123,7 +130,9 @@ Crash recovery intent records.
 .SH EXIT STATUS
 .TP
 .B 0
-Success, or (for status) always.
+Success. Read models (status, list, history) exit 0 regardless of entry
+states; they exit 1 only when their own inputs fail (bad flag, stray
+argument, unreadable registry).
 .TP
 .B 1
 Error, refusal, or (for monitor/doctor) issues found.

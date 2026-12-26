@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `doctor --json` emits a `doctor` contract envelope (entries read model,
+  problems count, size re-measurement outcome) — the flag its completions
+  and README always advertised but the command silently ignored.
+- Real external-drift detection in `extmover monitor`: external content
+  that differs from the entry's stored manifest is now reported as an
+  `external-drift` conflict (manual resolution only; entries without a
+  stored manifest are skipped rather than cried wolf on) (ADR-0008).
+- Uniform per-command help: `extmover <command> --help` prints that
+  command's usage line and exits 0 for every command.
 - One-line `curl | sh` installer with SHA-256 checksum verification against
   release `SHA256SUMS` ([#0218915](https://github.com/goniszewski/extmover/commit/0218915)).
 - Self-signed DMG build via `make -C macos dmg` for the native macOS app.
@@ -52,6 +61,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [ADR-0015](docs/adr/0015-automated-formula-updates.md).
 
 ### Fixed
+- Data-safety hardening of restore and undo (regression-tested against the
+  pre-fix code): concurrent restores/undos of one entry now refuse via an
+  exclusive operation marker instead of racing on a shared staging path;
+  edits made through the managed symlink during a restore/undo copy are
+  detected by re-verifying the external copy before it is deleted (previously
+  silently destroyed); undo refuses volume-root external paths and repair
+  refuses volume-root relink targets; a registry persist failure after the
+  undo commit body now rolls the filesystem swap back; the promoted copy is
+  synced before the external copy is removed.
+- `profile apply --dry-run` works in both argument orders (previously every
+  invocation failed at argument parsing); all profile subcommands accept
+  flags before or after the file; `profile export` refuses a positional
+  argument it would silently ignore.
+- `monitor --watch --json` keeps stdout a clean sequence of contract
+  envelopes (human-oriented lines move to stderr).
+- No silent no-ops: `monitor --interval/--backend` without `--watch` and
+  `presets --progress-json` without `--sizes` are refused with exit 1
+  instead of accepted and ignored; read commands refuse stray positional
+  arguments; `undo` with nothing to undo exits 1 in both modes (previously
+  0 while the JSON envelope carried an error); `repair --plan` failure
+  envelopes carry an `error` member naming the unreadable registry/journal.
+- Shell completions no longer offer `--json` for commands that reject it
+  (import, service, completion, help); the zsh catch-all and fish global
+  `--json` rules are scoped to commands that implement it.
+- macOS app: the undo confirmation dialog names the entry the CLI will
+  actually reverse (newest, not oldest); eject refuses while a write is in
+  flight and runs through the bounded, cancellable runner (Cancel now
+  really terminates the diskutil child; pipes drain concurrently);
+  contract envelopes fail closed on a missing `cmd`; CLI spawn failures
+  are reported honestly instead of always as "binary not found"; Settings
+  security copy describes the real write seam.
+- TUI: import entries record their measured size; the move flow pre-selects
+  the default disk; the confirm step renders failed preflight checks and
+  refuses inadmissible moves; completed moves/restores always append their
+  journal record; Restore is gated on the live `restore_safe` flag with an
+  explanation; the repair progress step shows a busy indication; the disks
+  panel explains unmounted rows and confirms default-disk changes.
+- Release engineering: `make uninstall` removes the Finder Quick Action the
+  installer actually installs; `make checksums` fails closed (no more
+  `|| true` masking, atomic write); the macOS Makefile no longer hardcodes
+  a host-specific GOMODCACHE; `make dist` cleans stale artifacts; the
+  assemble staging directory is cleaned up; `.sunfire/` is gitignored.
 - Transfer view now offers only real CLI modes; writes chain truthfully
   through the CLI child process.
 - Preset detection skips symlinked preset paths.

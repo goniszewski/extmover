@@ -70,6 +70,14 @@ func main() {
 		runTUI()
 		return
 	}
+	// Uniform per-command help: `extmover <command> --help` prints that
+	// command's usage line and exits 0, as the README promises. Without
+	// this intercept each command's own parser treated --help differently
+	// (unknown option, flag-package defaults, or exit 2).
+	if usage, ok := helpFlag(os.Args[1], os.Args[2:]); ok {
+		fmt.Println(usage)
+		return
+	}
 	switch os.Args[1] {
 	case "list":
 		cmdList(os.Args[2:])
@@ -190,7 +198,7 @@ type undoPayload struct {
 }
 
 func cmdList(args []string) {
-	runList(os.Stdout, args)
+	os.Exit(runList(os.Stdout, args))
 }
 
 // cliStatusLabel maps the shared classifier's five states to the labels the
@@ -220,17 +228,27 @@ func cliRecoveryLabel(base string, recovery *status.MoveRecovery) string {
 	return base
 }
 
-func runList(w io.Writer, args []string) {
-	fs := flag.NewFlagSet("list", flag.ExitOnError)
+func runList(w io.Writer, args []string) int {
+	fs := flag.NewFlagSet("list", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "output JSON")
-	fs.Parse(args)
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "usage: extmover list [--json]")
+		return 1
+	}
 
 	reg, err := registry.Load()
-	die(err)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
 
 	if *asJSON {
-		die(contract.Write(w, "list", listPayload{Entries: reg.Entries}))
-		return
+		if err := contract.Write(w, "list", listPayload{Entries: reg.Entries}); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		return 0
 	}
 
 	vols, _ := listExternal()
@@ -241,6 +259,7 @@ func runList(w io.Writer, args []string) {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", e.Source, e.DiskName, humanBytes(e.RecordedSizeBytes), cliRecoveryLabel(cliStatusLabel(e.Status), e.MoveRecovery))
 	}
 	tw.Flush()
+	return 0
 }
 
 // runStatus prints the shared live read model for every registry entry and
@@ -250,7 +269,7 @@ func runStatus(w io.Writer, args []string) int {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, err)
 		fmt.Fprintln(os.Stderr, "usage: extmover status [--json]")
 		return 1
@@ -630,10 +649,14 @@ func runUndo(w io.Writer, args []string) int {
 				fmt.Fprintln(os.Stderr, "error:", err)
 				return 1
 			}
-			return 0
+			// Consistent with every other refusal in this CLI: the
+			// request cannot be fulfilled, so the exit code is non-zero
+			// (it used to be 0, which scripts gating on exit codes read
+			// as success while the envelope carried an error).
+			return 1
 		}
 		fmt.Fprintln(w, "Nothing to undo: the registry has no tracked moves.")
-		return 0
+		return 1
 	}
 
 	plan := mover.PlanUndo(reg, e)
@@ -1636,6 +1659,12 @@ type repairPlanPayload struct {
 	Entries             []status.RepairPlanEntry      `json:"entries"`
 	PendingMoves        []mover.PendingMoveInspection `json:"pending_moves,omitempty"`
 	PendingMoveWarnings []string                      `json:"pending_move_warnings,omitempty"`
+	// Error is set when the registry or journal could not be read: the
+	// plan below is then empty not because the state is healthy but
+	// because it could not be loaded. Machine consumers must not mistake
+	// that for a healthy empty registry (the exit code is 1 either way,
+	// but the envelope now says why).
+	Error string `json:"error,omitempty"`
 }
 
 // repairFlags carries the parsed `repair` command line.
@@ -1675,13 +1704,16 @@ func runRepair(w io.Writer, args []string) int {
 func runRepairPlan(w io.Writer, rf repairFlags) int {
 	vols, _ := listExternal()
 	pending, warnings := mover.InspectPendingMoves(vols)
+	var stateErrs []string
 	reg, err := registry.LoadReadOnly()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error reading registry:", err)
+		stateErrs = append(stateErrs, "registry: "+err.Error())
 	}
 	recs, journalErr := journal.Load()
 	if journalErr != nil {
 		fmt.Fprintln(os.Stderr, "error reading history:", journalErr)
+		stateErrs = append(stateErrs, "history: "+journalErr.Error())
 	}
 	// Pending intent is independent of the registry/history, so neither
 	// being unreadable is allowed to hide an interrupted move.
@@ -1716,9 +1748,13 @@ func runRepairPlan(w io.Writer, rf repairFlags) int {
 		}
 	}
 	if rf.asJSON {
-		if err := contract.Write(w, "repair", repairPlanPayload{
+		payload := repairPlanPayload{
 			DryRun: true, Entries: plan, PendingMoves: pending, PendingMoveWarnings: warnings,
-		}); err != nil {
+		}
+		if invalidState {
+			payload.Error = strings.Join(stateErrs, "; ")
+		}
+		if err := contract.Write(w, "repair", payload); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			return 1
 		}
@@ -2016,20 +2052,30 @@ func measurePathSize(path string) int64 {
 }
 
 func cmdDisks(args []string) {
-	runDisks(os.Stdout, args)
+	os.Exit(runDisks(os.Stdout, args))
 }
 
-func runDisks(w io.Writer, args []string) {
-	fs := flag.NewFlagSet("disks", flag.ExitOnError)
+func runDisks(w io.Writer, args []string) int {
+	fs := flag.NewFlagSet("disks", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "output JSON")
-	fs.Parse(args)
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "usage: extmover disks [--json]")
+		return 1
+	}
 
 	vols, err := listExternal()
-	die(err)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
 	if *asJSON {
 		internal := internalVolume()
-		die(contract.Write(w, "disks", disksPayload{Disks: vols, Internal: &internal}))
-		return
+		if err := contract.Write(w, "disks", disksPayload{Disks: vols, Internal: &internal}); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		return 0
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "NAME\tMOUNT\tFREE\tTOTAL")
@@ -2037,6 +2083,7 @@ func runDisks(w io.Writer, args []string) {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", v.Name, v.MountPoint, humanBytes(v.FreeBytes), humanBytes(v.TotalBytes))
 	}
 	tw.Flush()
+	return 0
 }
 
 // presetsPayload is the "presets" command's part of the v1 JSON contract.
@@ -2057,6 +2104,16 @@ func runPresets(w io.Writer, args []string) int {
 	progressJSON := fs.Bool("progress-json", false, "emit NDJSON progress events to stderr while measuring")
 	if err := fs.Parse(args); err != nil {
 		fmt.Fprintln(os.Stderr, "usage: extmover presets [--json] [--detected] [--sizes] [--progress-json]")
+		return 1
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "usage: extmover presets [--json] [--detected] [--sizes] [--progress-json]")
+		return 1
+	}
+	// No silent no-ops: --progress-json only means something while
+	// measuring, which only --sizes starts.
+	if *progressJSON && !*sizes {
+		fmt.Fprintln(os.Stderr, "error: --progress-json requires --sizes (there is no measurement to report progress for)")
 		return 1
 	}
 
@@ -2307,13 +2364,17 @@ func printAnalyzeNode(w io.Writer, n *mover.TreeNode, depth int) {
 }
 
 func cmdVersion(args []string) {
-	runVersion(os.Stdout, args)
+	os.Exit(runVersion(os.Stdout, args))
 }
 
-func runVersion(w io.Writer, args []string) {
-	fs := flag.NewFlagSet("version", flag.ExitOnError)
+func runVersion(w io.Writer, args []string) int {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "output JSON")
-	fs.Parse(args)
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "usage: extmover version [--json]")
+		return 1
+	}
 
 	p := versionPayload{
 		CLIVersion:  cliVersion,
@@ -2322,13 +2383,40 @@ func runVersion(w io.Writer, args []string) {
 		BuildCommit: buildCommit,
 	}
 	if *asJSON {
-		die(contract.Write(w, "version", p))
-		return
+		if err := contract.Write(w, "version", p); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+		return 0
 	}
 	fmt.Fprintf(w, "extmover %s (contract v%d)\n", p.CLIVersion, contract.Version)
 	fmt.Fprintf(w, "  commit: %s\n", p.BuildCommit)
 	fmt.Fprintf(w, "  go:     %s\n", p.GoVersion)
 	fmt.Fprintf(w, "  arch:   %s\n", p.Arch)
+	return 0
+}
+
+// newMonitorForBackend validates the --backend value and constructs the
+// monitor with the matching constructor. The returned backend is the one
+// actually running (auto resolves FSEvents availability at construction).
+// Extracted so the selection logic is unit-testable without entering the
+// blocking watch loop.
+func newMonitorForBackend(backendFlag string, interval time.Duration) (*monitor.Monitor, monitor.Backend, error) {
+	switch backendFlag {
+	case "auto":
+		m, backend := monitorNewAuto(monitor.WithInterval(interval))
+		return m, backend, nil
+	case "polling":
+		return monitorNew(monitor.WithInterval(interval)), monitor.BackendPolling, nil
+	case "fsevents":
+		m, backend := monitorNewAuto(monitor.WithInterval(interval))
+		if backend != monitor.BackendFSEvents {
+			return nil, "", fmt.Errorf("FSEvents backend is not available on this platform (needs macOS and a cgo-enabled build)")
+		}
+		return m, backend, nil
+	default:
+		return nil, "", fmt.Errorf("unknown backend %q: expected auto, polling, or fsevents", backendFlag)
+	}
 }
 
 // runMonitor scans registered entries for symlink conflicts. With --watch,
@@ -2347,23 +2435,37 @@ func runMonitor(w io.Writer, args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: extmover monitor [--json] [--watch] [--interval <dur>] [--backend auto|polling|fsevents] [--auto-resolve]")
 		return 1
 	}
-
-	var m *monitor.Monitor
-	var backend monitor.Backend
+	if fs.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "usage: extmover monitor [--json] [--watch] [--interval <dur>] [--backend auto|polling|fsevents] [--auto-resolve]")
+		return 1
+	}
+	// Validate the backend name first so a typo gets the precise error
+	// rather than the watch-only refusal below.
 	switch *backendFlag {
-	case "auto":
-		m, backend = monitorNewAuto(monitor.WithInterval(*interval))
-	case "polling":
-		m = monitorNew(monitor.WithInterval(*interval))
-		backend = monitor.BackendPolling
-	case "fsevents":
-		m, backend = monitorNewAuto(monitor.WithInterval(*interval))
-		if backend != monitor.BackendFSEvents {
-			fmt.Fprintln(os.Stderr, "error: FSEvents backend is not available on this platform (needs macOS and a cgo-enabled build)")
-			return 1
-		}
+	case "auto", "polling", "fsevents":
 	default:
 		fmt.Fprintf(os.Stderr, "unknown backend %q: expected auto, polling, or fsevents\n", *backendFlag)
+		return 1
+	}
+	// No silent no-ops: the watch backend and polling interval only affect
+	// continuous watching, so refuse them for a one-shot scan instead of
+	// accepting and ignoring them.
+	if !*watch {
+		var watchOnly []string
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "interval" || f.Name == "backend" {
+				watchOnly = append(watchOnly, "--"+f.Name)
+			}
+		})
+		if len(watchOnly) > 0 {
+			fmt.Fprintf(os.Stderr, "error: %s requires --watch (a one-shot scan does not use a watch backend)\n", strings.Join(watchOnly, " and "))
+			return 1
+		}
+	}
+
+	m, _, err := newMonitorForBackend(*backendFlag, *interval)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
 	}
 
@@ -2385,11 +2487,13 @@ func runMonitor(w io.Writer, args []string) int {
 
 	ch := m.Start(ctx)
 	// Start resolves a runtime fallback to polling synchronously, so the
-	// backend reported here is the one actually running.
-	fmt.Fprintf(w, "Monitoring registered entries (backend: %s). Press Ctrl-C to stop.\n", m.Backend())
+	// backend reported here is the one actually running. Human-oriented
+	// lines go to stderr in JSON mode so stdout stays a clean sequence of
+	// contract envelopes (same rule as noticeW).
+	fmt.Fprintf(noticeW(w, *asJSON), "Monitoring registered entries (backend: %s). Press Ctrl-C to stop.\n", m.Backend())
 	for conflicts := range ch {
 		if len(conflicts) > 0 {
-			fmt.Fprintf(w, "\n--- %s ---\n", time.Now().Format("15:04:05"))
+			fmt.Fprintf(noticeW(w, *asJSON), "\n--- %s ---\n", time.Now().Format("15:04:05"))
 			if *autoResolve {
 				conflicts = resolveSimpleConflicts(w, conflicts, *asJSON)
 			}
@@ -2516,16 +2620,59 @@ func runProfile(w io.Writer, args []string) int {
 	}
 }
 
+// splitInterspersed separates flag arguments from positionals so flags may
+// appear before OR after positional arguments — the standard flag package
+// stops parsing at the first positional, which made the documented
+// `<file> --json` form fail for the profile subcommands. known maps flag
+// names (without dashes) to whether the flag takes a value. Unknown
+// dash-prefixed arguments are an error, so no flag is ever silently
+// ignored. A bare "--" ends flag parsing.
+func splitInterspersed(args []string, known map[string]bool) (flagArgs, positionals []string, err error) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		name := strings.TrimLeft(strings.SplitN(arg, "=", 2)[0], "-")
+		takesValue, ok := known[name]
+		switch {
+		case arg == "--":
+			positionals = append(positionals, args[i+1:]...)
+			return flagArgs, positionals, nil
+		case ok && (arg == "--"+name || arg == "-"+name || strings.HasPrefix(arg, "--"+name+"=") || strings.HasPrefix(arg, "-"+name+"=")):
+			if strings.Contains(arg, "=") {
+				flagArgs = append(flagArgs, "--"+strings.TrimLeft(arg, "-"))
+			} else if takesValue {
+				if i+1 >= len(args) {
+					return nil, nil, fmt.Errorf("option --%s requires a value", name)
+				}
+				i++
+				flagArgs = append(flagArgs, "--"+name, args[i])
+			} else {
+				flagArgs = append(flagArgs, "--"+name)
+			}
+		case strings.HasPrefix(arg, "-") && arg != "-":
+			return nil, nil, fmt.Errorf("unknown option %q", arg)
+		default:
+			positionals = append(positionals, arg)
+		}
+	}
+	return flagArgs, positionals, nil
+}
+
 func runProfileValidate(w io.Writer, args []string) int {
 	fs := flag.NewFlagSet("profile validate", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
+	flagArgs, positionals, err := splitInterspersed(args, map[string]bool{"json": false})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		fmt.Fprintln(os.Stderr, "usage: extmover profile validate <file> [--json]")
+		return 1
+	}
+	if err := fs.Parse(flagArgs); err != nil || len(positionals) != 1 {
 		fmt.Fprintln(os.Stderr, "usage: extmover profile validate <file> [--json]")
 		return 1
 	}
 
-	p, err := profiles.Load(fs.Arg(0))
+	p, err := profiles.Load(positionals[0])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
@@ -2560,12 +2707,18 @@ func runProfilePlan(w io.Writer, args []string) int {
 	fs := flag.NewFlagSet("profile plan", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
+	flagArgs, positionals, err := splitInterspersed(args, map[string]bool{"json": false})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		fmt.Fprintln(os.Stderr, "usage: extmover profile plan <file> [--json]")
+		return 1
+	}
+	if err := fs.Parse(flagArgs); err != nil || len(positionals) != 1 {
 		fmt.Fprintln(os.Stderr, "usage: extmover profile plan <file> [--json]")
 		return 1
 	}
 
-	p, err := profiles.Load(fs.Arg(0))
+	p, err := profiles.Load(positionals[0])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
@@ -2628,7 +2781,13 @@ func runProfileApply(w io.Writer, args []string) int {
 	asJSON := fs.Bool("json", false, "output JSON")
 	dryRun := fs.Bool("dry-run", false, "plan only, do not execute")
 	parallel := fs.Int("parallel", 1, "max concurrent moves; independent entries run concurrently, nested sources always move descendants first")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
+	flagArgs, positionals, err := splitInterspersed(args, map[string]bool{"json": false, "dry-run": false, "parallel": true})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		fmt.Fprintln(os.Stderr, "usage: extmover profile apply <file> [--dry-run] [--json] [--parallel <n>]")
+		return 1
+	}
+	if err := fs.Parse(flagArgs); err != nil || len(positionals) != 1 {
 		fmt.Fprintln(os.Stderr, "usage: extmover profile apply <file> [--dry-run] [--json] [--parallel <n>]")
 		return 1
 	}
@@ -2638,10 +2797,17 @@ func runProfileApply(w io.Writer, args []string) int {
 	}
 
 	if *dryRun {
-		return runProfilePlan(w, args)
+		// Delegate to plan with only the flags plan understands, rebuilt
+		// from the parsed values, so both `apply <file> --dry-run` and
+		// `apply --dry-run <file>` (and --json in either position) work.
+		planArgs := []string{positionals[0]}
+		if *asJSON {
+			planArgs = append(planArgs, "--json")
+		}
+		return runProfilePlan(w, planArgs)
 	}
 
-	p, err := profiles.Load(fs.Arg(0))
+	p, err := profiles.Load(positionals[0])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
@@ -2783,7 +2949,13 @@ func runProfileExport(w io.Writer, args []string) int {
 	asJSON := fs.Bool("json", false, "output JSON")
 	name := fs.String("name", "exported", "profile name")
 	out := fs.String("out", "", "output file (default: stdout)")
-	if err := fs.Parse(args); err != nil {
+	flagArgs, positionals, err := splitInterspersed(args, map[string]bool{"json": false, "name": true, "out": true})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		fmt.Fprintln(os.Stderr, "usage: extmover profile export [--name <name>] [--out <file>] [--json]")
+		return 1
+	}
+	if err := fs.Parse(flagArgs); err != nil || len(positionals) != 0 {
 		fmt.Fprintln(os.Stderr, "usage: extmover profile export [--name <name>] [--out <file>] [--json]")
 		return 1
 	}
@@ -2843,17 +3015,23 @@ func runProfileExport(w io.Writer, args []string) int {
 func runProfileDiff(w io.Writer, args []string) int {
 	fs := flag.NewFlagSet("profile diff", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	if err := fs.Parse(args); err != nil || fs.NArg() != 2 {
+	flagArgs, positionals, err := splitInterspersed(args, map[string]bool{})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		fmt.Fprintln(os.Stderr, "usage: extmover profile diff <file-a> <file-b>")
+		return 1
+	}
+	if err := fs.Parse(flagArgs); err != nil || len(positionals) != 2 {
 		fmt.Fprintln(os.Stderr, "usage: extmover profile diff <file-a> <file-b>")
 		return 1
 	}
 
-	a, err := profiles.Load(fs.Arg(0))
+	a, err := profiles.Load(positionals[0])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
 	}
-	b, err := profiles.Load(fs.Arg(1))
+	b, err := profiles.Load(positionals[1])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
@@ -2878,7 +3056,31 @@ func cmdDoctor(args []string) {
 // runDoctor classifies every entry with the shared status read model and
 // exits 1 when any entry is not ok (offline counts as needing attention:
 // the external copy cannot be verified until its disk mounts).
+// doctorPayload is the `doctor --json` envelope body: the same shared
+// read model the text table prints, plus the outcome of the size
+// re-measurement pass.
+type doctorPayload struct {
+	Entries         []status.Entry `json:"entries"`
+	Problems        int            `json:"problems"`
+	UpdatedSizes    int            `json:"updated_sizes"`
+	SizeUpdateError string         `json:"size_update_error,omitempty"`
+}
+
 func runDoctor(w io.Writer, args []string) int {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	asJSON := fs.Bool("json", false, "output JSON")
+	flagArgs, positionals, err := splitInterspersed(args, map[string]bool{"json": false})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		fmt.Fprintln(os.Stderr, "usage: extmover doctor [--json]")
+		return 1
+	}
+	if err := fs.Parse(flagArgs); err != nil || len(positionals) != 0 {
+		fmt.Fprintln(os.Stderr, "usage: extmover doctor [--json]")
+		return 1
+	}
+
 	reg, err := registry.Load()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -2886,16 +3088,20 @@ func runDoctor(w io.Writer, args []string) int {
 	}
 	vols, _ := listExternal()
 	entries, _ := status.EvaluateAll(reg, vols)
-	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "STATUS\tSOURCE\tEXTERNAL")
 	problems := 0
 	for _, e := range entries {
 		if e.Status != status.StatusOK {
 			problems++
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", cliRecoveryLabel(cliStatusLabel(e.Status), e.MoveRecovery), e.Source, e.ExternalPath)
 	}
-	tw.Flush()
+	if !*asJSON {
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "STATUS\tSOURCE\tEXTERNAL")
+		for _, e := range entries {
+			fmt.Fprintf(tw, "%s\t%s\t%s\n", cliRecoveryLabel(cliStatusLabel(e.Status), e.MoveRecovery), e.Source, e.ExternalPath)
+		}
+		tw.Flush()
+	}
 
 	// Backlog 004: re-measure external copies and update stale size_bytes.
 	// Only entries whose external path is reachable can be measured; offline
@@ -2903,7 +3109,7 @@ func runDoctor(w io.Writer, args []string) int {
 	// update so normal filesystem noise (block allocation, metadata) does
 	// not cause spurious writes.
 	updated := 0
-	_, _ = registry.Mutate(func(r *registry.Registry) error {
+	_, sizeErr := registry.Mutate(func(r *registry.Registry) error {
 		for _, se := range entries {
 			if se.Status != status.StatusOK {
 				continue
@@ -2932,7 +3138,21 @@ func runDoctor(w io.Writer, args []string) int {
 		}
 		return nil
 	})
-	if updated > 0 {
+	if sizeErr != nil {
+		// The read model above is still valid; only the size refresh
+		// failed. Report it loudly instead of swallowing it.
+		fmt.Fprintf(os.Stderr, "doctor: warning: could not update size_bytes: %v\n", sizeErr)
+	}
+	if *asJSON {
+		payload := doctorPayload{Entries: entries, Problems: problems, UpdatedSizes: updated}
+		if sizeErr != nil {
+			payload.SizeUpdateError = sizeErr.Error()
+		}
+		if err := contract.Write(w, "doctor", payload); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+	} else if updated > 0 {
 		fmt.Fprintf(w, "doctor: updated size_bytes for %d entries.\n", updated)
 	}
 
@@ -3112,22 +3332,63 @@ Usage:
   extmover profile plan <file> [--json]
                               resolve a profile against mounted volumes
                               (dry-run; shows what would be moved)
-  extmover profile apply <file> [--json]
-                              execute all moves in a profile
-  extmover profile export <file> [--json]
+  extmover profile apply <file> [--dry-run] [--json] [--parallel <n>]
+                              execute all moves in a profile ("--dry-run"
+                              prints the plan without moving anything)
+  extmover profile export [--name <name>] [--out <file>] [--json]
                               export current registry as a profile
   extmover profile diff <file-a> <file-b>
                               show differences between two profiles
   extmover completion <bash|zsh|fish>
                               generate shell completion script
-  extmover monitor [--json] [--watch] [--backend auto|polling|fsevents]
+  extmover monitor [--json] [--watch] [--interval <dur>] [--backend auto|polling|fsevents] [--auto-resolve]
                               scan for symlink conflicts (replaced,
                               retargeted, missing); --watch detects changes
                               via FSEvents when available (auto), else polls
-  extmover doctor             verify all entries
+  extmover doctor [--json]    verify all entries (and re-measure stale
+                              recorded sizes)
   extmover version [--json]   show build and JSON contract version
   extmover service install|uninstall  manage Finder Quick Action
 `
+
+// commandUsage maps each command to the one-line usage printed by
+// `extmover <command> --help`. TestCommandUsageCoversDispatchedCommands
+// pins this map against the commands main actually dispatches, so a new
+// command cannot ship without a help line.
+var commandUsage = map[string]string{
+	"list":       "usage: extmover list [--json]",
+	"status":     "usage: extmover status [--json]",
+	"move":       "usage: extmover move <src> [--to <disk>] [--dry-run] [--json] [--progress-json]",
+	"plan":       "usage: extmover plan <root>... [--to <disk>] [--json]",
+	"undo":       "usage: extmover undo [--dry-run|--apply] [--json] [--progress-json]",
+	"verify":     "usage: extmover verify <src> [--baseline] [--json]",
+	"history":    "usage: extmover history [<src>] [--json]",
+	"restore":    "usage: extmover restore <src> [--keep] [--json] [--progress-json]",
+	"repair":     "usage: extmover repair [--plan] [<source>] [--json]",
+	"import":     "usage: extmover import [<root>...]",
+	"disks":      "usage: extmover disks [--json]",
+	"presets":    "usage: extmover presets [--json] [--detected] [--sizes] [--progress-json]",
+	"analyze":    "usage: extmover analyze <path> [--json] [--depth N] [--max-nodes N]",
+	"profile":    "usage: extmover profile <validate|plan|apply|export|diff> ...",
+	"completion": "usage: extmover completion <bash|zsh|fish>",
+	"monitor":    "usage: extmover monitor [--json] [--watch] [--interval <dur>] [--backend auto|polling|fsevents] [--auto-resolve]",
+	"doctor":     "usage: extmover doctor [--json]",
+	"version":    "usage: extmover version [--json]",
+	"service":    "usage: extmover service install|uninstall",
+}
+
+// helpFlag returns the command's usage line when args contain -h or
+// --help, so main can answer `extmover <command> --help` uniformly before
+// the command's own parser sees the flag.
+func helpFlag(command string, args []string) (string, bool) {
+	for _, arg := range args {
+		if arg == "--help" || arg == "-h" {
+			usage, ok := commandUsage[command]
+			return usage, ok
+		}
+	}
+	return "", false
+}
 
 func printUsage() {
 	fmt.Print(usageText)
