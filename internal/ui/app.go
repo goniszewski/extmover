@@ -59,6 +59,13 @@ type pathActionDoneMsg struct {
 	action pathAction
 	err    error
 }
+
+// noticeMsg lets a sub-model that cannot see the App's footer state (the
+// list, the move confirm step) deliver a footer message of its own.
+type noticeMsg struct {
+	text  string
+	isErr bool
+}
 type progressMsg struct{ line string }
 type refreshVolsMsg struct{}
 
@@ -334,6 +341,18 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			a.errMsg = ""
 			a.status = msg.action.successLabel()
+		}
+		return a, nil
+
+	case noticeMsg:
+		// A sub-model's own footer message; the latest notice wins so a
+		// stale error cannot mask a later success, as with path actions.
+		if msg.isErr {
+			a.errMsg = msg.text
+			a.status = ""
+		} else {
+			a.errMsg = ""
+			a.status = msg.text
 		}
 		return a, nil
 
