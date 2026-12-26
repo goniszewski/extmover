@@ -41,6 +41,7 @@ build: cli
 # slot), so the CLI ships as a signed resource instead.
 assemble:
 	@STAGE=$$(mktemp -d); \
+	trap 'rm -rf "$$STAGE"' EXIT; \
 	cp -f $(CLI) "$$STAGE/extmover"; \
 	codesign --force --sign - "$$STAGE/extmover"; \
 	mkdir -p "$(APP)/Contents/Resources/cli"; \
