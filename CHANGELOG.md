@@ -18,6 +18,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Live progress and loading states for dashboard measurement.
 - Icon legend and hover tooltips for suggestion regenerability.
 - `--progress-json` flag accepted for `restore` and `undo` commands.
+- Opt-in conflict auto-resolution: `extmover monitor --auto-resolve`
+  recreates symlink-missing links automatically through the shared repair
+  path; every other conflict type stays manual (ADR-0012)
+  ([#61cc1ed](https://github.com/goniszewski/extmover/commit/61cc1ed)).
+- Parallel profile apply: `extmover profile apply --parallel <n>` runs
+  independent entries concurrently, with execution order derived from
+  source nesting (descendants before ancestors) (ADR-0013)
+  ([#b775254](https://github.com/goniszewski/extmover/commit/b775254)).
+- Compact Manager toolbar: view switcher moved into the toolbar and a
+  single-row filter bar
+  ([#ef2d9bf](https://github.com/goniszewski/extmover/commit/ef2d9bf)).
+- New app icon (Mac mini + external drive), regenerated from the SVG
+  source
+  ([#81622d8](https://github.com/goniszewski/extmover/commit/81622d8)).
+- Homebrew formula release automation: `scripts/formula.sh` is the single
+  writer of the formula's version and SHA-256 fields, and the release
+  workflow commits the real SHA-256 before publishing (ADR-0015)
+  ([#3edab35](https://github.com/goniszewski/extmover/commit/3edab35)).
+
+### Changed
+- Backup planning caches per-path `tmutil isexcluded` results (with TTL)
+  instead of shelling out per entry
+  ([#eb3e0c5](https://github.com/goniszewski/extmover/commit/eb3e0c5)).
+- CI policy resolved (maintainer decision, 2026-12-26): hosted CI is
+  reduced to a single fast formula lint on pull requests — the hosted
+  test/build jobs and the release job were removed (the release job could
+  never trigger: the workflow had no `tags` filter). Releases are now cut
+  **locally** by the maintainer (`make dist`, `make -C macos dmg`,
+  `scripts/formula.sh update` run by hand, then committed/tagged/pushed
+  deliberately); see the 2026-12-26 status updates appended to
+  [ADR-0009](docs/adr/0009-release-engineering.md) and
+  [ADR-0015](docs/adr/0015-automated-formula-updates.md).
 
 ### Fixed
 - Transfer view now offers only real CLI modes; writes chain truthfully
@@ -26,6 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Restore refuses retargeted symlinks and operation markers.
 - Full-pill tab hit areas in the Manager window; collapse recommendations
   behind a toggle.
+- Manager window opens at an explicit default size (820x780 content) with
+  a 640x480 minimum, clamped to the visible screen
+  ([#9b8322c](https://github.com/goniszewski/extmover/commit/9b8322c)).
 
 ### Security
 - CI policy documented: local pre-push CI only, no hosted Actions spending

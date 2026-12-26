@@ -92,7 +92,10 @@ Lock files use `flock()` for inter-process mutual exclusion.
 pollute the real user registry.
 
 **Recommendation:** All tests that interact with the registry should use
-`t.Setenv("HOME", t.TempDir())`. Tracked in the backlog.
+`t.Setenv("HOME", t.TempDir())`. Tracked in the maintainer's private
+workspace (task board at `../_project-work/extmover/tasks/`, outside
+this repository — see CONTEXT.md); the in-repo backlog was moved out of
+the public repo.
 
 ## Summary
 
@@ -104,7 +107,7 @@ pollute the real user registry.
 | TOCTOU between preflight and write | Medium | 🟡 Mitigated (multiple guards) |
 | Pending-move record validation | — | ✅ Good |
 | Registry atomic writes | — | ✅ Good |
-| Test registry pollution | Low | 📋 Backlogged |
+| Test registry pollution | Low | 📋 Tracked (private workspace, see CONTEXT.md) |
 
 The move engine has strong security fundamentals: atomic operations,
 identity verification at phase boundaries, restrictive file permissions

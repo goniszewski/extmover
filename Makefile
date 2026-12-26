@@ -12,7 +12,7 @@ LDFLAGS := -X main.cliVersion=$(VERSION) -X main.buildCommit=$(COMMIT)
 .PHONY: build install test clean service-install \
         build-universal dist checksums release \
         formula formula-check \
-        uninstall
+        clean-dist uninstall
 
 build:
 	mkdir -p bin
@@ -25,6 +25,11 @@ install: build
 		mkdir -p $(HOME)/.local/share/man/man1 && \
 		install -m 644 docs/extmover.1 $(HOME)/.local/share/man/man1/extmover.1 && \
 		echo "Installed man page to $(HOME)/.local/share/man/man1/extmover.1"; \
+		echo "Note: macOS does not search ~/.local/share/man by default"; \
+		echo "(manpath lists /usr/share/man, /usr/local/share/man, ...). To read it:"; \
+		echo "  man -M $(HOME)/.local/share/man extmover"; \
+		echo "or add this to your shell profile for plain 'man extmover':"; \
+		echo "  export MANPATH=\"$(HOME)/.local/share/man:\$$MANPATH\""; \
 	fi
 	@echo "Installed to $(INSTALL_DIR)/extmover"
 
@@ -50,15 +55,48 @@ build-universal:
 	@echo "Universal binary: $(DIST_DIR)/extmover"
 	@file $(DIST_DIR)/extmover
 
-# Generate SHA-256 checksums for all files in dist/. SHA256SUMS itself is
-# excluded: a self-referential line would fail `shasum -a 256 -c SHA256SUMS`.
+# Generate SHA-256 checksums for every regular file in dist/. SHA256SUMS
+# itself is excluded: a self-referential line would fail
+# `shasum -a 256 -c SHA256SUMS`. Fails closed: a missing dist/, any
+# non-regular entry in dist/ (stale directory, symlink, ...), or an
+# empty dist/ aborts the target with a non-zero exit, and SHA256SUMS is
+# only replaced on success (built in a temp file and mv'd into place),
+# so a failed run never leaves a truncated, valid-looking SHA256SUMS.
+# Filenames are passed to shasum via find -exec (no word-splitting), so
+# names with spaces are checksummed correctly.
 checksums:
 	@echo "Generating SHA-256 checksums..."
-	@cd $(DIST_DIR) && shasum -a 256 $$(ls | grep -v '^SHA256SUMS$$') > SHA256SUMS 2>/dev/null || true
-	@cat $(DIST_DIR)/SHA256SUMS 2>/dev/null || echo "No files in $(DIST_DIR)/ to checksum"
+	@set -e; \
+	cd $(DIST_DIR); \
+	bad=$$(find . -maxdepth 1 -mindepth 1 ! -type f -print); \
+	if [ -n "$$bad" ]; then \
+		echo "checksums: error: non-regular entries in $(DIST_DIR)/; refusing to generate SHA256SUMS:" >&2; \
+		printf '%s\n' "$$bad" >&2; \
+		exit 1; \
+	fi; \
+	tmp=$$(mktemp "$${TMPDIR:-/tmp}/extmover-sha256sums.XXXXXX"); \
+	trap 'rm -f "$$tmp" "$$tmp.stripped"' EXIT; \
+	find . -maxdepth 1 -mindepth 1 -type f ! -name SHA256SUMS -exec shasum -a 256 {} + > "$$tmp"; \
+	if [ ! -s "$$tmp" ]; then \
+		echo "checksums: error: no files in $(DIST_DIR)/ to checksum" >&2; \
+		exit 1; \
+	fi; \
+	sed 's|  \./|  |' "$$tmp" > "$$tmp.stripped"; \
+	mv "$$tmp.stripped" SHA256SUMS; \
+	rm -f "$$tmp"; \
+	trap - EXIT; \
+	echo "Wrote $(DIST_DIR)/SHA256SUMS:"
+	@cat $(DIST_DIR)/SHA256SUMS
+
+# Remove previous release artifacts so `make dist` starts from an empty
+# dist/. dist/ is gitignored (see .gitignore), so removing the whole
+# directory is safe; without this, stale artifacts from previous
+# releases get checksummed and match the release glob.
+clean-dist:
+	rm -rf $(DIST_DIR)
 
 # Full release: universal binary + checksums + archive.
-dist: build-universal
+dist: clean-dist build-universal
 	cd $(DIST_DIR) && tar -czf extmover-$(VERSION)-darwin-universal.tar.gz extmover
 	$(MAKE) checksums
 	@echo ""
@@ -68,25 +106,32 @@ dist: build-universal
 # Alias for dist.
 release: dist
 	@echo ""
-	@echo "Next: commit, tag (git tag vX.Y.Z) and push the tag."
-	@echo "The CI release workflow then builds the artifacts, updates"
-	@echo "Formula/extmover.rb with the real SHA-256 via scripts/formula.sh,"
-	@echo "commits it to main, and publishes the GitHub release."
+	@echo "Next: run 'make formula VERSION=vX.Y.Z' to write the real SHA-256"
+	@echo "into Formula/extmover.rb, then commit, tag (git tag vX.Y.Z), push,"
+	@echo "and upload the dist/ artifacts to the GitHub release by hand."
+	@echo "Releases are cut locally — no hosted workflow builds or publishes them."
 
 # Update Formula/extmover.rb from the release tarball in dist/.
 # VERSION must be a clean tag, e.g. `make formula VERSION=v1.2.3`.
-# Local preview / tap testing only: the CI release workflow performs the
-# authoritative update (local and CI builds differ) and commits it to main.
+# Run by the maintainer at release time: this local update is the
+# authoritative one (no hosted workflow writes the formula anymore) —
+# commit the result together with the release.
 formula:
 	@./scripts/formula.sh update $(VERSION) $(DIST_DIR)/extmover-$(VERSION)-darwin-universal.tar.gz
 
 # Guard: fail if the formula contains a placeholder stub or malformed
-# version/sha256 fields. Runs in CI on every push and pull request.
+# version/sha256 fields. Runs in CI on pull requests (the sole hosted
+# job) and locally before pushing.
 formula-check:
 	@./scripts/formula.sh lint
 
 # Non-destructive uninstall: removes the binary and Finder service but
 # NEVER touches the registry, journal, manifests, or any relocated data.
+# The Finder Quick Action is removed through the CLI's own
+# `service uninstall` (HOME passed explicitly) so the removed path can
+# never drift from what `service install` creates
+# (~/Library/Services/Move to External.workflow); when no built CLI is
+# available, falls back to removing that exact path.
 uninstall:
 	@echo "Non-destructive uninstall of extmover..."
 	@echo "This removes the binary and Finder service integration."
@@ -97,8 +142,15 @@ uninstall:
 	else \
 		echo "Binary not found at $(INSTALL_DIR)/extmover (already removed?)"; \
 	fi
-	@if [ -d "$(HOME)/Library/Services/ExtMover.workflow" ]; then \
-		rm -rf "$(HOME)/Library/Services/ExtMover.workflow" && echo "Removed Finder Quick Action"; \
+	@if [ -d "$(HOME)/Library/Services/Move to External.workflow" ]; then \
+		if [ -x "$(BIN)" ]; then \
+			HOME="$(HOME)" ./$(BIN) service uninstall || exit 1; \
+		else \
+			rm -rf "$(HOME)/Library/Services/Move to External.workflow" || exit 1; \
+		fi; \
+		echo "Removed Finder Quick Action"; \
+	else \
+		echo "Finder Quick Action not found (already removed?)"; \
 	fi
 	@echo ""
 	@echo "Uninstall complete. Your data and registry are safe."

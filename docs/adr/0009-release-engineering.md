@@ -80,3 +80,37 @@ are structured to accommodate signing when available:
 - Homebrew installation is available (after tap publication).
 - Uninstall is safe by default — data is never at risk.
 - CI/CD can invoke `make dist` for automated releases.
+
+---
+
+## Status update — 2026-12-26: releases are cut locally, CI is local-only
+
+Amendment to the Decision and Consequences sections above; the original
+record is unchanged.
+
+**Decision (maintainer, 2026-12-26):** hosted CI is limited to a single
+fast formula lint on pull requests (`.github/workflows/ci.yml`). The
+hosted test/build jobs and the release job were removed — the release
+job could never trigger anyway (the workflow had no `tags` filter, so
+its `if: startsWith(github.ref, 'refs/tags/v')` was unreachable).
+
+Superseded parts of this ADR:
+
+- "CI/CD can invoke `make dist` for automated releases" (Consequences) —
+  no hosted workflow builds or publishes releases anymore.
+- The ADR-0015 reference in the Homebrew formula section ("the CI release
+  workflow now writes the real SHA-256 … and commits it to main") — see
+  the status update appended to ADR-0015: the maintainer now runs
+  `scripts/formula.sh update` locally at release time.
+
+Current release flow (all local, then pushed deliberately by the
+maintainer):
+
+1. `make dist VERSION=vX.Y.Z` — universal binary, tarball, `SHA256SUMS`
+   (starts from an empty `dist/`).
+2. `make -C macos dmg` — ad-hoc-signed DMG (optional app artifact).
+3. `scripts/formula.sh update vX.Y.Z dist/extmover-vX.Y.Z-darwin-universal.tar.gz`
+   — writes the real version/SHA-256 into `Formula/extmover.rb`;
+   `make formula-check` lints it.
+4. Commit, tag, and push deliberately; upload the artifacts to the
+   GitHub release by hand.

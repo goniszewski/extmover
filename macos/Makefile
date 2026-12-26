@@ -3,9 +3,9 @@
 # the same tree and embedded at <bundle>/Contents/Resources/cli/extmover.
 
 GO ?= go
-# This host's default module cache is corrupted for bubbles@v0.20.0; the
-# override is the documented workaround (see repo memory / README).
-GOMODCACHE ?= /tmp/extmover-shift-gomodcache
+# No GOMODCACHE override: the default module cache is used so the build
+# works on any machine (a host-specific cache path broke `make -C macos`
+# everywhere else).
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
@@ -27,7 +27,7 @@ DMG := $(DIST_DIR)/Extmover-$(VERSION).dmg
 
 # Builds the Go CLI for bundling (arm64; universal is a follow-up).
 cli:
-	@(cd .. && GOMODCACHE=$(GOMODCACHE) $(GO) build -ldflags '$(LDFLAGS)' -o macos/$(CLI) ./cmd/extmover)
+	@(cd .. && $(GO) build -ldflags '$(LDFLAGS)' -o macos/$(CLI) ./cmd/extmover)
 	@file $(CLI)
 
 build: cli
@@ -41,6 +41,7 @@ build: cli
 # slot), so the CLI ships as a signed resource instead.
 assemble:
 	@STAGE=$$(mktemp -d); \
+	trap 'rm -rf "$$STAGE"' EXIT; \
 	cp -f $(CLI) "$$STAGE/extmover"; \
 	codesign --force --sign - "$$STAGE/extmover"; \
 	mkdir -p "$(APP)/Contents/Resources/cli"; \

@@ -7,5 +7,10 @@ research/
 tasks/
 docs/reports/
 
+# Internal review telemetry (Sunfire) — never commit.
+# No trailing slash: also matches before the directory exists on disk,
+# so `git check-ignore .sunfire` succeeds in a fresh checkout.
+.sunfire
+
 # LLVM instrumentation profile from test runs
 default.profraw
