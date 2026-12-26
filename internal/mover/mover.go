@@ -309,10 +309,11 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 
 // lapseRecheck re-tests, immediately before the first write, the plan
 // predicates another process can lapse between the shared preflight and
-// the move: the source still exists, is still not a symlink, and nothing
-// has appeared at the destination. Each lapse is reported as the failed
-// check of the same name the preflight uses, so the refusal renders — and
-// unwraps to ErrAlreadySymlink — exactly like a preflight refusal.
+// the move: the source still exists, is still not a symlink, nothing has
+// appeared at the destination, and no registry entry for the source has
+// appeared. Each lapse is reported as the failed check of the same name
+// the preflight uses, so the refusal renders — and unwraps to
+// ErrAlreadySymlink — exactly like a preflight refusal.
 func lapseRecheck(src, dst string) []PlanCheck {
 	var checks []PlanCheck
 	fi, err := os.Lstat(src)
@@ -327,6 +328,25 @@ func lapseRecheck(src, dst string) []PlanCheck {
 	if _, err := os.Lstat(dst); err == nil {
 		checks = append(checks, PlanCheck{Name: "destination_free", OK: false,
 			Detail: "destination appeared after preflight: " + dst})
+	}
+	// A stale registry entry for the same source is just as lapse-able:
+	// another process can register it between the preflight and this
+	// recheck. The read is lock-free and writes nothing (LoadReadOnly), so
+	// it can run before the first write — reaching the in-transaction
+	// AddIfNew check in the register phase instead would mean the symlink,
+	// the marker with the original, the verified copy, and a live pending
+	// record already exist. That AddIfNew check stays as defense in depth
+	// for the window between this recheck and the commit. An unreadable
+	// registry fails closed: no move can commit against it anyway, and
+	// proceeding would strand the residue above.
+	reg, err := registry.LoadReadOnly()
+	switch {
+	case err != nil:
+		checks = append(checks, PlanCheck{Name: "source_not_registered", OK: false,
+			Detail: "registry unreadable, so the duplicate-source check cannot run: " + err.Error()})
+	case reg.FindBySource(src) != nil:
+		checks = append(checks, PlanCheck{Name: "source_not_registered", OK: false,
+			Detail: "source is already registered: " + src})
 	}
 	return checks
 }
