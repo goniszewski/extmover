@@ -32,10 +32,10 @@ The screenshots use synthetic demo data (fictional user `demo`, disk "Samsung T7
 ### One-line install
 
 ```sh
-curl -fsSL https://github.com/goniszewski/extmover/releases/latest/download/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/goniszewski/extmover/main/install.sh | sh
 ```
 
-Downloads the release CLI, **verifies its SHA-256 against the release's `SHA256SUMS` before installing anything**, and installs to `~/bin` (override with `INSTALL_DIR=/some/dir`; pin a version with `VERSION=v0.1.0`). A checksum mismatch refuses the install. Then `extmover` launches the TUI. The script is versioned in this repo ([install.sh](install.sh)) so it can be audited before piping it to `sh`; the trust root is the HTTPS connection to GitHub, same as any `curl | sh` installer.
+Downloads the release CLI, **verifies its SHA-256 against the release's `SHA256SUMS` before installing anything**, and installs to `~/bin` (override with `INSTALL_DIR=/some/dir`; pin a version with `VERSION=v0.1.0`). A checksum mismatch refuses the install. Then `extmover` launches the TUI. The script is served from this repo's `main` branch ([install.sh](install.sh)) so it can be audited before piping it to `sh`; the trust root is the HTTPS connection to GitHub, same as any `curl | sh` installer. Note: the script itself is not a release asset — releases are cut locally by the maintainer and their assets uploaded by hand, so the binary download requires a published release.
 
 ### Manual download
 
@@ -50,7 +50,7 @@ install -m 755 extmover ~/bin/extmover
 extmover                                          # launches the TUI
 ```
 
-**App**: the native macOS app (menu-bar popover + Manager window: Home dashboard with reclaim suggestions and Quick move, Links browser, Transfer, Space treemap). Download `Extmover-<version>.dmg` from the same release, open it, and drag Extmover to Applications. It is ad-hoc signed (no Apple Developer account): a downloaded copy prompts once — **right-click → Open** accepts it. Tip: downloading all release assets into one folder lets plain `shasum -a 256 -c SHA256SUMS` verify everything at once.
+**App**: the native macOS app (menu-bar popover + Manager window: Home dashboard with reclaim suggestions and Quick move, Links browser, Transfer, Space treemap). The DMG is a **local build**, not an automatically published release asset: run `make -C macos dmg` → `dist/Extmover-<version>.dmg`, open it, and drag Extmover to Applications. It is ad-hoc signed (no Apple Developer account): a downloaded copy prompts once — **right-click → Open** accepts it. Tip: downloading all release assets into one folder lets plain `shasum -a 256 -c SHA256SUMS` verify everything at once.
 
 Optional Finder integration (right-click any folder → *Move to External*):
 

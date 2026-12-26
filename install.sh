@@ -6,7 +6,7 @@
 # world-writable temp paths; a checksum mismatch refuses the install.
 #
 # Usage:
-#   curl -fsSL <script-url> | sh
+#   curl -fsSL https://raw.githubusercontent.com/goniszewski/extmover/main/install.sh | sh
 #
 # Environment overrides:
 #   INSTALL_DIR   destination directory   (default: $HOME/bin)
