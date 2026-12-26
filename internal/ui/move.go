@@ -112,6 +112,19 @@ func newMoveModel(vols []disks.Volume, reg *registry.Registry) moveModel {
 	l.Title = "Select destination disk"
 	l.SetShowHelp(false)
 
+	// Pre-select the registry's default disk when it is mounted and present
+	// in the list, matching the CLI's selectMoveVolume: the default wins
+	// over the first mounted volume. A default that is not mounted (or no
+	// default at all) leaves the cursor at the first volume.
+	if reg != nil && reg.DefaultDiskUUID != "" {
+		for i, v := range vols {
+			if v.UUID == reg.DefaultDiskUUID {
+				l.Select(i)
+				break
+			}
+		}
+	}
+
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
 
@@ -231,6 +244,19 @@ func (m moveModel) update(msg tea.Msg) (moveModel, tea.Cmd) {
 
 	case moveStepConfirm:
 		if msg, ok := msg.(tea.KeyMsg); ok && key.Matches(msg, keys.Confirm) {
+			// The confirm step is a gate, not a formality: an inadmissible
+			// preflight refuses the move here, naming the failed checks,
+			// instead of failing later inside mover.Move.
+			if m.plan == nil {
+				m.err = "preflight check still running — try again in a moment"
+				return m, nil
+			}
+			if !m.plan.Admissible {
+				text := "move refused by preflight: " + failedChecksSummary(m.plan)
+				m.err = text
+				return m, func() tea.Msg { return noticeMsg{text: text, isErr: true} }
+			}
+			m.err = ""
 			m.step = moveStepProgress
 			m.logs = nil
 			start := m.startMove()
@@ -291,12 +317,42 @@ func (m moveModel) view() string {
 	case moveStepConfirm:
 		b.WriteString("  " + styleKey.Render("Source:      ") + m.srcPath + "\n")
 		b.WriteString("  " + styleKey.Render("Destination: ") + m.dstPath + "\n")
-		b.WriteString("  " + styleKey.Render("Disk:        ") + m.selVol.Name + "\n")
-		if line, warn := moveLowSpaceWarning(m.plan, m.selVol, m.reg); warn {
-			b.WriteString("\n  " + styleWarn.Render(line) + "\n")
-			b.WriteString("\n  " + styleHelp.Render("enter to move anyway • esc to cancel"))
+		disk := "?"
+		if m.selVol != nil {
+			disk = m.selVol.Name
+		}
+		b.WriteString("  " + styleKey.Render("Disk:        ") + disk + "\n")
+		if m.plan != nil && !m.plan.Admissible {
+			// Name every failed check: the confirm step must show why the
+			// move cannot start, not hide the refusal behind a low-space
+			// warning and fail later inside mover.Move.
+			b.WriteString("\n  " + styleError.Render("Preflight refused this move:") + "\n")
+			failed := 0
+			for _, c := range m.plan.Checks {
+				if c.OK {
+					continue
+				}
+				failed++
+				line := "✗ " + c.Name
+				if c.Detail != "" {
+					line += " — " + c.Detail
+				}
+				b.WriteString("  " + styleError.Render(line) + "\n")
+			}
+			if failed == 0 {
+				b.WriteString("  " + styleError.Render("✗ the plan is not admissible") + "\n")
+			}
+			b.WriteString("\n  " + styleHelp.Render("the move cannot start until these checks pass • esc to go back"))
 		} else {
-			b.WriteString("\n  " + styleHelp.Render("enter to move • esc to cancel"))
+			if m.err != "" {
+				b.WriteString("\n  " + styleError.Render(m.err) + "\n")
+			}
+			if line, warn := moveLowSpaceWarning(m.plan, m.selVol, m.reg); warn {
+				b.WriteString("\n  " + styleWarn.Render(line) + "\n")
+				b.WriteString("\n  " + styleHelp.Render("enter to move anyway • esc to cancel"))
+			} else {
+				b.WriteString("\n  " + styleHelp.Render("enter to move • esc to cancel"))
+			}
 		}
 
 	case moveStepProgress:
@@ -311,6 +367,21 @@ func (m moveModel) view() string {
 func defaultDest(src, mountPoint string) string {
 	base := filepath.Base(src)
 	return filepath.Join(mountPoint, "extmover", base)
+}
+
+// failedChecksSummary names the failed preflight checks in one footer
+// line, for the refusal notice an inadmissible plan produces.
+func failedChecksSummary(p *mover.Plan) string {
+	var failed []string
+	for _, c := range p.Checks {
+		if !c.OK {
+			failed = append(failed, c.Name)
+		}
+	}
+	if len(failed) == 0 {
+		return "the plan is not admissible"
+	}
+	return strings.Join(failed, ", ")
 }
 
 func expandHome(p string) string {

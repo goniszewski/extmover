@@ -23,6 +23,12 @@ type entryRow struct {
 	entry    *registry.Entry
 	status   string
 	recovery *status.MoveRecovery
+	// restoreSafe is the live classification's RestoreSafe flag, threaded
+	// into the row so the restore key can be gated on exactly the entries
+	// the CLI would refuse; restoreRefusal explains the refusal in one
+	// footer line when the flag is false.
+	restoreSafe    bool
+	restoreRefusal string
 }
 
 type listModel struct {
@@ -90,9 +96,47 @@ func (m *listModel) setEntries(reg *registry.Registry, vols []disks.Volume) {
 	m.allRows = make([]entryRow, 0, len(reg.Entries))
 	for _, e := range reg.Entries {
 		live := status.Evaluate(e, vols)
-		m.allRows = append(m.allRows, entryRow{entry: e, status: entryStatus(live), recovery: live.MoveRecovery})
+		row := entryRow{
+			entry:       e,
+			status:      entryStatus(live),
+			recovery:    live.MoveRecovery,
+			restoreSafe: live.RestoreSafe,
+		}
+		if !live.RestoreSafe {
+			row.restoreRefusal = restoreRefusalReason(live)
+		}
+		m.allRows = append(m.allRows, row)
 	}
 	m.applyFilter()
+}
+
+// restoreRefusalReason explains, in one footer line, why the live
+// classification refuses restore for an entry — the same refusal
+// mover.Restore would raise at runtime, surfaced when the key is pressed
+// instead of after a confirm screen and a progress run.
+func restoreRefusalReason(m status.Entry) string {
+	if m.MoveRecovery != nil {
+		return "restore disabled: " + m.MoveRecovery.Label()
+	}
+	if m.SourceKind != "symlink" {
+		if m.SourceKind == "missing" {
+			return "restore disabled: the source path is missing"
+		}
+		return fmt.Sprintf("restore disabled: source holds a real %s, not the move's symlink", m.SourceKind)
+	}
+	if filepath.Clean(m.ReadTarget) != filepath.Clean(m.ExternalPath) {
+		return "restore disabled: link points at " + m.ReadTarget +
+			", not the recorded external path — press f to repair it first"
+	}
+	switch m.Status {
+	case status.StatusOffline:
+		return "restore disabled: the recorded disk is not mounted"
+	case status.StatusBrokenExterna:
+		return "restore disabled: the external copy is missing at " + m.ExternalPath
+	case status.StatusBrokenBoth:
+		return "restore disabled: link and external copy are both unusable — press f to inspect the repair plan"
+	}
+	return "restore disabled: the entry failed the live restore-safety check"
 }
 
 // entryStatus maps the shared classifier's verdict to the TUI's Status
@@ -167,15 +211,20 @@ func entryToRow(r entryRow, srcWidth int) table.Row {
 }
 
 func (m listModel) selectedEntry() *registry.Entry {
-	sel := m.table.SelectedRow()
-	if sel == nil {
-		return nil
+	if row := m.selectedRow(); row != nil {
+		return row.entry
 	}
+	return nil
+}
+
+// selectedRow returns the row under the table cursor, nil when the cursor
+// is out of range or the list is empty.
+func (m listModel) selectedRow() *entryRow {
 	idx := m.table.Cursor()
-	if idx >= len(m.rows) {
+	if idx < 0 || idx >= len(m.rows) {
 		return nil
 	}
-	return m.rows[idx].entry
+	return &m.rows[idx]
 }
 
 // selectedEntryID is the identity of the row under the cursor, used to
@@ -240,8 +289,17 @@ func (m listModel) update(msg tea.Msg) (listModel, tea.Cmd) {
 		case key.Matches(msg, keys.Help):
 			return m, switchTo(screenHelp)
 		case key.Matches(msg, keys.Restore):
-			if e := m.selectedEntry(); e != nil {
-				entry := e
+			// Gate restore on the row's live RestoreSafe classification —
+			// the same flag the CLI's restore refuses on — so a refused
+			// entry never reaches a confirm screen and a progress run.
+			// mover.Restore re-checks at runtime regardless; this gate is
+			// the honest UX the docs describe.
+			if row := m.selectedRow(); row != nil && row.entry != nil {
+				if !row.restoreSafe {
+					why := row.restoreRefusal
+					return m, func() tea.Msg { return noticeMsg{text: why, isErr: true} }
+				}
+				entry := row.entry
 				return m, func() tea.Msg { return startRestoreMsg{entry: entry} }
 			}
 		case key.Matches(msg, keys.Repair):
