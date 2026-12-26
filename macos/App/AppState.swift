@@ -54,6 +54,9 @@ final class AppState: ObservableObject {
     /// The bounded write-operations child (move/restore/repair/undo).
     /// `nil` disables every write control truthfully.
     let writeRunner: WriteRunning?
+    /// The bounded eject child (`diskutil eject` through the same
+    /// machinery as writes). `nil` disables eject truthfully.
+    let ejectRunner: EjectRunning?
     /// One in-flight task per entry and operation, for cancellation.
     private var verifyTasks: [String: Task<Void, Never>] = [:]
     private var historyTasks: [String: Task<Void, Never>] = [:]
@@ -102,17 +105,24 @@ final class AppState: ObservableObject {
     var writeRequestID = UUID()
     /// The in-flight write task, for cancellation.
     var writeTask: Task<Void, Never>?
+    /// The most recent eject refusal (an eject requested while another
+    /// operation is in flight, or with no eject runner configured). Kept
+    /// separate from `writePhase` so a refusal never clobbers an
+    /// in-flight write's phase or request identity.
+    @Published private(set) var ejectRefusal: String?
 
     init(runner: CLIRunning,
          debounceInterval: TimeInterval = 0.5,
          now: @escaping () -> Date = { Date() },
          diagnosticRunner: DiagnosticRunning? = nil,
-         writeRunner: WriteRunning? = nil) {
+         writeRunner: WriteRunning? = nil,
+         ejectRunner: EjectRunning? = nil) {
         self.runner = runner
         self.debounceInterval = debounceInterval
         self.now = now
         self.diagnosticRunner = diagnosticRunner
         self.writeRunner = writeRunner
+        self.ejectRunner = ejectRunner
     }
 
     /// Builds the production store: bundled CLI runner (or the debug fixture
@@ -136,7 +146,8 @@ final class AppState: ObservableObject {
         let bounded = DiagnosticRunner(executableURL: runner.executableURL)
         return AppState(runner: runner,
                         diagnosticRunner: bounded,
-                        writeRunner: bounded)
+                        writeRunner: bounded,
+                        ejectRunner: bounded)
     }
 
     /// Launch handshake. Must pass before any data surface is populated.
@@ -227,56 +238,62 @@ final class AppState: ObservableObject {
         (status?.summary.brokenCount ?? 0) > 0
     }
 
-    /// Ejects an external disk via `diskutil eject`. Runs asynchronously
-    /// and refreshes status afterward. Failures are surfaced as a write
-    /// failure so the error banner can show them.
+    /// Ejects an external disk via `diskutil eject`, run through the same
+    /// bounded, cancellable child machinery as the write operations.
+    /// Runs asynchronously and refreshes status afterward. Failures are
+    /// surfaced as a write failure so the error banner can show them.
+    ///
+    /// An eject is REFUSED while another write operation is in flight:
+    /// two mutating children must never run concurrently, and starting an
+    /// eject must never overwrite the in-flight write's request identity
+    /// (its result would be silently dropped by the identity guard). The
+    /// refusal is recorded in `ejectRefusal`, leaving the running write
+    /// completely untouched.
     func ejectDisk(mountPoint: String, name: String) {
         guard phase == .ready else { return }
+        guard writePhase != .running else {
+            ejectRefusal = "Cannot eject \(name) while another operation is still running. Wait for it to finish, then eject again."
+            return
+        }
+        guard let ejectRunner else {
+            ejectRefusal = "Eject is unavailable: no bounded eject runner is configured."
+            return
+        }
+        ejectRefusal = nil
         writePhase = .running
         activeWriteCommand = nil
         writeProgress = nil
         writeRequestID = UUID()
         let requestID = writeRequestID
         writeTask = Task { [weak self] in
-            let errorMessage = await Self.runEject(mountPoint: mountPoint)
+            let result = await ejectRunner.eject(mountPoint: mountPoint)
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self, self.writeRequestID == requestID else { return }
-                if let errorMessage {
-                    self.writePhase = .failed(.refused("Failed to eject \(name): \(errorMessage)"))
-                } else {
-                    self.writePhase = .idle
-                    self.refresh()
+                switch result {
+                case let .captured(capture):
+                    if capture.exitStatus == 0 {
+                        self.writePhase = .idle
+                        self.refresh()
+                    } else {
+                        let message = String(decoding: capture.stderr, as: UTF8.self)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        self.writePhase = .failed(.refused(
+                            "Failed to eject \(name): \(message.isEmpty ? "diskutil exited \(capture.exitStatus)" : message)"))
+                    }
+                case let .unavailable(failure):
+                    self.writePhase = .failed(.unavailable(failure))
                 }
                 self.writeTask = nil
+                self.activeWriteCommand = nil
             }
         }
     }
 
-    /// Runs `diskutil eject` and returns nil on success or an error message.
-    private static func runEject(mountPoint: String) async -> String? {
-        await withCheckedContinuation { cont in
-            DispatchQueue.global(qos: .utility).async {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
-                process.arguments = ["eject", mountPoint]
-                let stderr = Pipe()
-                process.standardError = stderr
-                do {
-                    try process.run()
-                    process.waitUntilExit()
-                    if process.terminationStatus == 0 {
-                        cont.resume(returning: nil)
-                    } else {
-                        let data = stderr.fileHandleForReading.readDataToEndOfFile()
-                        let msg = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                        cont.resume(returning: msg.isEmpty ? "exit \(process.terminationStatus)" : msg)
-                    }
-                } catch {
-                    cont.resume(returning: String(describing: error))
-                }
-            }
-        }
+    /// Clears a surfaced eject refusal (dismissed banner). A new eject
+    /// attempt also clears it.
+    func clearEjectRefusal() {
+        ejectRefusal = nil
     }
 
     /// True when nothing is broken but at least one disk is offline.

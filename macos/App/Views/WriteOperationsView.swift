@@ -256,9 +256,10 @@ struct UndoConfirmationDialog: View {
     @ObservedObject var state: AppState
     @Environment(\.dismiss) private var dismiss
 
-    /// The most recent entry, if any.
+    /// The entry the CLI's undo will actually reverse (the registry's
+    /// `Latest()`), if any — never the first entry in append order.
     private var latestEntry: StatusEntry? {
-        state.status?.entries.first
+        state.status?.latestEntry
     }
 
     var body: some View {

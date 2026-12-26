@@ -52,7 +52,7 @@ struct ProcessCLIRunner: CLIRunning {
         do {
             try process.run()
         } catch {
-            throw ContractError.binaryNotFound(path: executableURL.path)
+            throw Self.spawnError(error, path: executableURL.path)
         }
         // Drain BOTH pipes concurrently. Reading stdout to EOF before
         // touching stderr deadlocks against any child that emits more than
@@ -84,6 +84,34 @@ struct ProcessCLIRunner: CLIRunning {
                                           stderr: String(decoding: captured.stderr, as: UTF8.self))
         }
         return captured.stdout
+    }
+
+    /// Maps a spawn failure honestly: only a genuinely missing binary is
+    /// `binaryNotFound`; permission-denied, exec-format and every other
+    /// exec failure are reported as what they are, with the system's own
+    /// reason — never mislabeled "not found".
+    ///
+    /// Foundation does not deliver these failures uniformly (on current
+    /// macOS a missing file and a non-executable file both surface as
+    /// `NSCocoaErrorDomain` code 4, while an exec-format error surfaces
+    /// as POSIX `ENOEXEC`), so the mapping consults the filesystem
+    /// itself: existence decides "not found", the executable bit decides
+    /// "permission denied", and anything else carries the system's
+    /// reason verbatim.
+    private static func spawnError(_ error: Error, path: String) -> ContractError {
+        let nsError = error as NSError
+        if nsError.domain == NSPOSIXErrorDomain, Int32(nsError.code) == ENOENT {
+            return .binaryNotFound(path: path)
+        }
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: path) else {
+            return .binaryNotFound(path: path)
+        }
+        guard fileManager.isExecutableFile(atPath: path) else {
+            return .cliNotExecutable(path: path,
+                                     reason: "permission denied (file is not executable)")
+        }
+        return .cliNotExecutable(path: path, reason: nsError.localizedDescription)
     }
 }
 
@@ -324,6 +352,9 @@ struct DiagnosticRunner {
     /// passed). Called from the pipe readability handler's queue;
     /// consumers must dispatch to their own actor if needed.
     var onProgress: ((ProgressEvent) -> Void)?
+    /// The diskutil binary the eject seam runs. Injectable so tests can
+    /// substitute a stub; production uses the system diskutil.
+    var diskutilExecutableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
 
     func run(_ command: DiagnosticCommand) async -> DiagnosticResult {
         await runArguments(command.arguments, refusedArgument: command.refusedSource,
@@ -348,14 +379,28 @@ struct DiagnosticRunner {
                            timeout: nil)
     }
 
+    /// Runs an arbitrary owned child through the same bounded machinery:
+    /// concurrent capped pipe drains, a finite deadline, and TERM-then-KILL
+    /// of exactly the owned child on cancellation or timeout. Used for
+    /// `diskutil eject`, which is not an extmover CLI command and so
+    /// cannot be expressed as a `DiagnosticCommand` or `WriteCommand`.
+    func runOwned(executableURL: URL, arguments: [String],
+                  timeout: TimeInterval? = nil) async -> DiagnosticResult {
+        await runArguments(arguments, refusedArgument: nil, timeout: timeout,
+                           executableOverride: executableURL)
+    }
+
     /// Shared entry point for both diagnostic and write commands. All
     /// command-specific logic (argv assembly, argument refusal) happens
     /// in the command enums; this method only handles process lifecycle.
     /// `timeout` overrides the runner's own deadline when a command
     /// declares a longer leash (nil keeps the runner default).
+    /// `executableOverride` runs a different owned binary (the eject
+    /// seam's diskutil) through the identical machinery.
     private func runArguments(_ arguments: [String],
                               refusedArgument: String?,
                               timeout: TimeInterval?,
+                              executableOverride: URL? = nil,
                               progressHandler: ((ProgressEvent) -> Void)? = nil) async -> DiagnosticResult {
         if let refused = refusedArgument {
             return .unavailable(.refusedSource(source: refused))
@@ -371,7 +416,7 @@ struct DiagnosticRunner {
         let effectiveTimeout = timeout ?? self.timeout
         let worker = Task.detached(priority: .utility) {
             await self.perform(arguments: arguments, state: state, onProgress: progressCallback,
-                               timeout: effectiveTimeout)
+                               timeout: effectiveTimeout, executableOverride: executableOverride)
         }
         return await withTaskCancellationHandler {
             await worker.value
@@ -383,10 +428,12 @@ struct DiagnosticRunner {
     private func perform(arguments: [String],
                          state: AtomicFlag,
                          onProgress: ((ProgressEvent) -> Void)?,
-                         timeout: TimeInterval) async -> DiagnosticResult {
+                         timeout: TimeInterval,
+                         executableOverride: URL? = nil) async -> DiagnosticResult {
         if state.isSet { return .unavailable(.cancelled) }
+        let effectiveExecutable = executableOverride ?? executableURL
         let process = Process()
-        process.executableURL = executableURL
+        process.executableURL = effectiveExecutable
         process.arguments = arguments
         if let environment { process.environment = environment }
         let stdoutPipe = Pipe()
@@ -396,7 +443,7 @@ struct DiagnosticRunner {
         do {
             try process.run()
         } catch {
-            return .unavailable(.launchFailed(path: executableURL.path,
+            return .unavailable(.launchFailed(path: effectiveExecutable.path,
                                               reason: String(describing: error)))
         }
         let exited = AtomicFlag()

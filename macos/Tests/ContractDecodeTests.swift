@@ -77,6 +77,97 @@ final class ContractDecodeTests: XCTestCase {
         }
     }
 
+    /// Fail closed: an envelope with no `cmd` member at all is refused,
+    /// exactly like a missing `v` — a payload with no command identity
+    /// must never decode as anything. (This failed open before: the old
+    /// `if let cmd = …` check skipped validation when the key was absent.)
+    func testMissingCmdFailsClosed() throws {
+        let data = Data("{\"v\":1,\"generated_at\":\"2026-09-15T12:00:00Z\",\"entries\":[],\"summary\":{\"total\":0,\"ok\":0,\"offline\":0,\"broken_symlink\":0,\"broken_external\":0,\"broken_both\":0}}".utf8)
+        XCTAssertThrowsError(try Contract.decodeStatus(data)) { error in
+            XCTAssertEqual(error as? ContractError, .missingField("cmd"))
+        }
+    }
+
+    /// Fail closed: a non-string `cmd` is malformed, never silently
+    /// accepted.
+    func testNonStringCmdFailsClosed() throws {
+        let data = Data("{\"v\":1,\"cmd\":42,\"generated_at\":\"2026-09-15T12:00:00Z\"}".utf8)
+        XCTAssertThrowsError(try Contract.decodeVersion(data)) { error in
+            guard case .malformed(let message) = error as? ContractError else {
+                return XCTFail("expected malformed, got \(error)")
+            }
+            XCTAssertTrue(message.contains("cmd"))
+        }
+    }
+
+    // MARK: - Undo target selection (registry Latest())
+
+    /// The undo confirmation dialog must name the entry the CLI will
+    /// actually reverse: the registry's `Latest()` — greatest `movedAt`,
+    /// ties broken by the greatest `id` — not the first entry in registry
+    /// append order. The fixture pins append order != movedAt order (an
+    /// older move appended last, e.g. an imported entry recorded after
+    /// the fact), so `.entries.first` would name the WRONG entry.
+    func testLatestEntryMatchesCLILatestSelection() throws {
+        let json = """
+        {"v":1,"cmd":"status","generated_at":"2026-09-15T12:00:00Z",
+         "entries":[
+           {"id":"01K5ZQ00000000000000000001","status":"ok","source":"/h/src/Older","source_kind":"symlink",
+            "external_path":"/Volumes/d/Older","read_target":"/Volumes/d/Older",
+            "disk_uuid":"u","disk_name":"d","disk_mounted":true,
+            "recorded_size_bytes":1,"moved_at":"2026-09-01T12:00:00Z","imported":false,
+            "checked_at":"2026-09-15T12:00:00Z","repair_safe":false,"restore_safe":false},
+           {"id":"01K5ZQ00000000000000000002","status":"ok","source":"/h/src/Newest","source_kind":"symlink",
+            "external_path":"/Volumes/d/Newest","read_target":"/Volumes/d/Newest",
+            "disk_uuid":"u","disk_name":"d","disk_mounted":true,
+            "recorded_size_bytes":1,"moved_at":"2026-09-10T12:00:00Z","imported":false,
+            "checked_at":"2026-09-15T12:00:00Z","repair_safe":false,"restore_safe":false}],
+         "summary":{"total":2,"ok":2,"offline":0,"broken_symlink":0,"broken_external":0,"broken_both":0}}
+        """
+        let report = try Contract.decodeStatus(Data(json.utf8))
+        XCTAssertEqual(report.entries.first?.id, "01K5ZQ00000000000000000001",
+                       "fixture pins append order: the OLDER move is appended first")
+        XCTAssertEqual(report.latestEntry?.id, "01K5ZQ00000000000000000002",
+                       "Latest() picks the greatest movedAt, not the first appended")
+        XCTAssertEqual(report.latestEntry?.source, "/h/src/Newest",
+                       "the dialog names the entry undo will reverse")
+    }
+
+    /// Tie-break: equal `movedAt` is resolved by the lexicographically
+    /// greatest `id` (ULIDs encode creation time), exactly like the CLI's
+    /// `Latest()`.
+    func testLatestEntryTieBreakUsesGreatestID() throws {
+        let json = """
+        {"v":1,"cmd":"status","generated_at":"2026-09-15T12:00:00Z",
+         "entries":[
+           {"id":"01K5ZQ00000000000000000002","status":"ok","source":"/h/src/B","source_kind":"symlink",
+            "external_path":"/Volumes/d/B","read_target":"/Volumes/d/B",
+            "disk_uuid":"u","disk_name":"d","disk_mounted":true,
+            "recorded_size_bytes":1,"moved_at":"2026-09-10T12:00:00Z","imported":false,
+            "checked_at":"2026-09-15T12:00:00Z","repair_safe":false,"restore_safe":false},
+           {"id":"01K5ZQ00000000000000000001","status":"ok","source":"/h/src/A","source_kind":"symlink",
+            "external_path":"/Volumes/d/A","read_target":"/Volumes/d/A",
+            "disk_uuid":"u","disk_name":"d","disk_mounted":true,
+            "recorded_size_bytes":1,"moved_at":"2026-09-10T12:00:00Z","imported":false,
+            "checked_at":"2026-09-15T12:00:00Z","repair_safe":false,"restore_safe":false}],
+         "summary":{"total":2,"ok":2,"offline":0,"broken_symlink":0,"broken_external":0,"broken_both":0}}
+        """
+        let report = try Contract.decodeStatus(Data(json.utf8))
+        XCTAssertEqual(report.latestEntry?.id, "01K5ZQ00000000000000000002",
+                       "equal movedAt: the greater ULID is the later-issued entry")
+    }
+
+    /// An empty registry has no undo target — the dialog shows "No moves
+    /// to undo" and the button stays disabled.
+    func testLatestEntryIsNilForEmptyRegistry() throws {
+        let json = """
+        {"v":1,"cmd":"status","generated_at":"2026-09-15T12:00:00Z","entries":[],
+         "summary":{"total":0,"ok":0,"offline":0,"broken_symlink":0,"broken_external":0,"broken_both":0}}
+        """
+        let report = try Contract.decodeStatus(Data(json.utf8))
+        XCTAssertNil(report.latestEntry)
+    }
+
     func testGoldenDisksEnvelopeDecodes() throws {
         let disks = try Contract.decodeDisks(Fixtures.data("disks_v1"))
         XCTAssertEqual(disks.disks.count, 1)
