@@ -630,10 +630,14 @@ func runUndo(w io.Writer, args []string) int {
 				fmt.Fprintln(os.Stderr, "error:", err)
 				return 1
 			}
-			return 0
+			// Consistent with every other refusal in this CLI: the
+			// request cannot be fulfilled, so the exit code is non-zero
+			// (it used to be 0, which scripts gating on exit codes read
+			// as success while the envelope carried an error).
+			return 1
 		}
 		fmt.Fprintln(w, "Nothing to undo: the registry has no tracked moves.")
-		return 0
+		return 1
 	}
 
 	plan := mover.PlanUndo(reg, e)
@@ -1636,6 +1640,12 @@ type repairPlanPayload struct {
 	Entries             []status.RepairPlanEntry      `json:"entries"`
 	PendingMoves        []mover.PendingMoveInspection `json:"pending_moves,omitempty"`
 	PendingMoveWarnings []string                      `json:"pending_move_warnings,omitempty"`
+	// Error is set when the registry or journal could not be read: the
+	// plan below is then empty not because the state is healthy but
+	// because it could not be loaded. Machine consumers must not mistake
+	// that for a healthy empty registry (the exit code is 1 either way,
+	// but the envelope now says why).
+	Error string `json:"error,omitempty"`
 }
 
 // repairFlags carries the parsed `repair` command line.
@@ -1675,13 +1685,16 @@ func runRepair(w io.Writer, args []string) int {
 func runRepairPlan(w io.Writer, rf repairFlags) int {
 	vols, _ := listExternal()
 	pending, warnings := mover.InspectPendingMoves(vols)
+	var stateErrs []string
 	reg, err := registry.LoadReadOnly()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error reading registry:", err)
+		stateErrs = append(stateErrs, "registry: "+err.Error())
 	}
 	recs, journalErr := journal.Load()
 	if journalErr != nil {
 		fmt.Fprintln(os.Stderr, "error reading history:", journalErr)
+		stateErrs = append(stateErrs, "history: "+journalErr.Error())
 	}
 	// Pending intent is independent of the registry/history, so neither
 	// being unreadable is allowed to hide an interrupted move.
@@ -1716,9 +1729,13 @@ func runRepairPlan(w io.Writer, rf repairFlags) int {
 		}
 	}
 	if rf.asJSON {
-		if err := contract.Write(w, "repair", repairPlanPayload{
+		payload := repairPlanPayload{
 			DryRun: true, Entries: plan, PendingMoves: pending, PendingMoveWarnings: warnings,
-		}); err != nil {
+		}
+		if invalidState {
+			payload.Error = strings.Join(stateErrs, "; ")
+		}
+		if err := contract.Write(w, "repair", payload); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			return 1
 		}
