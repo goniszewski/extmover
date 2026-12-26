@@ -12,7 +12,7 @@ LDFLAGS := -X main.cliVersion=$(VERSION) -X main.buildCommit=$(COMMIT)
 .PHONY: build install test clean service-install \
         build-universal dist checksums release \
         formula formula-check \
-        uninstall
+        clean-dist uninstall
 
 build:
 	mkdir -p bin
@@ -83,8 +83,15 @@ checksums:
 	echo "Wrote $(DIST_DIR)/SHA256SUMS:"
 	@cat $(DIST_DIR)/SHA256SUMS
 
+# Remove previous release artifacts so `make dist` starts from an empty
+# dist/. dist/ is gitignored (see .gitignore), so removing the whole
+# directory is safe; without this, stale artifacts from previous
+# releases get checksummed and match the release glob.
+clean-dist:
+	rm -rf $(DIST_DIR)
+
 # Full release: universal binary + checksums + archive.
-dist: build-universal
+dist: clean-dist build-universal
 	cd $(DIST_DIR) && tar -czf extmover-$(VERSION)-darwin-universal.tar.gz extmover
 	$(MAKE) checksums
 	@echo ""
