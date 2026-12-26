@@ -68,7 +68,9 @@ func copyDirFast(src, dst string) error {
 }
 
 // assertNoMoveResidue verifies that no staging directory, marker directory,
-// or pending-move record was left behind by a cancelled move.
+// pending-move record, or orphaned manifest was left behind by a cancelled
+// or refused move, and that the destination parent chain the move created
+// was removed again.
 func assertNoMoveResidue(t *testing.T, src, dst string) {
 	t.Helper()
 	if _, err := os.Lstat(src + MoveBackupSuffix); !errors.Is(err, os.ErrNotExist) {
@@ -81,6 +83,20 @@ func assertNoMoveResidue(t *testing.T, src, dst string) {
 	}
 	if _, err := os.Lstat(dst); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("destination was published despite cancellation: %s", dst)
+	}
+	if entries, err := os.ReadDir(pendingMovesDir()); err == nil && len(entries) > 0 {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Errorf("pending-move records left behind: %v", names)
+	}
+	if entries, err := os.ReadDir(ManifestsDir()); err == nil && len(entries) > 0 {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Errorf("orphaned manifests left behind: %v", names)
 	}
 	// Source must still be a real file/dir, not a symlink.
 	fi, err := os.Lstat(src)

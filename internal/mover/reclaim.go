@@ -38,7 +38,14 @@ func removeEmptyMoveMarker(path string, expected fs.FileInfo) {
 	}
 }
 
-func checkMoveNodes(src, dst string, srcInfo fs.FileInfo, marker string, markerInfo fs.FileInfo, stage string, stageInfo fs.FileInfo, uuid string) error {
+// checkMoveNodes re-validates that the source, recovery marker, and
+// staging directory are still the same nodes the move started with. The
+// destination-volume check is deliberately NOT part of this function:
+// Move checks the volume separately so it can distinguish "volume gone"
+// (keep the pending record as the recovery handle — the staging copy may
+// still be on the disk when it remounts) from "node substituted" (clean
+// refusal — retire the record and remove the persisted manifest).
+func checkMoveNodes(src, marker, stage string, srcInfo, markerInfo, stageInfo fs.FileInfo) error {
 	for _, path := range []struct {
 		name string
 		info fs.FileInfo
@@ -47,7 +54,7 @@ func checkMoveNodes(src, dst string, srcInfo fs.FileInfo, marker string, markerI
 			return err
 		}
 	}
-	return sameDestinationVolumePath(dst, uuid)
+	return nil
 }
 
 // sameDestinationVolumePath is a package-level seam so tests can inject

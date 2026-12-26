@@ -187,3 +187,47 @@ func TestRestoreKeepCopyWarnsAboutUnmanagedCopy(t *testing.T) {
 		t.Fatalf("warning emitted although the entry still manages the copy: %q", stderr2)
 	}
 }
+
+// TestUntrackRemovesStoredManifest pins that a successful untrack (restore
+// with Untrack, or undo) removes the entry's stored manifest — previously
+// the manifest outlived its entry forever, accumulating orphaned baselines
+// keyed by dead entry IDs in the state dir.
+func TestUntrackRemovesStoredManifest(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	regPath := filepath.Join(home, "registry.json")
+	swapCommit(t, regPath)
+
+	// Restore with Untrack.
+	fx := makeFidelityFixture(t, filepath.Join(home, "src", "item"))
+	dst := filepath.Join(home, "Volumes", "TestDisk", "item")
+	entry, err := Move(MoveOptions{Source: fx.root, Destination: dst})
+	if err != nil {
+		t.Fatalf("Move: %v", err)
+	}
+	seedRegistry(t, regPath, entry)
+	if _, err := os.Lstat(ManifestPath(entry.ID)); err != nil {
+		t.Fatalf("manifest missing before restore: %v", err)
+	}
+	if err := Restore(RestoreOptions{Entry: entry, Untrack: true}); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if _, err := os.Lstat(ManifestPath(entry.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Error("stored manifest left behind after untracking restore")
+	}
+
+	// Undo.
+	fx2 := makeFidelityFixture(t, filepath.Join(home, "src", "item2"))
+	dst2 := filepath.Join(home, "Volumes", "TestDisk", "item2")
+	entry2, err := Move(MoveOptions{Source: fx2.root, Destination: dst2})
+	if err != nil {
+		t.Fatalf("Move 2: %v", err)
+	}
+	seedRegistry(t, regPath, entry2)
+	if err := Undo(UndoOptions{Entry: entry2}); err != nil {
+		t.Fatalf("Undo: %v", err)
+	}
+	if _, err := os.Lstat(ManifestPath(entry2.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Error("stored manifest left behind after undo")
+	}
+}

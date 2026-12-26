@@ -444,7 +444,13 @@ func Undo(opts UndoOptions) error {
 		return err
 	}
 
-	// The commit persisted. Sync the swap's directory entries before
+	// The commit persisted. The entry is gone, so its stored manifest is
+	// orphaned — remove it (a failure is only waste, never data loss).
+	if rmErr := removeStoredManifest(e.ID); rmErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not remove the orphaned manifest of entry %s: %v\n", e.ID, rmErr)
+	}
+
+	// Sync the swap's directory entries before
 	// destroying the external copy; on failure keep the external copy and
 	// report exact locations.
 	if err := syncManifestDir(filepath.Dir(e.Source)); err != nil {

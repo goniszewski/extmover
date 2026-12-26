@@ -238,6 +238,18 @@ func persistStoredManifest(stored StoredManifest) error {
 	return syncManifestDir(dir)
 }
 
+func removeStoredManifest(entryID string) error {
+	// Deletes the entry's stored manifest if present. Used when the entry
+	// ceases to exist without ever being registered (pre-publish move
+	// refusals) or is untracked (restore/undo), so orphaned baselines
+	// keyed by dead entry IDs do not accumulate in the state dir.
+	err := os.Remove(ManifestPath(entryID))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
 // loadStoredManifest reads a stored manifest. A missing file is reported as
 // ErrNoStoredManifest so callers can distinguish the unbaseline-d state
 // from corruption. Files over maxStoredManifestBytes are rejected before

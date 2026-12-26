@@ -143,9 +143,32 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 		return nil, err
 	}
 
+	// Remember which destination parent directories do not exist yet, so a
+	// refused move can remove the ones it created — refusals must leave
+	// the filesystem byte-identical. The deferred removal runs after the
+	// staging/marker cleanups (registered later, so they run first) and
+	// only ever removes EMPTY directories, so it is a no-op once the
+	// verified copy has been published at dst.
+	var createdParents []string
+	for d := filepath.Dir(dst); ; d = filepath.Dir(d) {
+		if _, err := os.Lstat(d); err == nil {
+			break // first existing ancestor: everything above it exists too
+		} else if !errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		createdParents = append(createdParents, d)
+		if parent := filepath.Dir(d); parent == d {
+			break
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return nil, fmt.Errorf("create destination parent: %w", err)
 	}
+	defer func() {
+		for _, d := range createdParents {
+			_ = os.Remove(d) // deepest first; fails harmlessly on non-empty dirs
+		}
+	}()
 
 	marker := src + MoveBackupSuffix
 	if err := os.Mkdir(marker, 0o700); err != nil {
@@ -248,10 +271,32 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 	intent := PendingMove{Version: pendingMoveVersion, ID: entry.ID, Source: src,
 		Original: backup, ExternalPath: dst, StagedPath: staged, DiskUUID: entry.DiskUUID}
 	if err := persistPendingMove(intent); err != nil {
+		// The record was never written, so the persisted manifest would
+		// be orphaned (keyed by an entry ID that was never registered).
+		if rmErr := removeStoredManifest(entry.ID); rmErr != nil {
+			return nil, fmt.Errorf("source unchanged; save pending-move record: %w (and removing the orphaned manifest failed: %v)", err, rmErr)
+		}
 		return nil, fmt.Errorf("source unchanged; save pending-move record: %w", err)
 	}
-	if err := checkMoveNodes(src, dst, fi, marker, markerInfo, stage, stageInfo, entry.DiskUUID); err != nil {
-		return nil, fmt.Errorf("source unchanged; inspect pending move %s: %w", entry.ID, err)
+	// Re-validate the destination volume first: if it is gone, the
+	// staging copy may still be on the disk when it remounts, so the
+	// pending record and the persisted manifest are kept as recovery
+	// handles and the error says where everything is.
+	if err := sameDestinationVolumePath(dst, entry.DiskUUID); err != nil {
+		return nil, fmt.Errorf("destination volume unavailable before publish: %w — pending record %s and manifest kept for recovery (staging at %q); inspect with repair --plan when the volume returns", err, entry.ID, stage)
+	}
+	// Then the mutable nodes. A substituted node refuses cleanly: the
+	// deferred cleanups remove our staging and marker (stillSame-guarded),
+	// so the pending record and the persisted manifest are retired too —
+	// no residue, nothing left to recover.
+	if err := checkMoveNodes(src, marker, stage, fi, markerInfo, stageInfo); err != nil {
+		if clearErr := retirePendingMove(entry.ID); clearErr != nil {
+			return nil, fmt.Errorf("move refused before publish: %w (and retiring the pending record failed: %v; record left for recovery)", err, clearErr)
+		}
+		if rmErr := removeStoredManifest(entry.ID); rmErr != nil {
+			return nil, fmt.Errorf("move refused before publish: %w (and removing the orphaned manifest failed: %v)", err, rmErr)
+		}
+		return nil, fmt.Errorf("move refused before publish (source, marker, or staging changed during the copy): %w", err)
 	}
 	// Last clean refusal point: once the first publish rename runs, the
 	// operation runs to completion (ctx is deliberately not consulted
@@ -263,6 +308,9 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 		if clearErr := retirePendingMove(entry.ID); clearErr != nil {
 			return nil, fmt.Errorf("move cancelled before publish: %w (and retiring the pending record failed: %v; record left for recovery)", err, clearErr)
 		}
+		if rmErr := removeStoredManifest(entry.ID); rmErr != nil {
+			return nil, fmt.Errorf("move cancelled before publish: %w (and removing the orphaned manifest failed: %v)", err, rmErr)
+		}
 		return nil, fmt.Errorf("move cancelled before publish: %w", err)
 	}
 	progress.emitPhase(PhasePublish, "publishing verified copy")
@@ -270,6 +318,9 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 		// Exclusive publish did not happen. Nothing needs recovery.
 		if clearErr := retirePendingMove(entry.ID); clearErr != nil {
 			return nil, fmt.Errorf("destination not installed: %w; pending record not retired: %v", err, clearErr)
+		}
+		if rmErr := removeStoredManifest(entry.ID); rmErr != nil {
+			return nil, fmt.Errorf("destination not installed: %w (and removing the orphaned manifest failed: %v)", err, rmErr)
 		}
 		return nil, fmt.Errorf("destination not installed (existing data never overwritten): %w", err)
 	}
@@ -706,6 +757,12 @@ func Restore(opts RestoreOptions) error {
 				return fmt.Errorf("restored copy installed at %q but the registry untrack failed: %w (rollback incomplete: %v; previous link retained at %q, restored copy at %q)", src, err, rbErr, previousLink, staged)
 			}
 			return fmt.Errorf("restore refused at the registry untrack: %w — rolled back: the symlink is restored at %q and the external copy at %q is intact", err, src, e.ExternalPath)
+		}
+		// The entry is gone; its stored manifest is orphaned. Remove it
+		// so dead baselines do not accumulate — a failure here is only
+		// waste, never data loss, so warn rather than fail the restore.
+		if rmErr := removeStoredManifest(e.ID); rmErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not remove the orphaned manifest of entry %s: %v\n", e.ID, rmErr)
 		}
 	}
 
