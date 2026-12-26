@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"extmover/internal/disks"
+	"extmover/internal/mover"
 	"extmover/internal/registry"
 	"extmover/internal/scanner"
 )
@@ -121,21 +122,31 @@ func (m importModel) update(msg tea.Msg) (importModel, tea.Cmd) {
 					m.checked[m.cursor] = !m.checked[m.cursor]
 				}
 			case key.Matches(msg, keys.Confirm):
-				var selected []*registry.Entry
+				// Collect the checked candidates now; the size measurement
+				// runs in the returned command, off the UI thread, so a
+				// large external tree cannot stall the key handling.
+				var selected []scanner.Candidate
 				for i, c := range m.candidates {
-					if !m.checked[i] {
-						continue
+					if m.checked[i] {
+						selected = append(selected, c)
 					}
-					selected = append(selected, &registry.Entry{
-						Source:       c.Source,
-						ExternalPath: c.ExternalPath,
-						DiskUUID:     c.DiskUUID,
-						DiskName:     c.DiskName,
-						Imported:     true,
-					})
 				}
 				return m, func() tea.Msg {
-					return importCompleteMsg{entries: selected}
+					entries := make([]*registry.Entry, 0, len(selected))
+					for _, c := range selected {
+						entries = append(entries, &registry.Entry{
+							Source:       c.Source,
+							ExternalPath: c.ExternalPath,
+							DiskUUID:     c.DiskUUID,
+							DiskName:     c.DiskName,
+							Imported:     true,
+							// The CLI import measures the external path's
+							// logical size; the TUI must record the same
+							// read model or imported entries show 0B.
+							SizeBytes: mover.LogicalSize(c.ExternalPath),
+						})
+					}
+					return importCompleteMsg{entries: entries}
 				}
 			}
 		}
