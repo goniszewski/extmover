@@ -302,7 +302,7 @@ func TestUndoCancelBeforeCopy(t *testing.T) {
 		t.Error("symlink was removed despite cancellation")
 	}
 	// No undo-tmp left behind.
-	if _, err := os.Lstat(src + undoTempSuffix); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(src + UndoTmpSuffix); !errors.Is(err, os.ErrNotExist) {
 		t.Error("undo-tmp left behind after cancellation")
 	}
 }
@@ -349,11 +349,161 @@ func TestUndoCancelDuringCopy(t *testing.T) {
 		t.Error("symlink was removed despite cancellation")
 	}
 	// No undo-tmp left behind.
-	if _, err := os.Lstat(src + undoTempSuffix); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(src + UndoTmpSuffix); !errors.Is(err, os.ErrNotExist) {
 		t.Error("undo-tmp left behind after cancellation")
 	}
 	// External copy must still exist.
 	if _, err := os.Stat(dst); err != nil {
 		t.Error("external copy was removed despite cancellation")
+	}
+}
+
+// cancelOnVerify returns a ProgressCallback that cancels the context when
+// the verify phase starts — landing the cancellation after the post-copy
+// ctx check, in the window that previously had no check at all (verify,
+// sync, manifest, persist), so the operation used to run to completion
+// and report success despite the Ctrl-C.
+func cancelOnVerify(cancel context.CancelFunc) func(ProgressEvent) {
+	return func(ev ProgressEvent) {
+		if ev.Phase == PhaseVerify {
+			cancel()
+		}
+	}
+}
+
+// TestMoveCancelBeforePublish pins the last clean refusal point: a cancel
+// landing during verify (after the post-copy check) must refuse before the
+// first publish rename — source untouched, staging and pending record
+// retired, nothing to recover. Previously the cancel was ignored and the
+// move completed successfully.
+func TestMoveCancelBeforePublish(t *testing.T) {
+	src, dst := cancellationFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	_, err := Move(MoveOptions{
+		Context:          ctx,
+		Source:           src,
+		Destination:      dst,
+		ProgressCallback: cancelOnVerify(cancel),
+	})
+	if err == nil {
+		t.Fatal("Move succeeded despite a cancel landing during verify")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want context.Canceled", err)
+	}
+	if !strings.Contains(err.Error(), "before publish") {
+		t.Errorf("error = %q, want the before-publish refusal point", err)
+	}
+	assertNoMoveResidue(t, src, dst)
+	// The source must be untouched: still a real file, not a symlink.
+	fi, lerr := os.Lstat(src)
+	if lerr != nil {
+		t.Fatalf("source missing after cancelled move: %v", lerr)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		t.Error("source became a symlink despite the cancelled move")
+	}
+}
+
+// TestRestoreCancelBeforeSwap pins the same boundary for Restore: a cancel
+// during verify must refuse before the first swap rename — symlink,
+// external copy, and registry untouched, staging discarded. Previously
+// the cancel was ignored and the restore completed, deleting the external
+// copy despite the Ctrl-C.
+func TestRestoreCancelBeforeSwap(t *testing.T) {
+	src, dst := cancellationFixture(t)
+	entry, err := Move(MoveOptions{Source: src, Destination: dst})
+	if err != nil {
+		t.Fatalf("setup move: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err = Restore(RestoreOptions{
+		Context:          ctx,
+		Entry:            entry,
+		ProgressCallback: cancelOnVerify(cancel),
+	})
+	if err == nil {
+		t.Fatal("Restore succeeded despite a cancel landing during verify")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want context.Canceled", err)
+	}
+	if !strings.Contains(err.Error(), "before swap") {
+		t.Errorf("error = %q, want the before-swap refusal point", err)
+	}
+	// Symlink still in place, external copy intact, no marker residue.
+	fi, lerr := os.Lstat(src)
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Error("symlink was removed despite cancellation")
+	}
+	if _, serr := os.Stat(dst); serr != nil {
+		t.Error("external copy was removed despite cancellation")
+	}
+	if _, merr := os.Lstat(src + RestoreTmpSuffix); !errors.Is(merr, os.ErrNotExist) {
+		t.Error("restore-tmp left behind after cancellation")
+	}
+}
+
+// TestUndoCancelBeforeCommit pins the same boundary for Undo: a cancel
+// during verify must refuse before the commit transaction (which performs
+// the swap) — symlink, external copy, and registry untouched. Previously
+// the cancel was ignored and the undo completed.
+func TestUndoCancelBeforeCommit(t *testing.T) {
+	src, dst := cancellationFixture(t)
+	entry, err := Move(MoveOptions{Source: src, Destination: dst})
+	if err != nil {
+		t.Fatalf("setup move: %v", err)
+	}
+	if _, err := registry.Mutate(func(r *registry.Registry) error {
+		r.AddIfNew(entry)
+		return nil
+	}); err != nil {
+		t.Fatalf("register entry: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err = Undo(UndoOptions{
+		Context:          ctx,
+		Entry:            entry,
+		ProgressCallback: cancelOnVerify(cancel),
+	})
+	if err == nil {
+		t.Fatal("Undo succeeded despite a cancel landing during verify")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want context.Canceled", err)
+	}
+	if !strings.Contains(err.Error(), "before commit") {
+		t.Errorf("error = %q, want the before-commit refusal point", err)
+	}
+	// Symlink still in place, external copy intact, no marker residue,
+	// registry entry still present.
+	fi, lerr := os.Lstat(src)
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Error("symlink was removed despite cancellation")
+	}
+	if _, serr := os.Stat(dst); serr != nil {
+		t.Error("external copy was removed despite cancellation")
+	}
+	if _, merr := os.Lstat(src + UndoTmpSuffix); !errors.Is(merr, os.ErrNotExist) {
+		t.Error("undo-tmp left behind after cancellation")
+	}
+	reg, rerr := registry.LoadReadOnly()
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if reg.FindByID(entry.ID) == nil {
+		t.Error("registry entry removed despite the cancelled undo")
 	}
 }

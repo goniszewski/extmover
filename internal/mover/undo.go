@@ -417,6 +417,15 @@ func Undo(opts UndoOptions) error {
 		return fmt.Errorf("sync undo copy: %w", err)
 	}
 
+	// Last clean refusal point: the swap runs inside the commit
+	// transaction, and ctx is deliberately not consulted once it starts
+	// (a cancel cannot strand a half-swapped state). A cancel here
+	// discards only the staging copy — symlink, external copy, and
+	// registry untouched.
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("undo cancelled before commit: %w", err)
+	}
+
 	// Commit: re-validate every mutable guard and perform the swap while
 	// holding the registry lock, so concurrent extmover writers cannot
 	// interleave. A fn error leaves the registry file untouched.

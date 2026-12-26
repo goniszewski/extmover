@@ -239,6 +239,18 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 	if err := checkMoveNodes(src, dst, fi, marker, markerInfo, stage, stageInfo, entry.DiskUUID); err != nil {
 		return nil, fmt.Errorf("source unchanged; inspect pending move %s: %w", entry.ID, err)
 	}
+	// Last clean refusal point: once the first publish rename runs, the
+	// operation runs to completion (ctx is deliberately not consulted
+	// between the atomic renames, so a cancel cannot strand a
+	// half-published state). A cancel here retires the pending record and
+	// discards the staging copy — the source is untouched and nothing
+	// needs recovery.
+	if err := ctx.Err(); err != nil {
+		if clearErr := retirePendingMove(entry.ID); clearErr != nil {
+			return nil, fmt.Errorf("move cancelled before publish: %w (and retiring the pending record failed: %v; record left for recovery)", err, clearErr)
+		}
+		return nil, fmt.Errorf("move cancelled before publish: %w", err)
+	}
 	progress.emitPhase(PhasePublish, "publishing verified copy")
 	if err := moveExclusive(staged, dst); err != nil {
 		// Exclusive publish did not happen. Nothing needs recovery.
@@ -615,6 +627,14 @@ func Restore(opts RestoreOptions) error {
 		if err := verifyExternalUnchanged("restore", e.ExternalPath, extManifest); err != nil {
 			return err
 		}
+	}
+
+	// Last clean refusal point: once the first swap rename runs, the
+	// restore runs to completion (ctx is deliberately not consulted
+	// between the atomic renames). A cancel here discards only the
+	// staging copy — symlink, external copy, and registry untouched.
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("restore cancelled before swap: %w", err)
 	}
 
 	// Swap: park the outgoing symlink inside the marker, then promote the
