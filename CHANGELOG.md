@@ -67,6 +67,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [ADR-0015](docs/adr/0015-automated-formula-updates.md).
 
 ### Fixed
+- Release binaries keep FSEvents on both architectures and pin their
+  deployment target: the universal build now compiles the amd64 slice with
+  cgo explicitly enabled (Go disables cgo when cross-compiling, so the
+  Intel slice previously shipped the FSEvents stub and silently fell back
+  to polling), and every darwin build pins `-mmacosx-version-min` to Go's
+  own floor (macOS 13) — previously cgo builds inherited the Xcode SDK
+  default (Xcode 27.3: macOS 27.0), silently raising the minimum-OS
+  requirement. `make build`/`make build-universal` now fail closed if a
+  slice would ship without FSEvents or with an unpinned deployment target.
 - Refusal-path hardening (each regression-tested against the pre-fix code):
   `repair` fails closed when pending-move records cannot be inspected
   (previously it proceeded on inspection warnings); `move` refuses a

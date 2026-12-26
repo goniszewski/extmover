@@ -29,6 +29,9 @@ The screenshots use synthetic demo data (fictional user `demo`, disk "Samsung T7
 
 ## Quick start
 
+Requires macOS 13 (Ventura) or later — the floor Go itself supports; release
+binaries pin their deployment target to it explicitly.
+
 ### One-line install
 
 ```sh

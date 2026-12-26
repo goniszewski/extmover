@@ -3,6 +3,28 @@ BIN := bin/extmover
 INSTALL_DIR := $(HOME)/bin
 DIST_DIR := dist
 
+UNAME_S := $(shell uname -s)
+
+# macOS deployment target for cgo builds, pinned to Go's own darwin floor.
+# Without the pin, cgo builds inherit the Xcode SDK's default minimum
+# (Xcode 27.3 defaults to macOS 27.0), silently raising the shipped
+# binary's requirement far above what Go itself supports — non-cgo builds
+# get minos 13.0 from Go. Overridable for maintainers who deliberately
+# target a newer floor.
+MACOS_MIN_VERSION ?= 13.0
+
+# cgo environment for darwin builds. CGO_ENABLED=1 is explicit so a build
+# can never silently fall back to the non-cgo FSEvents stub (which is what
+# a cross-compiled GOARCH=amd64 slice got by default: Go disables cgo when
+# cross-compiling, so the universal binary's Intel slice silently lost
+# FSEvents). The -mmacosx-version-min pin keeps the SDK default from
+# leaking into the binary's minimum-OS requirement.
+ifeq ($(UNAME_S),Darwin)
+CGO_ENV := CGO_ENABLED=1 CGO_CFLAGS="-mmacosx-version-min=$(MACOS_MIN_VERSION)" CGO_LDFLAGS="-mmacosx-version-min=$(MACOS_MIN_VERSION)"
+else
+CGO_ENV :=
+endif
+
 # Build metadata reported by `extmover version` / `version --json`.
 # Overridable; without git the fallbacks stay truthful ("dev", "unknown").
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -16,7 +38,16 @@ LDFLAGS := -X main.cliVersion=$(VERSION) -X main.buildCommit=$(COMMIT)
 
 build:
 	mkdir -p bin
-	$(GO) build -ldflags '$(LDFLAGS)' -o $(BIN) ./cmd/extmover
+	$(CGO_ENV) $(GO) build -ldflags '$(LDFLAGS)' -o $(BIN) ./cmd/extmover
+ifeq ($(UNAME_S),Darwin)
+	@files=$$($(CGO_ENV) $(GO) list -f '{{.GoFiles}}' ./internal/fsevents); \
+	case "$$files" in \
+	*fsevents_darwin.go*) echo "FSEvents: enabled (min macOS $(MACOS_MIN_VERSION))";; \
+	*) echo "ERROR: this build would ship WITHOUT FSEvents (stub selected: $$files)." >&2; \
+	   echo "FSEvents needs a cgo-enabled darwin build; install the Xcode command line tools." >&2; \
+	   exit 1;; \
+	esac
+endif
 
 install: build
 	mkdir -p $(INSTALL_DIR)
@@ -45,11 +76,30 @@ service-install: install
 # --- Release engineering (P2) ---
 
 # Build universal binary (arm64 + amd64) using Go's native cross-compilation
-# and lipo to merge. Requires Xcode command line tools for lipo.
+# and lipo to merge. Requires Xcode command line tools for lipo and clang.
+# Both slices are built with cgo explicitly enabled and the deployment
+# target pinned (see CGO_ENV above): a cross-compiled slice defaults to
+# CGO_ENABLED=0, which silently compiled the FSEvents stub into the Intel
+# slice. Each slice is verified afterwards — the build fails closed rather
+# than shipping a degraded binary.
 build-universal:
 	mkdir -p $(DIST_DIR)
-	GOARCH=arm64 $(GO) build -ldflags '$(LDFLAGS)' -o $(DIST_DIR)/extmover-arm64 ./cmd/extmover
-	GOARCH=amd64 $(GO) build -ldflags '$(LDFLAGS)' -o $(DIST_DIR)/extmover-amd64 ./cmd/extmover
+	$(CGO_ENV) GOARCH=arm64 $(GO) build -ldflags '$(LDFLAGS)' -o $(DIST_DIR)/extmover-arm64 ./cmd/extmover
+	$(CGO_ENV) GOARCH=amd64 $(GO) build -ldflags '$(LDFLAGS)' -o $(DIST_DIR)/extmover-amd64 ./cmd/extmover
+	@for arch in arm64 amd64; do \
+		files=$$($(CGO_ENV) GOARCH=$$arch $(GO) list -f '{{.GoFiles}}' ./internal/fsevents); \
+		case "$$files" in \
+		*fsevents_darwin.go*) ;; \
+		*) echo "ERROR: $$arch slice would ship WITHOUT FSEvents (stub selected: $$files) — refusing to build a silently degraded universal binary." >&2; \
+		   exit 1;; \
+		esac; \
+		minos=$$(otool -l $(DIST_DIR)/extmover-$$arch | awk '/minos/{print $$2; exit}'); \
+		if [ "$$minos" != "$(MACOS_MIN_VERSION)" ]; then \
+			echo "ERROR: $$arch slice has minos $$minos, expected $(MACOS_MIN_VERSION) — the deployment-target pin did not take effect." >&2; \
+			exit 1; \
+		fi; \
+		echo "$$arch slice: FSEvents enabled, min macOS $$minos"; \
+	done
 	lipo -create -output $(DIST_DIR)/extmover $(DIST_DIR)/extmover-arm64 $(DIST_DIR)/extmover-amd64
 	rm $(DIST_DIR)/extmover-arm64 $(DIST_DIR)/extmover-amd64
 	@echo "Universal binary: $(DIST_DIR)/extmover"
