@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"extmover/internal/mover"
 	"extmover/internal/registry"
 )
 
@@ -255,6 +256,42 @@ func checkEntry(e *registry.Entry, now time.Time) *Conflict {
 		}
 	}
 
+	// Symlink and external copy are otherwise healthy: compare the
+	// external copy's current content against the entry's stored
+	// manifest. A difference is external-drift — data changed on the
+	// external drive behind the user's back.
+	//
+	// Any error means the comparison could not be performed (no stored
+	// manifest, foreign or corrupt manifest, unreadable copy). That is
+	// not drift, and the monitor stays silent rather than mislabeling an
+	// unperformed comparison: extmover verify surfaces those conditions
+	// when the user inspects the entry, and restore/undo refuse on them,
+	// so no destructive operation proceeds on an unassessable baseline.
+	// Emitting a conflict here would also cry wolf on every imported or
+	// pre-manifest entry, which has no baseline to drift from.
+	//
+	// Cost: the check hashes the whole external tree on every scan of
+	// every healthy entry (SHA-256 per file), like extmover verify does
+	// on demand. A size/mtime pre-filter was rejected — a same-size
+	// content change with a preserved mtime is exactly the silent drift
+	// this check exists to catch. The monitor is opt-in, the interval is
+	// user-configurable, and the FSEvents backend rescans only on
+	// events, so the cost is proportionate to the guarantee.
+	drifted, summary, err := mover.CheckExternalDrift(e)
+	if err != nil {
+		return nil
+	}
+	if drifted {
+		return &Conflict{
+			Entry:         e,
+			Type:          ConflictExternalDrift,
+			SourceState:   "symlink -> " + expected,
+			ExternalState: "present, content differs from stored manifest",
+			Detail:        summary,
+			DetectedAt:    now,
+		}
+	}
+
 	return nil // healthy
 }
 
@@ -324,10 +361,15 @@ func PlanResolution(c Conflict) ResolutionPlan {
 		plan.PreservesBoth = false // external data is already gone
 
 	case ConflictExternalDrift:
+		// Manual-only: there is no safe one-command resolution, so
+		// Command stays empty and auto-resolve never applies (the CLI
+		// only auto-resolves symlink-missing). A human must judge
+		// whether the new external content is intentional before any
+		// re-baseline; both sides are preserved either way.
 		plan.Steps = []string{
-			"1. Verify the external copy: extmover verify <source>",
-			"2. If changes are intentional, re-baseline: extmover verify <source> --baseline",
-			"3. If changes are unexpected, investigate before proceeding",
+			fmt.Sprintf("1. Inspect the drift: extmover verify %s", c.Entry.Source),
+			fmt.Sprintf("2. If the changes are intentional, re-baseline: extmover verify %s --baseline", c.Entry.Source),
+			"3. If the changes are unexpected, investigate before proceeding — do not delete either side",
 		}
 	}
 	return plan

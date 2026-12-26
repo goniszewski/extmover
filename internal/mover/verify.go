@@ -411,19 +411,79 @@ func (e *DriftError) Error() string {
 // examplePaths renders up to maxReportedDriftPaths example paths, changed
 // first, then missing, then unexpected, and returns the overflow count.
 func (e *DriftError) examplePaths() (paths []string, more int) {
-	for _, d := range e.Changed {
+	return exampleDriftPaths(e.Changed, e.Missing, e.Unexpected)
+}
+
+// exampleDriftPaths is examplePaths as a free function so drift summaries
+// outside DriftError (CheckExternalDrift) share the same bounded rendering.
+func exampleDriftPaths(changed []VerifyDiff, missing, unexpected []string) (paths []string, more int) {
+	for _, d := range changed {
 		paths = append(paths, "changed: "+d.Path)
 	}
-	for _, p := range e.Missing {
+	for _, p := range missing {
 		paths = append(paths, "missing: "+p)
 	}
-	for _, p := range e.Unexpected {
+	for _, p := range unexpected {
 		paths = append(paths, "unexpected: "+p)
 	}
 	if len(paths) > maxReportedDriftPaths {
 		return paths[:maxReportedDriftPaths], len(paths) - maxReportedDriftPaths
 	}
 	return paths, 0
+}
+
+// CheckExternalDrift compares the external copy's current content against
+// the manifest persisted for e (at move time or the last re-baseline) and
+// reports whether they differ. It is strictly read-only: it never writes
+// the manifest, the external copy, or the registry.
+//
+// drifted is true only when a comparison actually ran and found
+// differences; summary then describes them (counts plus bounded example
+// paths, never file content). Any non-nil error means the comparison could
+// not be performed, which is not itself drift:
+//   - no stored manifest (pre-manifest move or import): err wraps
+//     ErrNoStoredManifest — there is no baseline to drift from;
+//   - foreign manifest: err is a *ManifestIdentityMismatch (errors.Is
+//     matches ErrManifestIdentity);
+//   - missing external copy: err wraps ErrExternalMissing;
+//   - corrupt or unreadable manifest or copy: the underlying error.
+//
+// Callers that only warn (the monitor) treat any error as "cannot assess",
+// not as drift; callers that act (restore/undo) already refuse on these
+// errors via storedManifestGate, so no destructive operation proceeds on
+// an unassessable baseline.
+func CheckExternalDrift(e *registry.Entry) (drifted bool, summary string, err error) {
+	stored, err := loadEntryStoredManifest(e)
+	if err != nil {
+		return false, "", err
+	}
+	if _, err := os.Stat(e.ExternalPath); err != nil {
+		return false, "", fmt.Errorf("%w: %s", ErrExternalMissing, e.ExternalPath)
+	}
+	got, err := buildManifest(e.ExternalPath)
+	if err != nil {
+		return false, "", fmt.Errorf("manifest external copy: %w", err)
+	}
+	changed, missing, unexpected, _ := compareManifestDetailed(stored.Entries, got)
+	if len(changed) == 0 && len(missing) == 0 && len(unexpected) == 0 {
+		return false, "", nil
+	}
+	return true, driftSummary(changed, missing, unexpected), nil
+}
+
+// driftSummary renders the comparison outcome the way DriftError lists
+// example paths: counts first, then up to maxReportedDriftPaths examples.
+func driftSummary(changed []VerifyDiff, missing, unexpected []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d changed, %d missing, %d unexpected", len(changed), len(missing), len(unexpected))
+	if paths, more := exampleDriftPaths(changed, missing, unexpected); len(paths) > 0 {
+		b.WriteString(": ")
+		b.WriteString(strings.Join(paths, "; "))
+		if more > 0 {
+			fmt.Fprintf(&b, "; and %d more", more)
+		}
+	}
+	return b.String()
 }
 
 // checkStoredManifest compares the external copy's current manifest (got)
