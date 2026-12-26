@@ -78,7 +78,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and drops restored entries when the registry reload fails; profile
   apply keeps partial results visible on interruption and journals each
   completed move; `make build` verifies the deployment target like
-  `build-universal` does.
+  `build-universal` does. Additionally: the journal lock sidecar refuses
+  symlink substitution (O_NOFOLLOW), a remount relink without a stored
+  manifest warns instead of proceeding silently, unreadable residue is
+  reported rather than hidden, and a stale `.repair-tmp` no longer
+  blocks a repair onto a missing source.
 - Adversarial-review hardening of the move engine (each regression-tested
   and negative-controlled against the pre-fix code): Restore now
   re-verifies the external copy's *content* after the swap and before
