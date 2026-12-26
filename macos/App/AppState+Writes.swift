@@ -71,6 +71,36 @@ protocol WriteRunning {
 /// case set, not by the runner.
 extension DiagnosticRunner: WriteRunning {}
 
+// MARK: - Eject seam
+
+/// The eject seam: `diskutil eject <mountPoint>` run through the same
+/// bounded machinery as the write operations — concurrent capped pipe
+/// drains, a finite deadline, and TERM-then-KILL of the owned child when
+/// the operation is cancelled — so the UI's Cancel button tells the
+/// truth: cancelling really terminates the diskutil child, and a chatty
+/// child can never deadlock the drain.
+protocol EjectRunning {
+    func eject(mountPoint: String) async -> DiagnosticResult
+}
+
+extension DiagnosticRunner: EjectRunning {
+    /// Eject gets a longer leash than the runner default: a busy disk can
+    /// take a while to quiesce, and a deadline kill mid-eject is the worst
+    /// outcome.
+    private static let ejectTimeout: TimeInterval = 120
+
+    func eject(mountPoint: String) async -> DiagnosticResult {
+        // A mount point shaped like an option would be parsed as one by
+        // diskutil; refuse before any child is spawned.
+        guard !mountPoint.hasPrefix("-") else {
+            return .unavailable(.refusedSource(source: mountPoint))
+        }
+        return await runOwned(executableURL: diskutilExecutableURL,
+                              arguments: ["eject", mountPoint],
+                              timeout: Self.ejectTimeout)
+    }
+}
+
 #if DEBUG
 /// DEBUG-only write runner serving golden fixture files. Never spawns
 /// a child; returns fixture bytes as a captured exit-0 stdout.

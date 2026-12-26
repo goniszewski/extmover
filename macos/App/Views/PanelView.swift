@@ -172,6 +172,13 @@ struct PanelView: View {
                 )
             }
         }
+        if let refusal = app.ejectRefusal {
+            ErrorBanner(
+                title: "Eject refused",
+                detail: refusal,
+                onDismiss: { app.clearEjectRefusal() }
+            )
+        }
     }
 
     private func describeFailure(_ failure: WriteFailure) -> String {

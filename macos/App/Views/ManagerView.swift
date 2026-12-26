@@ -102,6 +102,15 @@ struct ManagerView: View {
                 .padding(.top, 10)
             }
         }
+        if let refusal = app.ejectRefusal {
+            ErrorBanner(
+                title: "Eject refused",
+                detail: refusal,
+                onDismiss: { app.clearEjectRefusal() }
+            )
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+        }
     }
 
     private func describeFailure(_ failure: WriteFailure) -> String {
