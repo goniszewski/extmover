@@ -10,6 +10,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -90,20 +91,50 @@ var appendRec = func(path string, rec Record) error {
 		return err
 	}
 	dir := filepath.Dir(path)
+	// Refuse substitutions before anything is created or locked: a
+	// symlinked parent or journal path would redirect the lock, the
+	// append, and the directory sync. These are the same refusals the
+	// registry write path applies (registry.checkNotSymlink and
+	// pinRegistryDir), reusing its PathSubstitutionError so callers test
+	// them with errors.Is(err, registry.ErrPathSubstituted).
+	if err := checkNotSymlink(dir, "journal parent"); err != nil {
+		return err
+	}
+	if err := checkNotSymlink(path, "journal"); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create journal dir: %w", err)
 	}
+	// Pin the parent directory without following a final symlink, so the
+	// post-create sync below cannot be redirected by a parent swapped in
+	// after the check.
+	pinned, err := pinJournalDir(dir)
+	if err != nil {
+		return err
+	}
+	defer pinned.Close()
 	release, err := lockJournalFlock(path + ".lock")
 	if err != nil {
 		return err
 	}
 	defer release()
 
+	// Whether this append creates the file decides the parent-directory
+	// sync below; under the lock no cooperating writer can race the check.
+	_, statErr := os.Lstat(path)
+	created := errors.Is(statErr, os.ErrNotExist)
+
 	// O_APPEND + one Write under the lock: a record is never inserted
 	// between or into existing lines, and the file's prior bytes are never
-	// touched.
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	// touched. O_NOFOLLOW on the final component: an append must never
+	// follow a symlinked journal path, even one swapped in after the check
+	// above.
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return &registry.PathSubstitutionError{Path: path, Detail: "journal path is a symlink"}
+		}
 		return fmt.Errorf("open journal: %w", err)
 	}
 	if _, err := f.Write(line); err != nil {
@@ -117,7 +148,49 @@ var appendRec = func(path string, rec Record) error {
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close journal: %w", err)
 	}
+	if created {
+		// The directory entry of a freshly created journal must be durable
+		// before the append is reported as recorded; sync through the
+		// pinned parent so a substituted path cannot redirect it.
+		if err := pinned.Sync(); err != nil {
+			return fmt.Errorf("sync journal dir: %w", err)
+		}
+	}
 	return nil
+}
+
+// checkNotSymlink refuses when the final component of path is a symlink,
+// mirroring registry.checkNotSymlink. Intermediate symlinks (a symlinked
+// home directory, /tmp → /private/tmp) are ordinary and untouched; only
+// the entry the journal would be appended at must be a real directory
+// entry. A missing path is the valid pre-create state.
+func checkNotSymlink(path, what string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("resolve %s: %w", what, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return &registry.PathSubstitutionError{Path: path, Detail: what + " is a symlink"}
+	}
+	return nil
+}
+
+// pinJournalDir opens dir without following a final symlink and returns
+// the pinned file, mirroring registry.pinRegistryDir: the fd pins the
+// directory's identity across the append so a parent swapped for a
+// symlink cannot redirect the post-create sync.
+func pinJournalDir(dir string) (*os.File, error) {
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, &registry.PathSubstitutionError{Path: dir, Detail: "parent directory is a symlink"}
+		}
+		return nil, fmt.Errorf("open journal dir: %w", err)
+	}
+	return f, nil
 }
 
 // marshalRecord renders one line without HTML escaping so path-like strings

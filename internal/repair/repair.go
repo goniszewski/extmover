@@ -8,6 +8,7 @@ package repair
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"extmover/internal/disks"
 	"extmover/internal/mover"
@@ -37,9 +38,13 @@ func PreflightRefusal(state status.RepairState, m status.Entry) string {
 
 // Apply relinks one registered entry after a fresh preflight evaluated
 // inside the registry transaction. It refuses — without changing
-// anything — when there is no entry, when a pending-move record exists
-// for the source (an interrupted move must never offer an automatic
-// relink), when the preflight classifies the state as not relinkable, or
+// anything — when there is no entry, when the pending-move records cannot
+// be inspected (unreadable directory or corrupt record: the record, not
+// the marker, is the authority on an interrupted move, and an authority
+// that cannot be read must not be assumed empty), when a pending-move
+// record exists for the source (an interrupted move must never offer an
+// automatic relink), when the preflight classifies the state as not
+// relinkable, or
 // when mover.Repair's own guards (pending-move marker, real file at the
 // source, offline disk, missing external copy) fire. On success it
 // returns the entry as it stands after the transaction persisted; repair
@@ -51,8 +56,14 @@ func Apply(source string, vols []disks.Volume) (*registry.Entry, error) {
 	}
 	// A pending-move record for this source suppresses relinking even when
 	// the local marker directory is gone: the record, not the marker, is
-	// the authority on an interrupted move.
-	pending, _ := mover.InspectPendingMoves(vols)
+	// the authority on an interrupted move. Inspection warnings fail closed:
+	// an unreadable pending-moves directory or a corrupt record means the
+	// authority cannot be consulted, so the relink refuses rather than
+	// proceeding on a possibly-incomplete picture.
+	pending, warnings := mover.InspectPendingMoves(vols)
+	if len(warnings) > 0 {
+		return nil, fmt.Errorf("repair refused: cannot inspect pending-move records (%s); resolve them with repair --plan before changing any link", strings.Join(warnings, "; "))
+	}
 	for _, p := range pending {
 		if p.Source == abs {
 			return nil, fmt.Errorf("repair refused: %s has a pending move record (%s); inspect it with repair --plan before changing the link", abs, p.ID)

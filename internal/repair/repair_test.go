@@ -131,6 +131,74 @@ func TestApplyRefusesPendingMoveRecord(t *testing.T) {
 	}
 }
 
+// TestApplyRefusesUninspectablePendingMoves pins the fail-closed half of
+// the pending-move authority: when the pending-moves directory cannot be
+// inspected (replaced by a regular file) or a record inside it is corrupt,
+// the inspection warnings must refuse the relink — an authority that
+// cannot be read must not be assumed empty. The entry has no local marker,
+// so without this refusal mover.Repair's own guards would not fire and the
+// relink would proceed.
+func TestApplyRefusesUninspectablePendingMoves(t *testing.T) {
+	assertRefusedUnchanged := func(t *testing.T, source, external string, vols []disks.Volume, registryBefore string) {
+		t.Helper()
+		if _, err := Apply(source, vols); err == nil || !strings.Contains(err.Error(), "refused") {
+			t.Fatalf("Apply error = %v, want a refusal", err)
+		}
+		// Nothing changed: no symlink at the source, the external copy and
+		// the registry are byte-identical.
+		if _, err := os.Lstat(source); !os.IsNotExist(err) {
+			t.Fatalf("source changed despite refusal: %v", err)
+		}
+		if b, err := os.ReadFile(external); err != nil || string(b) != "payload" {
+			t.Fatalf("external copy touched despite refusal: %q %v", b, err)
+		}
+		data, err := os.ReadFile(registry.Path())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != registryBefore {
+			t.Fatal("registry changed despite refusal")
+		}
+	}
+
+	t.Run("pending-moves path is a regular file", func(t *testing.T) {
+		source, external, vols := fixture(t)
+		registryBefore, err := os.ReadFile(registry.Path())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The pending-moves directory replaced by a regular file: the
+		// inspection cannot even open it, so it reports a warning.
+		planted := filepath.Join(registry.Dir(), "pending-moves")
+		if err := os.WriteFile(planted, []byte("not a directory"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		assertRefusedUnchanged(t, source, external, vols, string(registryBefore))
+		if b, err := os.ReadFile(planted); err != nil || string(b) != "not a directory" {
+			t.Fatalf("planted file touched despite refusal: %q %v", b, err)
+		}
+	})
+
+	t.Run("corrupt pending-move record", func(t *testing.T) {
+		source, external, vols := fixture(t)
+		registryBefore, err := os.ReadFile(registry.Path())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(registry.Dir(), "pending-moves")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "garbage.json"), []byte("{not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		assertRefusedUnchanged(t, source, external, vols, string(registryBefore))
+		if b, err := os.ReadFile(filepath.Join(dir, "garbage.json")); err != nil || string(b) != "{not json" {
+			t.Fatalf("corrupt record touched despite refusal: %q %v", b, err)
+		}
+	})
+}
+
 func TestApplyRefusesUnknownSource(t *testing.T) {
 	_, _, vols := fixture(t)
 	if _, err := Apply(filepath.Join(t.TempDir(), "unregistered"), vols); err == nil ||
