@@ -67,6 +67,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [ADR-0015](docs/adr/0015-automated-formula-updates.md).
 
 ### Fixed
+- Adversarial-review hardening of the move engine (each regression-tested
+  and negative-controlled against the pre-fix code): Restore now
+  re-verifies the external copy's *content* after the swap and before
+  deleting it (previously only inode identity was checked, so an edit
+  landing in the post-swap window was silently destroyed); Move, Restore,
+  and Undo honour cancellation at their last clean refusal point before
+  the first destructive rename (previously a Ctrl-C during verify/sync
+  was ignored and the operation completed); Move refuses when any
+  operation marker sits at the source (previously only its own marker was
+  reserved, stranding an interrupted restore/undo's staging); the
+  remount repair hashes the tree once instead of twice while holding the
+  registry lock; and the `.undo-tmp` marker is now visible to
+  `repair --plan` residue detection and guards `repair` itself.
 - Release binaries keep FSEvents on both architectures and pin their
   deployment target: the universal build now compiles the amd64 slice with
   cgo explicitly enabled (Go disables cgo when cross-compiling, so the
