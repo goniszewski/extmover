@@ -194,8 +194,21 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if msg.entry == nil {
 			a.errMsg = "move finished but produced no entry — not recorded"
 		} else {
+			// The move completed and its entry is registered on disk, so
+			// journal it unconditionally: a registry reload failure below
+			// must not suppress the record. The contract is one JSON line
+			// per completed lifecycle operation, whichever entry point
+			// performed it (docs/cli-reference.md); the CLI journals
+			// unconditionally after success too.
+			journal.Event(journal.Record{
+				Event:        journal.Move,
+				EntryID:      msg.entry.ID,
+				Source:       msg.entry.Source,
+				ExternalPath: msg.entry.ExternalPath,
+			})
 			reg, err := registry.Load()
 			if err != nil {
+				// The reload failure itself still reaches the footer.
 				a.errMsg = err.Error()
 			} else {
 				a.reg = reg
@@ -203,14 +216,6 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if msg.entry.ReclaimWarning != "" {
 					a.status = "Moved; " + msg.entry.ReclaimWarning
 				}
-				// The move is complete and registered; journal it. A journal
-				// failure never fails the move (reported on stderr only).
-				journal.Event(journal.Record{
-					Event:        journal.Move,
-					EntryID:      msg.entry.ID,
-					Source:       msg.entry.Source,
-					ExternalPath: msg.entry.ExternalPath,
-				})
 			}
 			a.list.setEntries(a.reg, a.vols)
 		}
@@ -225,6 +230,16 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			a.errMsg = msg.err.Error()
 		} else {
+			// The restore completed on disk, so journal it unconditionally:
+			// a registry untrack failure below must not suppress the record
+			// of an operation that already happened. The untrack failure
+			// itself still reaches the footer.
+			journal.Event(journal.Record{
+				Event:        journal.Restore,
+				EntryID:      msg.entryID,
+				Source:       msg.source,
+				ExternalPath: msg.externalPath,
+			})
 			reg, err := registry.Mutate(func(r *registry.Registry) error {
 				r.Remove(msg.entryID)
 				return nil
@@ -234,14 +249,6 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				a.reg = reg
 				a.status = "Restored successfully"
-				// The restore is complete and the entry untracked; journal it
-				// so the path's history outlives its registry entry.
-				journal.Event(journal.Record{
-					Event:        journal.Restore,
-					EntryID:      msg.entryID,
-					Source:       msg.source,
-					ExternalPath: msg.externalPath,
-				})
 			}
 			a.list.setEntries(a.reg, a.vols)
 		}
