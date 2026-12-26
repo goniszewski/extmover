@@ -2516,16 +2516,59 @@ func runProfile(w io.Writer, args []string) int {
 	}
 }
 
+// splitInterspersed separates flag arguments from positionals so flags may
+// appear before OR after positional arguments — the standard flag package
+// stops parsing at the first positional, which made the documented
+// `<file> --json` form fail for the profile subcommands. known maps flag
+// names (without dashes) to whether the flag takes a value. Unknown
+// dash-prefixed arguments are an error, so no flag is ever silently
+// ignored. A bare "--" ends flag parsing.
+func splitInterspersed(args []string, known map[string]bool) (flagArgs, positionals []string, err error) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		name := strings.TrimLeft(strings.SplitN(arg, "=", 2)[0], "-")
+		takesValue, ok := known[name]
+		switch {
+		case arg == "--":
+			positionals = append(positionals, args[i+1:]...)
+			return flagArgs, positionals, nil
+		case ok && (arg == "--"+name || arg == "-"+name || strings.HasPrefix(arg, "--"+name+"=") || strings.HasPrefix(arg, "-"+name+"=")):
+			if strings.Contains(arg, "=") {
+				flagArgs = append(flagArgs, "--"+strings.TrimLeft(arg, "-"))
+			} else if takesValue {
+				if i+1 >= len(args) {
+					return nil, nil, fmt.Errorf("option --%s requires a value", name)
+				}
+				i++
+				flagArgs = append(flagArgs, "--"+name, args[i])
+			} else {
+				flagArgs = append(flagArgs, "--"+name)
+			}
+		case strings.HasPrefix(arg, "-") && arg != "-":
+			return nil, nil, fmt.Errorf("unknown option %q", arg)
+		default:
+			positionals = append(positionals, arg)
+		}
+	}
+	return flagArgs, positionals, nil
+}
+
 func runProfileValidate(w io.Writer, args []string) int {
 	fs := flag.NewFlagSet("profile validate", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
+	flagArgs, positionals, err := splitInterspersed(args, map[string]bool{"json": false})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		fmt.Fprintln(os.Stderr, "usage: extmover profile validate <file> [--json]")
+		return 1
+	}
+	if err := fs.Parse(flagArgs); err != nil || len(positionals) != 1 {
 		fmt.Fprintln(os.Stderr, "usage: extmover profile validate <file> [--json]")
 		return 1
 	}
 
-	p, err := profiles.Load(fs.Arg(0))
+	p, err := profiles.Load(positionals[0])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
@@ -2560,12 +2603,18 @@ func runProfilePlan(w io.Writer, args []string) int {
 	fs := flag.NewFlagSet("profile plan", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
+	flagArgs, positionals, err := splitInterspersed(args, map[string]bool{"json": false})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		fmt.Fprintln(os.Stderr, "usage: extmover profile plan <file> [--json]")
+		return 1
+	}
+	if err := fs.Parse(flagArgs); err != nil || len(positionals) != 1 {
 		fmt.Fprintln(os.Stderr, "usage: extmover profile plan <file> [--json]")
 		return 1
 	}
 
-	p, err := profiles.Load(fs.Arg(0))
+	p, err := profiles.Load(positionals[0])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
@@ -2628,7 +2677,13 @@ func runProfileApply(w io.Writer, args []string) int {
 	asJSON := fs.Bool("json", false, "output JSON")
 	dryRun := fs.Bool("dry-run", false, "plan only, do not execute")
 	parallel := fs.Int("parallel", 1, "max concurrent moves; independent entries run concurrently, nested sources always move descendants first")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
+	flagArgs, positionals, err := splitInterspersed(args, map[string]bool{"json": false, "dry-run": false, "parallel": true})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		fmt.Fprintln(os.Stderr, "usage: extmover profile apply <file> [--dry-run] [--json] [--parallel <n>]")
+		return 1
+	}
+	if err := fs.Parse(flagArgs); err != nil || len(positionals) != 1 {
 		fmt.Fprintln(os.Stderr, "usage: extmover profile apply <file> [--dry-run] [--json] [--parallel <n>]")
 		return 1
 	}
@@ -2638,10 +2693,17 @@ func runProfileApply(w io.Writer, args []string) int {
 	}
 
 	if *dryRun {
-		return runProfilePlan(w, args)
+		// Delegate to plan with only the flags plan understands, rebuilt
+		// from the parsed values, so both `apply <file> --dry-run` and
+		// `apply --dry-run <file>` (and --json in either position) work.
+		planArgs := []string{positionals[0]}
+		if *asJSON {
+			planArgs = append(planArgs, "--json")
+		}
+		return runProfilePlan(w, planArgs)
 	}
 
-	p, err := profiles.Load(fs.Arg(0))
+	p, err := profiles.Load(positionals[0])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
@@ -2783,7 +2845,13 @@ func runProfileExport(w io.Writer, args []string) int {
 	asJSON := fs.Bool("json", false, "output JSON")
 	name := fs.String("name", "exported", "profile name")
 	out := fs.String("out", "", "output file (default: stdout)")
-	if err := fs.Parse(args); err != nil {
+	flagArgs, positionals, err := splitInterspersed(args, map[string]bool{"json": false, "name": true, "out": true})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		fmt.Fprintln(os.Stderr, "usage: extmover profile export [--name <name>] [--out <file>] [--json]")
+		return 1
+	}
+	if err := fs.Parse(flagArgs); err != nil || len(positionals) != 0 {
 		fmt.Fprintln(os.Stderr, "usage: extmover profile export [--name <name>] [--out <file>] [--json]")
 		return 1
 	}
@@ -2843,17 +2911,23 @@ func runProfileExport(w io.Writer, args []string) int {
 func runProfileDiff(w io.Writer, args []string) int {
 	fs := flag.NewFlagSet("profile diff", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	if err := fs.Parse(args); err != nil || fs.NArg() != 2 {
+	flagArgs, positionals, err := splitInterspersed(args, map[string]bool{})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		fmt.Fprintln(os.Stderr, "usage: extmover profile diff <file-a> <file-b>")
+		return 1
+	}
+	if err := fs.Parse(flagArgs); err != nil || len(positionals) != 2 {
 		fmt.Fprintln(os.Stderr, "usage: extmover profile diff <file-a> <file-b>")
 		return 1
 	}
 
-	a, err := profiles.Load(fs.Arg(0))
+	a, err := profiles.Load(positionals[0])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
 	}
-	b, err := profiles.Load(fs.Arg(1))
+	b, err := profiles.Load(positionals[1])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
@@ -3112,15 +3186,16 @@ Usage:
   extmover profile plan <file> [--json]
                               resolve a profile against mounted volumes
                               (dry-run; shows what would be moved)
-  extmover profile apply <file> [--json]
-                              execute all moves in a profile
-  extmover profile export <file> [--json]
+  extmover profile apply <file> [--dry-run] [--json] [--parallel <n>]
+                              execute all moves in a profile ("--dry-run"
+                              prints the plan without moving anything)
+  extmover profile export [--name <name>] [--out <file>] [--json]
                               export current registry as a profile
   extmover profile diff <file-a> <file-b>
                               show differences between two profiles
   extmover completion <bash|zsh|fish>
                               generate shell completion script
-  extmover monitor [--json] [--watch] [--backend auto|polling|fsevents]
+  extmover monitor [--json] [--watch] [--interval <dur>] [--backend auto|polling|fsevents] [--auto-resolve]
                               scan for symlink conflicts (replaced,
                               retargeted, missing); --watch detects changes
                               via FSEvents when available (auto), else polls
