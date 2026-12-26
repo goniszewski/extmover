@@ -77,6 +77,29 @@ final class ContractDecodeTests: XCTestCase {
         }
     }
 
+    /// Fail closed: an envelope with no `cmd` member at all is refused,
+    /// exactly like a missing `v` — a payload with no command identity
+    /// must never decode as anything. (This failed open before: the old
+    /// `if let cmd = …` check skipped validation when the key was absent.)
+    func testMissingCmdFailsClosed() throws {
+        let data = Data("{\"v\":1,\"generated_at\":\"2026-09-15T12:00:00Z\",\"entries\":[],\"summary\":{\"total\":0,\"ok\":0,\"offline\":0,\"broken_symlink\":0,\"broken_external\":0,\"broken_both\":0}}".utf8)
+        XCTAssertThrowsError(try Contract.decodeStatus(data)) { error in
+            XCTAssertEqual(error as? ContractError, .missingField("cmd"))
+        }
+    }
+
+    /// Fail closed: a non-string `cmd` is malformed, never silently
+    /// accepted.
+    func testNonStringCmdFailsClosed() throws {
+        let data = Data("{\"v\":1,\"cmd\":42,\"generated_at\":\"2026-09-15T12:00:00Z\"}".utf8)
+        XCTAssertThrowsError(try Contract.decodeVersion(data)) { error in
+            guard case .malformed(let message) = error as? ContractError else {
+                return XCTFail("expected malformed, got \(error)")
+            }
+            XCTAssertTrue(message.contains("cmd"))
+        }
+    }
+
     func testGoldenDisksEnvelopeDecodes() throws {
         let disks = try Contract.decodeDisks(Fixtures.data("disks_v1"))
         XCTAssertEqual(disks.disks.count, 1)

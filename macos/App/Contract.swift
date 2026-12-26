@@ -8,8 +8,9 @@ enum Contract {
     static let supportedVersion = 1
 
     /// Validates the envelope before any payload decode: fails closed on an
-    /// unsupported `v` (naming both versions) and on an unexpected `cmd`.
-    /// Unknown fields are simply not looked at here — tolerance by default.
+    /// unsupported `v` (naming both versions), on a missing or non-string
+    /// `cmd`, and on an unexpected `cmd`. Unknown fields are simply not
+    /// looked at here — tolerance by default.
     static func checkEnvelope(_ data: Data, expectedCmd: String) throws {
         let obj: Any
         do {
@@ -29,7 +30,13 @@ enum Contract {
         guard v == supportedVersion else {
             throw ContractError.versionMismatch(expected: supportedVersion, received: v)
         }
-        if let cmd = dict["cmd"] as? String, cmd != expectedCmd {
+        guard let rawCmd = dict["cmd"] else {
+            throw ContractError.missingField("cmd")
+        }
+        guard let cmd = rawCmd as? String else {
+            throw ContractError.malformed("field \"cmd\" must be a string")
+        }
+        guard cmd == expectedCmd else {
             throw ContractError.malformed("expected cmd \"\(expectedCmd)\", received \"\(cmd)\"")
         }
     }
