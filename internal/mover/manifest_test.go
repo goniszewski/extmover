@@ -3,6 +3,7 @@ package mover
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -317,5 +318,63 @@ func TestFidelityErrorBoundedReporting(t *testing.T) {
 	}
 	if !strings.Contains(msg, "original left intact") {
 		t.Fatalf("message does not state the original is retained: %q", msg)
+	}
+}
+
+// modeOverrideInfo wraps a FileInfo to report different mode bits, so the
+// special-bit recording can be tested even on filesystems (like this
+// sandbox) that strip setuid/setgid/sticky on chmod.
+type modeOverrideInfo struct {
+	fs.FileInfo
+	mode fs.FileMode
+}
+
+func (m modeOverrideInfo) Mode() fs.FileMode { return m.mode }
+
+// TestManifestEntryRecordsSpecialModeBits pins that manifestEntryFor keeps
+// the setuid/setgid/sticky bits instead of masking them away with Perm() —
+// previously a copy that silently dropped them (or an external copy that
+// gained them mid-operation) compared equal at every fidelity, drift, and
+// deletion-guard gate. End-to-end verification is impossible in this
+// sandbox (the filesystem strips special bits on chmod), so the recording
+// is pinned here with a mode-overriding FileInfo.
+func TestManifestEntryRecordsSpecialModeBits(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "f")
+	if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, special := range []fs.FileMode{fs.ModeSetuid, fs.ModeSetgid, fs.ModeSticky} {
+		e, err := manifestEntryFor(modeOverrideInfo{info, info.Mode() | special}, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e.Mode&special == 0 {
+			t.Errorf("mode %v: special bit %v not recorded (got %v)", info.Mode(), special, e.Mode)
+		}
+	}
+}
+
+// TestEntryDiffsDetectsSpecialBitChange pins that a special-bit difference
+// alone produces a diff (with a readable message) — the failure mode the
+// recording fix exists to catch.
+func TestEntryDiffsDetectsSpecialBitChange(t *testing.T) {
+	want := manifestEntry{Kind: "file", Size: 1, SHA256: "abc", Mode: 0o755 | fs.ModeSetuid}
+	got := manifestEntry{Kind: "file", Size: 1, SHA256: "abc", Mode: 0o755}
+	diffs := entryDiffs("f", want, got)
+	if len(diffs) != 1 {
+		t.Fatalf("diffs = %v, want exactly the permission change", diffs)
+	}
+	if !strings.Contains(diffs[0], "+setuid") {
+		t.Errorf("diff %q does not name the setuid bit", diffs[0])
+	}
+	// And the reverse direction (copy gained the bit) is caught too.
+	diffs = entryDiffs("f", got, want)
+	if len(diffs) != 1 || !strings.Contains(diffs[0], "+setuid") {
+		t.Errorf("reverse diffs = %v, want the permission change", diffs)
 	}
 }

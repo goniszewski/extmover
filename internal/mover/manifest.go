@@ -111,7 +111,11 @@ var buildManifest = func(root string) (map[string]manifestEntry, error) {
 
 func manifestEntryFor(info fs.FileInfo, path string) (manifestEntry, error) {
 	mode := info.Mode()
-	e := manifestEntry{Mode: mode.Perm()}
+	// Perm() masks to 0777; keep the setuid/setgid/sticky bits as well so
+	// a copy that silently drops them — or an external copy that gains
+	// them mid-operation — is caught by every fidelity, drift, and
+	// deletion-guard comparison instead of comparing equal.
+	e := manifestEntry{Mode: mode.Perm() | mode&(fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky)}
 	switch {
 	case mode.IsRegular():
 		e.Kind = "file"
@@ -204,12 +208,28 @@ func entryDiffs(p string, w, g manifestEntry) []string {
 		}
 	}
 	if w.Mode != g.Mode {
-		diffs = append(diffs, fmt.Sprintf("%s: permission changed %04o -> %04o", displayPath(p), w.Mode, g.Mode))
+		diffs = append(diffs, fmt.Sprintf("%s: permission changed %s -> %s", displayPath(p), formatMode(w.Mode), formatMode(g.Mode)))
 	}
 	if !xattrsEqual(w.XAttrs, g.XAttrs) {
 		diffs = append(diffs, fmt.Sprintf("%s: extended attributes changed", displayPath(p)))
 	}
 	return diffs
+}
+
+// formatMode renders permission bits plus the special bits for diff
+// messages (the raw fs.FileMode octal would be unreadable for setuid etc).
+func formatMode(m fs.FileMode) string {
+	s := fmt.Sprintf("%04o", m.Perm())
+	if m&fs.ModeSetuid != 0 {
+		s += "+setuid"
+	}
+	if m&fs.ModeSetgid != 0 {
+		s += "+setgid"
+	}
+	if m&fs.ModeSticky != 0 {
+		s += "+sticky"
+	}
+	return s
 }
 
 func xattrsEqual(a, b map[string]string) bool {
