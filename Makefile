@@ -50,12 +50,38 @@ build-universal:
 	@echo "Universal binary: $(DIST_DIR)/extmover"
 	@file $(DIST_DIR)/extmover
 
-# Generate SHA-256 checksums for all files in dist/. SHA256SUMS itself is
-# excluded: a self-referential line would fail `shasum -a 256 -c SHA256SUMS`.
+# Generate SHA-256 checksums for every regular file in dist/. SHA256SUMS
+# itself is excluded: a self-referential line would fail
+# `shasum -a 256 -c SHA256SUMS`. Fails closed: a missing dist/, any
+# non-regular entry in dist/ (stale directory, symlink, ...), or an
+# empty dist/ aborts the target with a non-zero exit, and SHA256SUMS is
+# only replaced on success (built in a temp file and mv'd into place),
+# so a failed run never leaves a truncated, valid-looking SHA256SUMS.
+# Filenames are passed to shasum via find -exec (no word-splitting), so
+# names with spaces are checksummed correctly.
 checksums:
 	@echo "Generating SHA-256 checksums..."
-	@cd $(DIST_DIR) && shasum -a 256 $$(ls | grep -v '^SHA256SUMS$$') > SHA256SUMS 2>/dev/null || true
-	@cat $(DIST_DIR)/SHA256SUMS 2>/dev/null || echo "No files in $(DIST_DIR)/ to checksum"
+	@set -e; \
+	cd $(DIST_DIR); \
+	bad=$$(find . -maxdepth 1 -mindepth 1 ! -type f -print); \
+	if [ -n "$$bad" ]; then \
+		echo "checksums: error: non-regular entries in $(DIST_DIR)/; refusing to generate SHA256SUMS:" >&2; \
+		printf '%s\n' "$$bad" >&2; \
+		exit 1; \
+	fi; \
+	tmp=$$(mktemp "$${TMPDIR:-/tmp}/extmover-sha256sums.XXXXXX"); \
+	trap 'rm -f "$$tmp" "$$tmp.stripped"' EXIT; \
+	find . -maxdepth 1 -mindepth 1 -type f ! -name SHA256SUMS -exec shasum -a 256 {} + > "$$tmp"; \
+	if [ ! -s "$$tmp" ]; then \
+		echo "checksums: error: no files in $(DIST_DIR)/ to checksum" >&2; \
+		exit 1; \
+	fi; \
+	sed 's|  \./|  |' "$$tmp" > "$$tmp.stripped"; \
+	mv "$$tmp.stripped" SHA256SUMS; \
+	rm -f "$$tmp"; \
+	trap - EXIT; \
+	echo "Wrote $(DIST_DIR)/SHA256SUMS:"
+	@cat $(DIST_DIR)/SHA256SUMS
 
 # Full release: universal binary + checksums + archive.
 dist: build-universal
