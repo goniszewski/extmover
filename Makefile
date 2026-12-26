@@ -106,20 +106,22 @@ dist: clean-dist build-universal
 # Alias for dist.
 release: dist
 	@echo ""
-	@echo "Next: commit, tag (git tag vX.Y.Z) and push the tag."
-	@echo "The CI release workflow then builds the artifacts, updates"
-	@echo "Formula/extmover.rb with the real SHA-256 via scripts/formula.sh,"
-	@echo "commits it to main, and publishes the GitHub release."
+	@echo "Next: run 'make formula VERSION=vX.Y.Z' to write the real SHA-256"
+	@echo "into Formula/extmover.rb, then commit, tag (git tag vX.Y.Z), push,"
+	@echo "and upload the dist/ artifacts to the GitHub release by hand."
+	@echo "Releases are cut locally — no hosted workflow builds or publishes them."
 
 # Update Formula/extmover.rb from the release tarball in dist/.
 # VERSION must be a clean tag, e.g. `make formula VERSION=v1.2.3`.
-# Local preview / tap testing only: the CI release workflow performs the
-# authoritative update (local and CI builds differ) and commits it to main.
+# Run by the maintainer at release time: this local update is the
+# authoritative one (no hosted workflow writes the formula anymore) —
+# commit the result together with the release.
 formula:
 	@./scripts/formula.sh update $(VERSION) $(DIST_DIR)/extmover-$(VERSION)-darwin-universal.tar.gz
 
 # Guard: fail if the formula contains a placeholder stub or malformed
-# version/sha256 fields. Runs in CI on every push and pull request.
+# version/sha256 fields. Runs in CI on pull requests (the sole hosted
+# job) and locally before pushing.
 formula-check:
 	@./scripts/formula.sh lint
 

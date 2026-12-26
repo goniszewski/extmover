@@ -15,12 +15,13 @@
 # VERSION accepts v1.2.3 or 1.2.3; dirty git-describe strings are rejected.
 # FORMULA defaults to Formula/extmover.rb at the repository root.
 #
-# The CI release workflow runs `update` against the exact tarball it publishes
-# and commits the result to main, so the tap always serves the real SHA-256
-# of the published artifact (local and CI builds differ — Go toolchain and
-# build paths are embedded — so only the CI-built tarball is authoritative).
-# `make formula` runs the same update locally for tap testing (preview only);
-# `make formula-check` runs `lint` in CI on every push and pull request.
+# At release time the maintainer runs `update` locally against the exact
+# tarball being published and commits the result, so the tap always serves
+# the real SHA-256 of the published artifact (builds differ between
+# machines — Go toolchain and build paths are embedded — so the checksum
+# must come from the exact published tarball). No hosted workflow writes
+# the formula. `make formula` runs the same update; `make formula-check`
+# runs `lint` in CI on pull requests and locally before pushing.
 
 set -eu
 
