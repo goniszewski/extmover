@@ -715,8 +715,15 @@ func Restore(opts RestoreOptions) error {
 // instead of refusing on a stale manifest identity. volumeRoot is a seam so
 // tests can exercise the remount path with synthetic fixtures.
 func Repair(e *registry.Entry, currentMountPoint string) error {
-	if _, err := os.Lstat(e.Source + MoveBackupSuffix); !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("pending move recovery at %q; run repair --plan before changing the link", e.Source+MoveBackupSuffix)
+	// Refuse while any operation marker sits at the source: a leftover
+	// marker means a move, restore, or undo is mid-flight or was
+	// interrupted, and relinking now would race it or strand its staging.
+	// (Repair's own .repair-tmp is deliberately not in operationMarkers:
+	// the next repair removes it before relinking.)
+	for _, marker := range operationMarkers(e) {
+		if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("operation marker at %q (move, restore, or undo in flight or interrupted); run repair --plan before changing the link", marker)
+		}
 	}
 	hadSymlink := false
 	fi, err := os.Lstat(e.Source)

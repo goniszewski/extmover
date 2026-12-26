@@ -8,6 +8,7 @@ import (
 
 	"extmover/internal/disks"
 	"extmover/internal/journal"
+	"extmover/internal/mover"
 	"extmover/internal/registry"
 )
 
@@ -558,5 +559,35 @@ func TestRepairPlanShowsRetainedMoveOriginal(t *testing.T) {
 	if len(p.Residue) != 1 || p.Residue[0].Kind != ResidueMoveBackup ||
 		p.Residue[0].Path != marker || p.Residue[0].Bytes != int64(len("retained data")) {
 		t.Fatalf("recovery marker missing from plan: %+v", p.Residue)
+	}
+}
+
+// TestBuildRepairPlanReportsUndoTmpResidue pins that a leftover .undo-tmp
+// marker is reported as residue — previously residue() listed only the
+// move-backup, repair-tmp, and restore-tmp suffixes, so an interrupted
+// undo's staging (partial copy, possibly the parked previous symlink) was
+// invisible to repair --plan.
+func TestBuildRepairPlanReportsUndoTmpResidue(t *testing.T) {
+	root := t.TempDir()
+	mount := filepath.Join(root, "NewDisk")
+	vols := []disks.Volume{{UUID: diskUUID, Name: "NewDisk", MountPoint: mount}}
+
+	ext := filepath.Join(mount, "extmover", "item")
+	mustWrite(t, ext, "payload")
+	src := filepath.Join(root, "item")
+	mustSymlink(t, ext, src)
+	// An interrupted undo's marker: staging copy inside.
+	mustWrite(t, filepath.Join(src+mover.UndoTmpSuffix, "half.txt"), "12345")
+
+	reg := &registry.Registry{Entries: []*registry.Entry{
+		{ID: "E-u", Source: src, ExternalPath: ext, DiskUUID: diskUUID},
+	}}
+	plan := BuildRepairPlan(reg, vols, nil)
+	if len(plan) != 1 {
+		t.Fatalf("plan has %d entries, want 1", len(plan))
+	}
+	res := plan[0].Residue
+	if len(res) != 1 || res[0].Kind != ResidueUndoTmp || res[0].Path != src+mover.UndoTmpSuffix || res[0].Bytes != 5 {
+		t.Fatalf("undo-tmp residue = %+v, want the partial copy at 5 bytes", res)
 	}
 }

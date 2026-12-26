@@ -69,6 +69,7 @@ const (
 	ResidueMoveBackup        = "move-backup"         // interrupted move or deferred reclaim
 	ResidueRepairTmp         = "repair-tmp"          // leftover <source>.repair-tmp
 	ResidueRestoreTmp        = "restore-tmp"         // leftover <source>.restore-tmp
+	ResidueUndoTmp           = "undo-tmp"            // leftover <source>.undo-tmp
 	ResidueStaleRegistryLink = "registry-stale-link" // interrupted-repair crash window
 )
 
@@ -317,6 +318,8 @@ func residue(e *registry.Entry, m Entry) []RepairResidue {
 			"left by an interrupted repair; the next repair removes it before relinking"},
 		{ResidueRestoreTmp, mover.RestoreTmpSuffix,
 			"staging directory left by an interrupted restore; the partial copy and possibly the parked previous symlink are inside — inspect before removing anything"},
+		{ResidueUndoTmp, mover.UndoTmpSuffix,
+			"staging directory left by an interrupted undo; the partial copy and possibly the parked previous symlink are inside — inspect before removing anything"},
 	} {
 		path := e.Source + tmp.suffix
 		if _, err := os.Lstat(path); err != nil {

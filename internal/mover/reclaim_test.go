@@ -110,7 +110,7 @@ func TestMoveRetainsOriginalOnLateDestinationDrift(t *testing.T) {
 	if err := Restore(RestoreOptions{Entry: e}); err == nil || !strings.Contains(err.Error(), "pending move recovery") {
 		t.Fatalf("restore ignored pending original: %v", err)
 	}
-	if err := Repair(e, ""); err == nil || !strings.Contains(err.Error(), "pending move recovery") {
+	if err := Repair(e, ""); err == nil || !strings.Contains(err.Error(), "operation marker at") {
 		t.Fatalf("repair ignored pending original: %v", err)
 	}
 }

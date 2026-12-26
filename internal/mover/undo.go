@@ -12,12 +12,12 @@ import (
 	"extmover/internal/registry"
 )
 
-// undoTempSuffix marks the operation marker an undo reserves beside the
+// UndoTmpSuffix marks the operation marker an undo reserves beside the
 // original location (an exclusive Mkdir directory holding the unique
 // staging copy and, during the swap, the parked previous symlink). Its
 // presence is treated as an operation-in-progress marker the same way
 // .restore-tmp and .pre-symlink-backup are.
-const undoTempSuffix = ".undo-tmp"
+const UndoTmpSuffix = ".undo-tmp"
 
 // UndoPlan is the result of checking a prospective undo without performing
 // it. Source and Destination are the move's own roles reversed: the undo
@@ -59,8 +59,8 @@ var seamCommit = registry.Mutate
 func operationMarkers(e *registry.Entry) []string {
 	return []string{
 		e.Source + MoveBackupSuffix,
-		e.Source + ".restore-tmp",
-		e.Source + undoTempSuffix,
+		e.Source + RestoreTmpSuffix,
+		e.Source + UndoTmpSuffix,
 	}
 }
 
@@ -308,7 +308,7 @@ func Undo(opts UndoOptions) error {
 	// with an exclusive Mkdir (a pre-existing marker — another operation in
 	// flight or crashed — refuses and is never cleaned up by the refusal),
 	// then scanned for foreign markers, which closes the reserve/scan race.
-	marker := e.Source + undoTempSuffix
+	marker := e.Source + UndoTmpSuffix
 	if err := os.Mkdir(marker, 0o700); err != nil {
 		return fmt.Errorf("undo refused: operation marker at %q already exists — another operation may be in progress or crashed; inspect it before undoing: %w", marker, err)
 	}

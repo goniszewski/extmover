@@ -182,7 +182,7 @@ func TestUndoConcurrentMutualExclusion(t *testing.T) {
 		}
 	}
 
-	if _, lerr := os.Lstat(src + undoTempSuffix); lerr != nil {
+	if _, lerr := os.Lstat(src + UndoTmpSuffix); lerr != nil {
 		t.Fatalf("first operation's marker disturbed by the refused undo: %v", lerr)
 	}
 	if got := linkTarget(t, src); got != dst {
@@ -199,7 +199,7 @@ func TestUndoConcurrentMutualExclusion(t *testing.T) {
 	}
 	assertFileContent(t, src, "important payload\n")
 	requireNotExist(t, dst, "external copy")
-	requireNotExist(t, src+undoTempSuffix, "undo marker")
+	requireNotExist(t, src+UndoTmpSuffix, "undo marker")
 }
 
 // TestRestoreRefusesExternalEditDuringCopy is the P0 regression test for
@@ -302,7 +302,7 @@ func TestUndoRefusesExternalEditDuringCopy(t *testing.T) {
 	if string(regBefore) != string(regAfter) {
 		t.Error("registry changed despite the mid-copy-edit refusal")
 	}
-	requireNotExist(t, fx.root+undoTempSuffix, "undo marker")
+	requireNotExist(t, fx.root+UndoTmpSuffix, "undo marker")
 }
 
 // TestUndoRefusesVolumeRootExternalPath mirrors Restore's mount-point
@@ -347,7 +347,7 @@ func TestUndoRefusesVolumeRootExternalPath(t *testing.T) {
 	if got := linkTarget(t, link); got != volMount {
 		t.Fatalf("source symlink changed: %q", got)
 	}
-	requireNotExist(t, link+undoTempSuffix, "undo marker")
+	requireNotExist(t, link+UndoTmpSuffix, "undo marker")
 }
 
 // TestRepairRefusesVolumeRootRelinkTarget pins the same guard for Repair:
@@ -469,7 +469,7 @@ func TestUndoRollsBackSwapOnPersistFailure(t *testing.T) {
 	if string(regBefore) != string(regAfter) {
 		t.Error("registry changed despite the failed persist")
 	}
-	requireNotExist(t, fx.root+undoTempSuffix, "undo marker")
+	requireNotExist(t, fx.root+UndoTmpSuffix, "undo marker")
 }
 
 // TestUndoPostCommitExternalChangeKeepsCopy pins the post-commit guard: a
@@ -537,7 +537,7 @@ func TestUndoPostCommitExternalChangeKeepsCopy(t *testing.T) {
 		t.Fatal("source still a symlink after the committed undo")
 	}
 	assertFileContent(t, filepath.Join(fx.root, "doc.txt"), fx.payload)
-	requireNotExist(t, fx.root+undoTempSuffix, "undo marker")
+	requireNotExist(t, fx.root+UndoTmpSuffix, "undo marker")
 }
 
 // TestRestorePostSwapExternalChangeKeepsCopy pins the post-swap guard (the
@@ -609,4 +609,48 @@ func TestRestorePostSwapExternalChangeKeepsCopy(t *testing.T) {
 	}
 	assertFileContent(t, filepath.Join(fx.root, "doc.txt"), fx.payload)
 	requireNotExist(t, fx.root+RestoreTmpSuffix, "restore marker")
+}
+
+// TestRepairRefusesOperationMarkers pins that Repair refuses while any
+// operation marker sits at the source — previously it guarded only the
+// move-backup suffix, so a leftover .restore-tmp or .undo-tmp (an
+// interrupted restore/undo holding a partial copy and possibly the parked
+// previous symlink) did not stop a relink. The refusal must leave the
+// link, the marker, and its contents byte-identical.
+func TestRepairRefusesOperationMarkers(t *testing.T) {
+	for _, suffix := range []string{RestoreTmpSuffix, UndoTmpSuffix} {
+		t.Run(suffix, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			root := t.TempDir()
+			ext := filepath.Join(root, "Volumes", "Ext", "item")
+			writeFile(t, filepath.Join(ext, "doc.txt"), testPayload)
+
+			link := filepath.Join(root, "home", "item")
+			if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			vanished := filepath.Join(root, "vanished")
+			mustSymlink(t, vanished, link)
+
+			// The interrupted operation's marker with a partial copy inside.
+			marker := link + suffix
+			writeFile(t, filepath.Join(marker, "half.txt"), "partial")
+
+			e := &registry.Entry{Source: link, ExternalPath: ext}
+			err := Repair(e, "")
+			if err == nil {
+				t.Fatal("repair must refuse while an operation marker sits at the source")
+			}
+			if !strings.Contains(err.Error(), "operation marker at") {
+				t.Fatalf("refusal %q does not name the marker guard", err)
+			}
+			// Everything untouched: link target, marker contents, external copy.
+			if got := linkTarget(t, link); got != vanished {
+				t.Fatalf("source symlink changed by the refused repair: %q", got)
+			}
+			assertFileContent(t, filepath.Join(marker, "half.txt"), "partial")
+			assertFileContent(t, filepath.Join(ext, "doc.txt"), testPayload)
+			requireNotExist(t, link+RepairTmpSuffix, "repair tmp")
+		})
+	}
 }
