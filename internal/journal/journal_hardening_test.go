@@ -100,3 +100,34 @@ func TestAppendAcceptsNormalLayout(t *testing.T) {
 		t.Fatalf("loadPath = %v, %v; want 2 records", got, err)
 	}
 }
+
+// TestAppendRefusesSymlinkedLockSidecar pins the substitution refusal at
+// the lock sidecar: a pre-planted symlinked journal.jsonl.lock must not
+// redirect the flock onto an arbitrary file. Previously the sidecar was
+// opened without O_NOFOLLOW, so the lock landed on the symlink target.
+func TestAppendRefusesSymlinkedLockSidecar(t *testing.T) {
+	root := t.TempDir()
+	victim := filepath.Join(root, "victim")
+	if err := os.WriteFile(victim, []byte("sentinel\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(root, "journal.jsonl")
+	if err := os.Symlink(victim, journal+".lock"); err != nil {
+		t.Fatal(err)
+	}
+
+	err := appendRec(journal, testRecord(Move, "/Users/demo/a"))
+	if !errors.Is(err, registry.ErrPathSubstituted) {
+		t.Fatalf("error = %v, want registry.ErrPathSubstituted", err)
+	}
+	if b, err := os.ReadFile(victim); err != nil || string(b) != "sentinel\n" {
+		t.Fatalf("lock target modified despite refusal: %q %v", b, err)
+	}
+	// The journal itself must not have been written either.
+	if _, err := os.Lstat(journal); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("journal written despite the lock refusal: %v", err)
+	}
+	if target, err := os.Readlink(journal + ".lock"); err != nil || target != victim {
+		t.Fatalf("planted lock symlink replaced despite refusal: %q %v", target, err)
+	}
+}

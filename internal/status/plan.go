@@ -31,6 +31,7 @@ package status
 // build has no forget verb.
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -323,6 +324,15 @@ func residue(e *registry.Entry, m Entry) []RepairResidue {
 	} {
 		path := e.Source + tmp.suffix
 		if _, err := os.Lstat(path); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				// Unreadable residue must not become invisible: report
+				// it with the error instead of silently skipping it.
+				out = append(out, RepairResidue{
+					Kind: tmp.kind,
+					Path: path,
+					Note: "present but unreadable: " + err.Error(),
+				})
+			}
 			continue
 		}
 		out = append(out, RepairResidue{

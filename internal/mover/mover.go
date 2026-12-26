@@ -189,7 +189,7 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 	for _, suffix := range []string{RestoreTmpSuffix, UndoTmpSuffix} {
 		foreign := src + suffix
 		if _, err := os.Lstat(foreign); err == nil {
-			return nil, fmt.Errorf("operation marker at %q appeared while reserving the move (restore or undo in flight or interrupted); inspect it with repair --plan before moving", foreign)
+			return nil, fmt.Errorf("operation marker at %q appeared while reserving the move (restore or undo in flight or interrupted); inspect and remove it manually before moving — repair --plan only sees registered entries", foreign)
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("inspect operation markers at %q: %w", foreign, err)
 		}
@@ -435,7 +435,7 @@ func lapseRecheck(src, dst string) []PlanCheck {
 		marker := src + suffix
 		if _, err := os.Lstat(marker); err == nil {
 			checks = append(checks, PlanCheck{Name: "no_operation_marker", OK: false,
-				Detail: "operation marker present at " + marker + " (move, restore, or undo in flight or interrupted); inspect it with repair --plan before moving"})
+				Detail: "operation marker present at " + marker + " (move, restore, or undo in flight or interrupted); inspect and remove it manually before moving — repair --plan only sees registered entries, and a move source is unregistered by definition"})
 		} else if !errors.Is(err, os.ErrNotExist) {
 			checks = append(checks, PlanCheck{Name: "no_operation_marker", OK: false,
 				Detail: "cannot inspect for operation markers at " + marker + ": " + err.Error()})
@@ -827,8 +827,11 @@ func Restore(opts RestoreOptions) error {
 // manifest before relinking — refusing on mismatch rather than pointing the
 // managed link at unverified bytes — and re-anchors the stored manifest to
 // the new path afterwards, so later verify, restore, and undo keep working
-// instead of refusing on a stale manifest identity. volumeRoot is a seam so
-// tests can exercise the remount path with synthetic fixtures.
+// instead of refusing on a stale manifest identity. Entries without a
+// stored manifest have no baseline to verify against; the relink proceeds
+// with a loud stderr warning (mirroring storedManifestGate's warning for
+// restore/undo) rather than silently. volumeRoot is a seam so tests can
+// exercise the remount path with synthetic fixtures.
 func Repair(e *registry.Entry, currentMountPoint string) error {
 	// Refuse while any operation marker sits at the source: a leftover
 	// marker means a move, restore, or undo is mid-flight or was
@@ -894,6 +897,12 @@ func Repair(e *registry.Entry, currentMountPoint string) error {
 		if err != nil {
 			return err
 		}
+		if remountStored == nil {
+			// No baseline to verify against: say so loudly instead of
+			// silently relinking to unverified bytes (restore/undo warn
+			// via storedManifestGate for the same condition).
+			fmt.Fprintf(os.Stderr, "warning: entry %s has no stored manifest; relinking to the remounted path %s without content verification — inspect the copy, then run verify --baseline\n", e.ID, desired)
+		}
 	}
 
 	if hadSymlink {
@@ -926,8 +935,15 @@ func Repair(e *registry.Entry, currentMountPoint string) error {
 			os.Remove(tmp)
 			return fmt.Errorf("replace symlink: %w", err)
 		}
-	} else if err := os.Symlink(desired, e.Source); err != nil {
-		return fmt.Errorf("create repaired symlink: %w", err)
+	} else {
+		// Missing source: drop a stale repair marker first, matching the
+		// hadSymlink branch, so an interrupted previous repair does not
+		// block this one (os.Remove only unlinks files/symlinks; a
+		// foreign directory makes the Symlink below fail closed).
+		_ = os.Remove(e.Source + RepairTmpSuffix)
+		if err := os.Symlink(desired, e.Source); err != nil {
+			return fmt.Errorf("create repaired symlink: %w", err)
+		}
 	}
 
 	if desired != e.ExternalPath {

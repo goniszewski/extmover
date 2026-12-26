@@ -214,3 +214,54 @@ func TestRepairRemountHashesTreeOnce(t *testing.T) {
 		t.Errorf("link target = %q, want %q", got, entry.ExternalPath)
 	}
 }
+
+// TestRepairRemountWithoutManifestWarns pins the loud warning for a
+// remount relink with no stored manifest — previously the relink to
+// unverified bytes happened silently, contradicting Repair's own doc
+// comment (restore/undo warn via storedManifestGate for the same
+// condition).
+func TestRepairRemountWithoutManifestWarns(t *testing.T) {
+	fx, entry, _, newMount, _ := remountFixture(t)
+	if err := os.Remove(ManifestPath(entry.ID)); err != nil {
+		t.Fatal(err)
+	}
+	stderr := captureStderr(t, func() {
+		if err := Repair(entry, newMount); err != nil {
+			t.Fatalf("Repair: %v", err)
+		}
+	})
+	if !strings.Contains(stderr, "no stored manifest") {
+		t.Fatalf("stderr %q does not warn about the missing baseline", stderr)
+	}
+	if got := linkTarget(t, fx.root); got != entry.ExternalPath {
+		t.Errorf("link target = %q, want %q", got, entry.ExternalPath)
+	}
+}
+
+// TestRepairMissingSourceRemovesStaleRepairTmp pins that a repair onto a
+// missing source drops a stale .repair-tmp first, matching the
+// hadSymlink branch — previously only that branch removed it, so an
+// interrupted previous repair could block this one (and the residue note
+// claimed otherwise).
+func TestRepairMissingSourceRemovesStaleRepairTmp(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	ext := filepath.Join(root, "vol", "item")
+	writeFile(t, filepath.Join(ext, "doc.txt"), testPayload)
+
+	src := filepath.Join(root, "home", "item") // missing: never created
+	if err := os.MkdirAll(filepath.Dir(src), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A stale repair marker from an interrupted previous repair.
+	mustSymlink(t, ext, src+RepairTmpSuffix)
+
+	e := &registry.Entry{Source: src, ExternalPath: ext}
+	if err := Repair(e, ""); err != nil {
+		t.Fatalf("Repair: %v", err)
+	}
+	if got := linkTarget(t, src); got != ext {
+		t.Errorf("link target = %q, want %q", got, ext)
+	}
+	requireNotExist(t, src+RepairTmpSuffix, "stale repair marker")
+}

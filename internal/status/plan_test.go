@@ -3,6 +3,7 @@ package status
 import (
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -589,5 +590,45 @@ func TestBuildRepairPlanReportsUndoTmpResidue(t *testing.T) {
 	res := plan[0].Residue
 	if len(res) != 1 || res[0].Kind != ResidueUndoTmp || res[0].Path != src+mover.UndoTmpSuffix || res[0].Bytes != 5 {
 		t.Fatalf("undo-tmp residue = %+v, want the partial copy at 5 bytes", res)
+	}
+}
+
+// TestBuildRepairPlanReportsUnreadableResidue pins that residue whose
+// Lstat fails for a reason other than not-exist is REPORTED (with the
+// error) instead of silently skipped — previously an unreadable marker
+// became invisible to repair --plan. The fixture uses a regular file as
+// a path prefix component, which makes Lstat fail with ENOTDIR.
+func TestBuildRepairPlanReportsUnreadableResidue(t *testing.T) {
+	root := t.TempDir()
+	mount := filepath.Join(root, "NewDisk")
+	vols := []disks.Volume{{UUID: diskUUID, Name: "NewDisk", MountPoint: mount}}
+
+	ext := filepath.Join(mount, "extmover", "item")
+	mustWrite(t, ext, "payload")
+	// A regular file where a directory should be: any Lstat below it
+	// fails with ENOTDIR, not ErrNotExist.
+	blocker := filepath.Join(root, "blocker")
+	mustWrite(t, blocker, "i am a file")
+	src := filepath.Join(blocker, "item")
+
+	reg := &registry.Registry{Entries: []*registry.Entry{
+		{ID: "E-u", Source: src, ExternalPath: ext, DiskUUID: diskUUID},
+	}}
+	plan := BuildRepairPlan(reg, vols, nil)
+	if len(plan) != 1 {
+		t.Fatalf("plan has %d entries, want 1", len(plan))
+	}
+	res := plan[0].Residue
+	if len(res) == 0 {
+		t.Fatal("unreadable residue was silently skipped")
+	}
+	found := false
+	for _, r := range res {
+		if strings.Contains(r.Note, "unreadable") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("residue %+v does not report the unreadable marker", res)
 	}
 }

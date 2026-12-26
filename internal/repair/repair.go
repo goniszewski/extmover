@@ -56,10 +56,13 @@ func Apply(source string, vols []disks.Volume) (*registry.Entry, error) {
 	}
 	// A pending-move record for this source suppresses relinking even when
 	// the local marker directory is gone: the record, not the marker, is
-	// the authority on an interrupted move. Inspection warnings fail closed:
-	// an unreadable pending-moves directory or a corrupt record means the
-	// authority cannot be consulted, so the relink refuses rather than
-	// proceeding on a possibly-incomplete picture.
+	// the authority on an interrupted move. Inspection warnings fail closed
+	// GLOBALLY, deliberately: a corrupt record's source is unknowable, so
+	// scoping the refusal to one source would mean trusting that the
+	// unreadable record does not belong to the source being repaired —
+	// exactly what cannot be verified. An unreadable pending-moves
+	// directory or a corrupt record means the authority cannot be
+	// consulted, so every relink refuses until a human resolves it.
 	pending, warnings := mover.InspectPendingMoves(vols)
 	if len(warnings) > 0 {
 		return nil, fmt.Errorf("repair refused: cannot inspect pending-move records (%s); resolve them with repair --plan before changing any link", strings.Join(warnings, "; "))
