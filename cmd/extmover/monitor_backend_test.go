@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"extmover/internal/monitor"
 )
@@ -32,7 +33,9 @@ func TestMonitorFSEventsBackendRefusedWhenUnavailable(t *testing.T) {
 		},
 	)
 	var out bytes.Buffer
-	if code := runMonitor(&out, []string{"--backend", "fsevents"}); code != 1 {
+	// --watch is required to reach backend construction at all: a one-shot
+	// scan refuses watch-only flags before constructing anything.
+	if code := runMonitor(&out, []string{"--watch", "--backend", "fsevents"}); code != 1 {
 		t.Fatalf("exit code = %d, want 1 when FSEvents is unavailable", code)
 	}
 }
@@ -45,11 +48,27 @@ func TestMonitorExplicitPollingBackend(t *testing.T) {
 			return nil, monitor.BackendPolling
 		},
 	)
-	var out bytes.Buffer
-	// No registry in the test environment: ScanOnce fails, but the backend
-	// selection itself must succeed and reach the scan.
-	code := runMonitor(&out, []string{"--backend", "polling"})
-	if code != 0 && code != 1 {
-		t.Fatalf("unexpected exit code %d", code)
+	m, backend, err := newMonitorForBackend("polling", time.Second)
+	if err != nil {
+		t.Fatalf("newMonitorForBackend: %v", err)
+	}
+	if m == nil || backend != monitor.BackendPolling {
+		t.Fatalf("backend = %v, want polling", backend)
+	}
+}
+
+func TestMonitorOneShotRefusesWatchOnlyFlags(t *testing.T) {
+	// No silent no-ops: --backend and --interval only affect continuous
+	// watching, so a one-shot scan must refuse them instead of accepting
+	// and ignoring them.
+	for _, args := range [][]string{
+		{"--backend", "polling"},
+		{"--interval", "5s"},
+		{"--backend", "auto", "--interval", "5s"},
+	} {
+		var out bytes.Buffer
+		if code := runMonitor(&out, args); code != 1 {
+			t.Errorf("runMonitor(%v) exit = %d, want 1", args, code)
+		}
 	}
 }

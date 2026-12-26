@@ -2059,6 +2059,16 @@ func runPresets(w io.Writer, args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: extmover presets [--json] [--detected] [--sizes] [--progress-json]")
 		return 1
 	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "usage: extmover presets [--json] [--detected] [--sizes] [--progress-json]")
+		return 1
+	}
+	// No silent no-ops: --progress-json only means something while
+	// measuring, which only --sizes starts.
+	if *progressJSON && !*sizes {
+		fmt.Fprintln(os.Stderr, "error: --progress-json requires --sizes (there is no measurement to report progress for)")
+		return 1
+	}
 
 	all := presets.All()
 	detected := presets.Detect()
@@ -2335,6 +2345,29 @@ func runVersion(w io.Writer, args []string) {
 // watches continuously until interrupted — via FSEvents when available
 // (--backend auto, the default), or via polling. All output is read-only;
 // the monitor never modifies files or the registry.
+// newMonitorForBackend validates the --backend value and constructs the
+// monitor with the matching constructor. The returned backend is the one
+// actually running (auto resolves FSEvents availability at construction).
+// Extracted so the selection logic is unit-testable without entering the
+// blocking watch loop.
+func newMonitorForBackend(backendFlag string, interval time.Duration) (*monitor.Monitor, monitor.Backend, error) {
+	switch backendFlag {
+	case "auto":
+		m, backend := monitorNewAuto(monitor.WithInterval(interval))
+		return m, backend, nil
+	case "polling":
+		return monitorNew(monitor.WithInterval(interval)), monitor.BackendPolling, nil
+	case "fsevents":
+		m, backend := monitorNewAuto(monitor.WithInterval(interval))
+		if backend != monitor.BackendFSEvents {
+			return nil, "", fmt.Errorf("FSEvents backend is not available on this platform (needs macOS and a cgo-enabled build)")
+		}
+		return m, backend, nil
+	default:
+		return nil, "", fmt.Errorf("unknown backend %q: expected auto, polling, or fsevents", backendFlag)
+	}
+}
+
 func runMonitor(w io.Writer, args []string) int {
 	fs := flag.NewFlagSet("monitor", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -2347,23 +2380,37 @@ func runMonitor(w io.Writer, args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: extmover monitor [--json] [--watch] [--interval <dur>] [--backend auto|polling|fsevents] [--auto-resolve]")
 		return 1
 	}
-
-	var m *monitor.Monitor
-	var backend monitor.Backend
+	if fs.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "usage: extmover monitor [--json] [--watch] [--interval <dur>] [--backend auto|polling|fsevents] [--auto-resolve]")
+		return 1
+	}
+	// Validate the backend name first so a typo gets the precise error
+	// rather than the watch-only refusal below.
 	switch *backendFlag {
-	case "auto":
-		m, backend = monitorNewAuto(monitor.WithInterval(*interval))
-	case "polling":
-		m = monitorNew(monitor.WithInterval(*interval))
-		backend = monitor.BackendPolling
-	case "fsevents":
-		m, backend = monitorNewAuto(monitor.WithInterval(*interval))
-		if backend != monitor.BackendFSEvents {
-			fmt.Fprintln(os.Stderr, "error: FSEvents backend is not available on this platform (needs macOS and a cgo-enabled build)")
-			return 1
-		}
+	case "auto", "polling", "fsevents":
 	default:
 		fmt.Fprintf(os.Stderr, "unknown backend %q: expected auto, polling, or fsevents\n", *backendFlag)
+		return 1
+	}
+	// No silent no-ops: the watch backend and polling interval only affect
+	// continuous watching, so refuse them for a one-shot scan instead of
+	// accepting and ignoring them.
+	if !*watch {
+		var watchOnly []string
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "interval" || f.Name == "backend" {
+				watchOnly = append(watchOnly, "--"+f.Name)
+			}
+		})
+		if len(watchOnly) > 0 {
+			fmt.Fprintf(os.Stderr, "error: %s requires --watch (a one-shot scan does not use a watch backend)\n", strings.Join(watchOnly, " and "))
+			return 1
+		}
+	}
+
+	m, _, err := newMonitorForBackend(*backendFlag, *interval)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
 	}
 
@@ -2385,11 +2432,13 @@ func runMonitor(w io.Writer, args []string) int {
 
 	ch := m.Start(ctx)
 	// Start resolves a runtime fallback to polling synchronously, so the
-	// backend reported here is the one actually running.
-	fmt.Fprintf(w, "Monitoring registered entries (backend: %s). Press Ctrl-C to stop.\n", m.Backend())
+	// backend reported here is the one actually running. Human-oriented
+	// lines go to stderr in JSON mode so stdout stays a clean sequence of
+	// contract envelopes (same rule as noticeW).
+	fmt.Fprintf(noticeW(w, *asJSON), "Monitoring registered entries (backend: %s). Press Ctrl-C to stop.\n", m.Backend())
 	for conflicts := range ch {
 		if len(conflicts) > 0 {
-			fmt.Fprintf(w, "\n--- %s ---\n", time.Now().Format("15:04:05"))
+			fmt.Fprintf(noticeW(w, *asJSON), "\n--- %s ---\n", time.Now().Format("15:04:05"))
 			if *autoResolve {
 				conflicts = resolveSimpleConflicts(w, conflicts, *asJSON)
 			}
@@ -2952,7 +3001,31 @@ func cmdDoctor(args []string) {
 // runDoctor classifies every entry with the shared status read model and
 // exits 1 when any entry is not ok (offline counts as needing attention:
 // the external copy cannot be verified until its disk mounts).
+// doctorPayload is the `doctor --json` envelope body: the same shared
+// read model the text table prints, plus the outcome of the size
+// re-measurement pass.
+type doctorPayload struct {
+	Entries         []status.Entry `json:"entries"`
+	Problems        int            `json:"problems"`
+	UpdatedSizes    int            `json:"updated_sizes"`
+	SizeUpdateError string         `json:"size_update_error,omitempty"`
+}
+
 func runDoctor(w io.Writer, args []string) int {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	asJSON := fs.Bool("json", false, "output JSON")
+	flagArgs, positionals, err := splitInterspersed(args, map[string]bool{"json": false})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		fmt.Fprintln(os.Stderr, "usage: extmover doctor [--json]")
+		return 1
+	}
+	if err := fs.Parse(flagArgs); err != nil || len(positionals) != 0 {
+		fmt.Fprintln(os.Stderr, "usage: extmover doctor [--json]")
+		return 1
+	}
+
 	reg, err := registry.Load()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -2960,16 +3033,20 @@ func runDoctor(w io.Writer, args []string) int {
 	}
 	vols, _ := listExternal()
 	entries, _ := status.EvaluateAll(reg, vols)
-	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "STATUS\tSOURCE\tEXTERNAL")
 	problems := 0
 	for _, e := range entries {
 		if e.Status != status.StatusOK {
 			problems++
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", cliRecoveryLabel(cliStatusLabel(e.Status), e.MoveRecovery), e.Source, e.ExternalPath)
 	}
-	tw.Flush()
+	if !*asJSON {
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "STATUS\tSOURCE\tEXTERNAL")
+		for _, e := range entries {
+			fmt.Fprintf(tw, "%s\t%s\t%s\n", cliRecoveryLabel(cliStatusLabel(e.Status), e.MoveRecovery), e.Source, e.ExternalPath)
+		}
+		tw.Flush()
+	}
 
 	// Backlog 004: re-measure external copies and update stale size_bytes.
 	// Only entries whose external path is reachable can be measured; offline
@@ -2977,7 +3054,7 @@ func runDoctor(w io.Writer, args []string) int {
 	// update so normal filesystem noise (block allocation, metadata) does
 	// not cause spurious writes.
 	updated := 0
-	_, _ = registry.Mutate(func(r *registry.Registry) error {
+	_, sizeErr := registry.Mutate(func(r *registry.Registry) error {
 		for _, se := range entries {
 			if se.Status != status.StatusOK {
 				continue
@@ -3006,7 +3083,21 @@ func runDoctor(w io.Writer, args []string) int {
 		}
 		return nil
 	})
-	if updated > 0 {
+	if sizeErr != nil {
+		// The read model above is still valid; only the size refresh
+		// failed. Report it loudly instead of swallowing it.
+		fmt.Fprintf(os.Stderr, "doctor: warning: could not update size_bytes: %v\n", sizeErr)
+	}
+	if *asJSON {
+		payload := doctorPayload{Entries: entries, Problems: problems, UpdatedSizes: updated}
+		if sizeErr != nil {
+			payload.SizeUpdateError = sizeErr.Error()
+		}
+		if err := contract.Write(w, "doctor", payload); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
+		}
+	} else if updated > 0 {
 		fmt.Fprintf(w, "doctor: updated size_bytes for %d entries.\n", updated)
 	}
 
@@ -3199,7 +3290,8 @@ Usage:
                               scan for symlink conflicts (replaced,
                               retargeted, missing); --watch detects changes
                               via FSEvents when available (auto), else polls
-  extmover doctor             verify all entries
+  extmover doctor [--json]    verify all entries (and re-measure stale
+                              recorded sizes)
   extmover version [--json]   show build and JSON contract version
   extmover service install|uninstall  manage Finder Quick Action
 `
