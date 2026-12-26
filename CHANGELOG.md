@@ -67,6 +67,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [ADR-0015](docs/adr/0015-automated-formula-updates.md).
 
 ### Fixed
+- Cancellation attribution is now exact: `move`, `restore`, `undo`, and
+  `profile apply` report an interruption (exit 130) only when the operation
+  actually failed *because* of the SIGINT — a real error that merely
+  coincides with a Ctrl-C is reported as the real error, and a profile
+  apply whose moves all completed anyway exits 0 with an honest stderr
+  note instead of claiming an interruption.
 - The TUI restore now delegates the entry untrack to the engine's atomic
   transaction (`RestoreOptions.Untrack`) instead of removing the entry
   itself after the restore completed — previously a crash between the

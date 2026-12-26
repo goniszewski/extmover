@@ -432,7 +432,7 @@ func runMove(w io.Writer, args []string) int {
 		},
 	})
 	if err != nil {
-		if ctx.Err() != nil {
+		if errors.Is(err, context.Canceled) {
 			return interrupted(w, "move", mf.asJSON, err)
 		}
 		return moveError(w, &mf, err)
@@ -738,7 +738,7 @@ func runUndo(w io.Writer, args []string) int {
 			}
 		},
 	}); err != nil {
-		if ctx.Err() != nil {
+		if errors.Is(err, context.Canceled) {
 			return interrupted(w, "undo", uf.asJSON, err)
 		}
 		return undoError(w, &uf, e, err)
@@ -1656,7 +1656,7 @@ func runRestore(w io.Writer, args []string) int {
 			}
 		},
 	}); err != nil {
-		if ctx.Err() != nil {
+		if errors.Is(err, context.Canceled) {
 			return interrupted(w, "restore", rf.asJSON, err)
 		}
 		if rf.asJSON {
@@ -2882,8 +2882,16 @@ func runProfileApply(w io.Writer, args []string) int {
 
 	ctx, stop := interruptContext()
 	defer stop()
+	// Track how many failures were caused by the SIGINT itself, so a
+	// coincident real failure is never misreported as an interruption
+	// (and vice versa). applyResolved runs entries concurrently.
+	var cancelMu sync.Mutex
+	cancelFailures := 0
 	results, failures := applyResolved(resolved, *parallel, func(r profiles.ResolvedEntry) error {
 		if ctx.Err() != nil {
+			cancelMu.Lock()
+			cancelFailures++
+			cancelMu.Unlock()
 			return ctx.Err()
 		}
 		_, err := moverMove(mover.MoveOptions{
@@ -2893,9 +2901,20 @@ func runProfileApply(w io.Writer, args []string) int {
 			DiskUUID:    r.VolumeUUID,
 			DiskName:    r.VolumeName,
 		})
+		if errors.Is(err, context.Canceled) {
+			cancelMu.Lock()
+			cancelFailures++
+			cancelMu.Unlock()
+		}
 		return err
 	})
-	if ctx.Err() != nil {
+
+	// When every failure was the SIGINT itself, report the interruption
+	// with the conventional exit code instead of a results payload (the
+	// interrupted envelope carries the error member machine consumers
+	// expect). Mixed real+cancel failures and success-despite-cancel are
+	// reported honestly below.
+	if failures > 0 && cancelFailures == failures && ctx.Err() != nil {
 		return interrupted(w, "profile apply", *asJSON, ctx.Err())
 	}
 
@@ -2920,7 +2939,16 @@ func runProfileApply(w io.Writer, args []string) int {
 		fmt.Fprintf(w, "\n%d/%d moves succeeded.\n", len(results)-failures, len(results))
 	}
 	if failures > 0 {
+		if cancelFailures > 0 {
+			fmt.Fprintf(os.Stderr, "profile apply: %d entries were skipped because of the SIGINT; the failures above are real errors\n", cancelFailures)
+		}
 		return 1
+	}
+	if ctx.Err() != nil {
+		// Every move completed despite the SIGINT (it arrived after the
+		// last one finished) — say so honestly instead of claiming an
+		// interruption that lost no work.
+		fmt.Fprintln(os.Stderr, "profile apply: SIGINT received, but every move had already completed — nothing was left half-done")
 	}
 	return 0
 }

@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -170,5 +173,254 @@ func TestInterruptedEnvelopeJSON(t *testing.T) {
 	out := buf.String()
 	if !strings.Contains(out, `"error"`) || !strings.Contains(out, "interrupted") {
 		t.Errorf("envelope missing the interruption error:\n%s", out)
+	}
+}
+
+// TestRunMoveCoincidentFailureNotMisreportedAsInterrupted pins the
+// attribution rule: when the operation fails for a REAL reason while the
+// context happens to be cancelled (the user pressed Ctrl-C at some point),
+// the command must report the real error — not claim an interruption.
+// Previously the handler checked ctx.Err() != nil, so any coincident
+// cancellation rewrote a genuine failure into "interrupted"/exit 130.
+func TestRunMoveCoincidentFailureNotMisreportedAsInterrupted(t *testing.T) {
+	inTempHome(t)
+	root := t.TempDir()
+	src, volMount, _ := moveFixture(t, root)
+	pinVolumes(t, []disks.Volume{{UUID: "V-1", Name: "TestDisk", MountPoint: volMount}})
+
+	entered := make(chan struct{})
+	pinMoverSeams(t, func(opts mover.MoveOptions) (*registry.Entry, error) {
+		close(entered)
+		<-opts.Context.Done()
+		// A real failure that happens to coincide with the cancellation.
+		return nil, fmt.Errorf("permission denied: real failure")
+	}, nil, nil)
+
+	code := make(chan int, 1)
+	go func() {
+		var buf bytes.Buffer
+		code <- runMove(&buf, []string{src, "--to", "TestDisk"})
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("moverMove stub was never entered")
+	}
+	proc, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Signal(os.Interrupt); err != nil {
+		t.Fatalf("send SIGINT: %v", err)
+	}
+
+	select {
+	case c := <-code:
+		if c == 130 {
+			t.Fatal("a real failure coinciding with SIGINT was misreported as an interruption (exit 130)")
+		}
+		if c != 1 {
+			t.Fatalf("runMove exit = %d, want 1 for the real failure", c)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runMove did not return after SIGINT")
+	}
+}
+
+// writeTestProfile writes a minimal profile file referencing the pinned
+// volume and returns its path. Sources are not touched by Resolve.
+func writeTestProfile(t *testing.T, dir string, sources ...string) string {
+	t.Helper()
+	entries := make([]map[string]any, len(sources))
+	for i, s := range sources {
+		entries[i] = map[string]any{"source": s}
+	}
+	profile := map[string]any{
+		"version": 1,
+		"name":    "cancel-attribution",
+		"volume":  map[string]any{"uuid": "V-1"},
+		"entries": entries,
+	}
+	data, err := json.Marshal(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "profile.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestRunProfileApplySuccessDespiteSIGINTExits0 pins that a profile apply
+// whose every move completed anyway (the SIGINT arrived after the last
+// move finished) exits 0 with an honest stderr note — previously any
+// coincident cancellation forced exit 130 and hid the successful results.
+func TestRunProfileApplySuccessDespiteSIGINTExits0(t *testing.T) {
+	inTempHome(t)
+	root := t.TempDir()
+	volMount := filepath.Join(root, "Vol")
+	if err := os.MkdirAll(volMount, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pinVolumes(t, []disks.Volume{{UUID: "V-1", Name: "Vol", MountPoint: volMount}})
+	profilePath := writeTestProfile(t, root, filepath.Join(root, "alpha"))
+
+	entered := make(chan struct{})
+	pinMoverSeams(t, func(opts mover.MoveOptions) (*registry.Entry, error) {
+		close(entered)
+		<-opts.Context.Done()
+		// The move completed despite the cancellation.
+		return &registry.Entry{ID: "01K5ZQ00000000000000000TST", Source: opts.Source, ExternalPath: opts.Destination}, nil
+	}, nil, nil)
+
+	code := make(chan int, 1)
+	go func() {
+		var buf bytes.Buffer
+		code <- runProfileApply(&buf, []string{profilePath})
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("moverMove stub was never entered")
+	}
+	proc, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Signal(os.Interrupt); err != nil {
+		t.Fatalf("send SIGINT: %v", err)
+	}
+
+	select {
+	case c := <-code:
+		if c != 0 {
+			t.Fatalf("runProfileApply exit = %d, want 0 when every move completed", c)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runProfileApply did not return after SIGINT")
+	}
+}
+
+// TestRunProfileApplyAllCancelledExits130 pins that when every failure was
+// the SIGINT itself, the apply reports the interruption (exit 130) with a
+// single error-member JSON envelope — not a results payload followed by a
+// second envelope.
+func TestRunProfileApplyAllCancelledExits130(t *testing.T) {
+	inTempHome(t)
+	root := t.TempDir()
+	volMount := filepath.Join(root, "Vol")
+	if err := os.MkdirAll(volMount, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pinVolumes(t, []disks.Volume{{UUID: "V-1", Name: "Vol", MountPoint: volMount}})
+	profilePath := writeTestProfile(t, root, filepath.Join(root, "alpha"))
+
+	entered := make(chan struct{})
+	pinMoverSeams(t, func(opts mover.MoveOptions) (*registry.Entry, error) {
+		close(entered)
+		<-opts.Context.Done()
+		return nil, opts.Context.Err()
+	}, nil, nil)
+
+	type outcome struct {
+		code int
+		out  string
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		var buf bytes.Buffer
+		code := runProfileApply(&buf, []string{"--json", profilePath})
+		done <- outcome{code, buf.String()}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("moverMove stub was never entered")
+	}
+	proc, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Signal(os.Interrupt); err != nil {
+		t.Fatalf("send SIGINT: %v", err)
+	}
+
+	select {
+	case o := <-done:
+		if o.code != 130 {
+			t.Fatalf("runProfileApply exit = %d, want 130 when every failure was the SIGINT", o.code)
+		}
+		if !strings.Contains(o.out, "interrupted") {
+			t.Fatalf("JSON output missing the interruption envelope: %s", o.out)
+		}
+		if strings.Contains(o.out, "results") {
+			t.Fatalf("JSON output carries a results payload alongside the interruption envelope: %s", o.out)
+		}
+		if strings.Count(o.out, "{") != 1 {
+			t.Fatalf("expected exactly one JSON envelope, got: %s", o.out)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runProfileApply did not return after SIGINT")
+	}
+}
+
+// TestRunProfileApplyMixedFailuresExit1 pins the mixed case: one entry
+// fails for a real reason and a later entry is skipped because of the
+// SIGINT. The apply must exit 1 (real failures exist), print the results,
+// and note the SIGINT-skipped entries on stderr — not collapse everything
+// into a generic "interrupted".
+func TestRunProfileApplyMixedFailuresExit1(t *testing.T) {
+	inTempHome(t)
+	root := t.TempDir()
+	volMount := filepath.Join(root, "Vol")
+	if err := os.MkdirAll(volMount, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pinVolumes(t, []disks.Volume{{UUID: "V-1", Name: "Vol", MountPoint: volMount}})
+	profilePath := writeTestProfile(t, root, filepath.Join(root, "alpha"), filepath.Join(root, "beta"))
+
+	proc, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	pinMoverSeams(t, func(opts mover.MoveOptions) (*registry.Entry, error) {
+		calls++
+		if calls > 1 {
+			t.Errorf("moverMove called %d times; the second entry must be skipped by the cancellation check, not reach the engine", calls)
+			return nil, fmt.Errorf("unexpected extra call")
+		}
+		// Fail for a real reason, but only after the SIGINT has been
+		// delivered and the context cancelled, so the cancellation is
+		// guaranteed to be in effect for the next entry.
+		if err := proc.Signal(os.Interrupt); err != nil {
+			t.Errorf("send SIGINT: %v", err)
+		}
+		<-opts.Context.Done()
+		return nil, fmt.Errorf("disk full: real failure")
+	}, nil, nil)
+
+	var buf bytes.Buffer
+	stderr := captureStderr(t, func() {
+		if code := runProfileApply(&buf, []string{profilePath}); code != 1 {
+			t.Errorf("runProfileApply exit = %d, want 1 for mixed real+cancel failures", code)
+		}
+	})
+	out := buf.String()
+	if !strings.Contains(out, "disk full: real failure") {
+		t.Fatalf("results do not show the real failure: %s", out)
+	}
+	if !strings.Contains(out, "context canceled") {
+		t.Fatalf("results do not show the cancelled entry: %s", out)
+	}
+	if !strings.Contains(stderr, "skipped because of the SIGINT") {
+		t.Fatalf("stderr missing the SIGINT-skip note: %q", stderr)
+	}
+	if strings.Contains(stderr, "interrupted —") {
+		t.Fatalf("mixed failures were misreported as a plain interruption: %q", stderr)
 	}
 }
