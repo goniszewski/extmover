@@ -595,24 +595,26 @@ func Restore(opts RestoreOptions) error {
 		return err
 	}
 
-	// Re-verify the external copy is unchanged since the manifest the
-	// staging copy was verified against. Edits made through the managed
-	// symlink while the copy ran land in the external tree; deleting that
-	// tree would destroy edits the promoted copy does not contain. The
-	// refusal is clean: symlink, external copy and registry untouched,
-	// only the staging copy discarded. (With KeepCopy the external tree is
-	// not deleted, so the re-verify is skipped.)
-	if !opts.KeepCopy {
-		if err := verifyExternalUnchanged("restore", e.ExternalPath, extManifest); err != nil {
-			return err
-		}
-	}
-
 	// Durability before destruction: the promoted copy must be on stable
 	// storage before the external original is removed — the same ordering
 	// the forward move enforces before touching the source.
 	if err := syncMoveTree(staged); err != nil {
 		return fmt.Errorf("sync restored copy: %w", err)
+	}
+
+	// Re-verify the external copy is unchanged since the manifest the
+	// staging copy was verified against, immediately before the first
+	// rename so the window is as narrow as possible. Edits made through
+	// the managed symlink while the copy or the sync ran land in the
+	// external tree; deleting that tree would destroy edits the promoted
+	// copy does not contain. The refusal is clean: symlink, external copy
+	// and registry untouched, only the staging copy discarded. (With
+	// KeepCopy the external tree is not deleted, so the re-verify is
+	// skipped.)
+	if !opts.KeepCopy {
+		if err := verifyExternalUnchanged("restore", e.ExternalPath, extManifest); err != nil {
+			return err
+		}
 	}
 
 	// Swap: park the outgoing symlink inside the marker, then promote the
@@ -659,8 +661,17 @@ func Restore(opts RestoreOptions) error {
 	}
 
 	if !opts.KeepCopy {
-		if err := stillSame(e.ExternalPath, extFi); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: external copy %s changed during the restore; leaving it in place: %v\n", e.ExternalPath, err)
+		// The window between the pre-swap re-verify and this deletion
+		// includes the swap, the directory sync, and the registry
+		// untrack (which can block on another process's lock), so
+		// re-verify the content once more before deleting — the same
+		// post-commit guard Undo has. A mismatch keeps the external copy
+		// (leftover waste, never data loss) and says where both copies
+		// live.
+		if now, err := buildManifest(e.ExternalPath); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not re-verify external copy %s before removal; leaving it in place: %v\n", e.ExternalPath, err)
+		} else if diffs := compareManifests(extManifest, now); len(diffs) > 0 {
+			fmt.Fprintf(os.Stderr, "warning: external copy %s changed during the restore; leaving it in place (restored copy is at %s): %s\n", e.ExternalPath, src, strings.Join(diffs, "; "))
 		} else if err := os.RemoveAll(e.ExternalPath); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: could not remove external copy %s: %v\n", e.ExternalPath, err)
 		}

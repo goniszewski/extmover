@@ -539,3 +539,74 @@ func TestUndoPostCommitExternalChangeKeepsCopy(t *testing.T) {
 	assertFileContent(t, filepath.Join(fx.root, "doc.txt"), fx.payload)
 	requireNotExist(t, fx.root+undoTempSuffix, "undo marker")
 }
+
+// TestRestorePostSwapExternalChangeKeepsCopy pins the post-swap guard (the
+// Restore twin of TestUndoPostCommitExternalChangeKeepsCopy): a direct write
+// to the external copy landing in the window between the pre-swap re-verify
+// and the external deletion — a window that includes the swap, the directory
+// sync, and the registry untrack, which can block on another process's lock —
+// must keep the external copy and warn, never delete the newer data.
+// Previously Restore's only post-swap guard was stillSame (inode identity,
+// no content), so a content edit in that window was silently destroyed.
+func TestRestorePostSwapExternalChangeKeepsCopy(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	regPath := filepath.Join(home, "registry.json")
+	swapCommit(t, regPath)
+
+	fx := makeFidelityFixture(t, filepath.Join(home, "src", "item"))
+	dst := filepath.Join(home, "Volumes", "TestDisk", "item")
+	entry, err := Move(MoveOptions{Source: fx.root, Destination: dst})
+	if err != nil {
+		t.Fatalf("Move: %v", err)
+	}
+	seedRegistry(t, regPath, entry)
+
+	const lateEdit = "late direct edit to the external copy\n"
+	orig := seamCommit
+	seamCommit = func(fn func(*registry.Registry) error) (*registry.Registry, error) {
+		reg, merr := registry.MutatePath(regPath, fn)
+		if merr != nil {
+			return nil, merr
+		}
+		// The untrack persisted; now a write lands in the external tree
+		// before Restore deletes it.
+		p := filepath.Join(dst, "doc.txt")
+		data, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if werr := os.WriteFile(p, append(data, lateEdit...), 0o644); werr != nil {
+			return nil, werr
+		}
+		return reg, nil
+	}
+	t.Cleanup(func() { seamCommit = orig })
+
+	var restoreErr error
+	stderr := captureStderr(t, func() {
+		restoreErr = Restore(RestoreOptions{Entry: entry, Untrack: true})
+	})
+	if restoreErr != nil {
+		t.Fatalf("restore: %v", restoreErr)
+	}
+
+	// The late edit survives: the external copy was kept, not deleted.
+	content, rerr := os.ReadFile(filepath.Join(dst, "doc.txt"))
+	if rerr != nil {
+		t.Fatalf("external copy deleted despite the late change: %v", rerr)
+	}
+	if !strings.Contains(string(content), lateEdit) {
+		t.Fatal("late edit lost")
+	}
+	if !strings.Contains(stderr, "changed during the restore") {
+		t.Fatalf("stderr %q does not warn about the retained external copy", stderr)
+	}
+
+	// The restored copy is at the source and no residue remains.
+	if fi := mustLstat(t, fx.root); fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatal("source still a symlink after the committed restore")
+	}
+	assertFileContent(t, filepath.Join(fx.root, "doc.txt"), fx.payload)
+	requireNotExist(t, fx.root+RestoreTmpSuffix, "restore marker")
+}
