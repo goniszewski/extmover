@@ -67,20 +67,8 @@ func persistPendingMove(p PendingMove) error {
 	}
 	// The first operation may also create the application support hierarchy.
 	// Sync its directory entries before any user data is renamed.
-	for path := dir; ; path = filepath.Dir(path) {
-		info, err := os.Lstat(path)
-		if err != nil {
-			return err
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("recovery state path %q is not a real directory", path)
-		}
-		if path == filepath.Clean(home) {
-			break // The user's home is the state hierarchy's anchor.
-		}
-		if err := syncManifestDir(filepath.Dir(path)); err != nil {
-			return err
-		}
+	if err := syncStateHierarchy(dir, home); err != nil {
+		return err
 	}
 	f, err := os.CreateTemp(dir, ".pending-*")
 	if err != nil {
@@ -108,6 +96,43 @@ func persistPendingMove(p PendingMove) error {
 		return err
 	}
 	return syncManifestDir(dir)
+}
+
+// syncStateHierarchy fsyncs every directory entry on the walk from dir up
+// to home: each ancestor of dir, home included, is synced so the state
+// hierarchy created by the first operation is durable before any user data
+// is renamed. Every path on the walk must be a real directory.
+//
+// The walk terminates at home — the state hierarchy's anchor — or at the
+// filesystem root when home is not an ancestor of dir: filepath.Dir("/")
+// is "/", so a walk that only stopped at home would never terminate in
+// that case. (Today dir derives from the same os.UserHomeDir value as
+// home via registry.Dir, so home is always an ancestor; the root
+// termination guards the invariant rather than a currently reachable
+// input, e.g. against the two derivations ever diverging.)
+func syncStateHierarchy(dir, home string) error {
+	anchor := filepath.Clean(home)
+	for path := dir; ; {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("recovery state path %q is not a real directory", path)
+		}
+		if path == anchor {
+			break // The user's home is the state hierarchy's anchor.
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			break // Filesystem root; home is not an ancestor. Stop, don't loop.
+		}
+		if err := syncManifestDir(parent); err != nil {
+			return err
+		}
+		path = parent
+	}
+	return nil
 }
 
 func retirePendingMove(id string) error {
