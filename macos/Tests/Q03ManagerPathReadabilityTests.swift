@@ -122,13 +122,13 @@ final class Q03ManagerPathReadabilityTests: XCTestCase {
     {"v":1,"cmd":"version","generated_at":"2026-10-03T20:00:00Z","cli_version":"q03","go_version":"go1.26.6","arch":"arm64","build_commit":"7ff6b83"}
     """
 
-    private func startedApp(status: Data) -> (app: AppState, runner: FakeCLIRunner) {
+    private func startedApp(status: Data) async -> (app: AppState, runner: FakeCLIRunner) {
         let runner = FakeCLIRunner(responses: [
             "version": .success(Data(versionJSON.utf8)),
             "status": .success(status),
             "disks": .success(Data("{\"v\":1,\"cmd\":\"disks\",\"generated_at\":\"2026-10-03T20:00:00Z\",\"disks\":[]}".utf8)),
         ])
-        return (AppState.started(runner: runner), runner)
+        return (await AppState.started(runner: runner), runner)
     }
 
     // MARK: - Rendered-height lens
@@ -137,8 +137,8 @@ final class Q03ManagerPathReadabilityTests: XCTestCase {
     /// scenario), un-wrapped like the debug capture, and its natural height
     /// in points. Bounded rows make this height identical for the short and
     /// the long fixture; unbounded wrapping makes the long fixture taller.
-    private func renderedManagerHeight(status: Data) -> CGFloat {
-        let (app, _) = startedApp(status: status)
+    private func renderedManagerHeight(status: Data) async -> CGFloat {
+        let (app, _) = await startedApp(status: status)
         XCTAssertEqual(app.phase, .ready)
         return renderedHeight(of: app)
     }
@@ -161,9 +161,9 @@ final class Q03ManagerPathReadabilityTests: XCTestCase {
     /// The regression: a long same-prefix path must not render the row (and
     /// with it the whole manager) taller than an otherwise identical
     /// short-path entry. Fails while the source line wraps unbounded.
-    func testLongPathRowsRenderNoTallerThanShortPathRows() {
-        let short = renderedManagerHeight(status: shortOK)
-        let long = renderedManagerHeight(status: longOK)
+    func testLongPathRowsRenderNoTallerThanShortPathRows() async {
+        let short = await renderedManagerHeight(status: shortOK)
+        let long = await renderedManagerHeight(status: longOK)
         XCTAssertGreaterThan(short, 0)
         XCTAssertEqual(long, short, accuracy: 1.0,
                        "a long source path must not make the manager taller; got long \(long) vs short \(short)")
@@ -171,9 +171,9 @@ final class Q03ManagerPathReadabilityTests: XCTestCase {
 
     /// The same bounded-height property for a broken row with a warning
     /// line: the warning stays visible and the path stays bounded.
-    func testBrokenLongPathRowStaysAsShortAsBrokenShortPathRow() {
-        let short = renderedManagerHeight(status: shortBroken)
-        let long = renderedManagerHeight(status: longBroken)
+    func testBrokenLongPathRowStaysAsShortAsBrokenShortPathRow() async {
+        let short = await renderedManagerHeight(status: shortBroken)
+        let long = await renderedManagerHeight(status: longBroken)
         XCTAssertGreaterThan(short, 0)
         XCTAssertEqual(long, short, accuracy: 1.0,
                        "a broken row's long path must not make the manager taller; got long \(long) vs short \(short)")
@@ -231,8 +231,8 @@ final class Q03ManagerPathReadabilityTests: XCTestCase {
     /// combined row element keeps the full source and the full target path
     /// (so VoiceOver and the filter lens see what the row visually
     /// truncates), and the "N of M shown" header keeps its exact counts.
-    func testRowsKeepFullSourceAndTargetIdentityAndHeaderCounts() throws {
-        let (app, _) = startedApp(status: longOK)
+    func testRowsKeepFullSourceAndTargetIdentityAndHeaderCounts() async throws {
+        let (app, _) = await startedApp(status: longOK)
         let elements = try managerElements(app)
 
         for (source, target) in [(longSourceAlpha, longTargetAlpha), (longSourceBeta, longTargetBeta)] {
@@ -257,8 +257,8 @@ final class Q03ManagerPathReadabilityTests: XCTestCase {
     /// selects it, the diagnostics detail opens under the chosen row, and a
     /// second activation clears the selection. No move/restore/repair
     /// command is ever issued.
-    func testRowToggleIsExposedAndDetailFollowsSelection() throws {
-        let (app, runner) = startedApp(status: longOK)
+    func testRowToggleIsExposedAndDetailFollowsSelection() async throws {
+        let (app, runner) = await startedApp(status: longOK)
         let press = NSSelectorFromString("accessibilityPerformPress")
         let alpha = try XCTUnwrap(app.status?.entries.first { $0.source == longSourceAlpha })
 
@@ -295,8 +295,8 @@ final class Q03ManagerPathReadabilityTests: XCTestCase {
 
     /// The broken row's warning stays part of the row's accessibility so a
     /// sleeping-disk caveat is never lost to truncation.
-    func testBrokenRowKeepsItsWarningReadable() throws {
-        let (app, _) = startedApp(status: longBroken)
+    func testBrokenRowKeepsItsWarningReadable() async throws {
+        let (app, _) = await startedApp(status: longBroken)
         let elements = try managerElements(app)
         XCTAssertTrue(elements.contains { $0.label.contains("Link broken") },
                       "the broken chip's word is exposed: \(elements.map(\.label))")
@@ -309,9 +309,9 @@ final class Q03ManagerPathReadabilityTests: XCTestCase {
     /// When EXTMOVER_Q03_CAPTURE_DIR is set, writes the scenario's rendered
     /// manager PNG there for shift evidence; a no-op otherwise, so the test
     /// stays deterministic without it.
-    func captureManagerPNG(status: Data, name: String, selectFirst: Bool = false) {
+    func captureManagerPNG(status: Data, name: String, selectFirst: Bool = false) async {
         guard let dir = ProcessInfo.processInfo.environment["EXTMOVER_Q03_CAPTURE_DIR"] else { return }
-        let (app, _) = startedApp(status: status)
+        let (app, _) = await startedApp(status: status)
         if selectFirst, let entry = app.status?.entries.first {
             app.selectEntry(entry)
         }
@@ -333,11 +333,11 @@ final class Q03ManagerPathReadabilityTests: XCTestCase {
 
     /// Captures land only when the environment asks for them; the render
     /// assertions above carry the deterministic verdicts.
-    func testCaptureScenarioRenders() {
+    func testCaptureScenarioRenders() async {
         guard ProcessInfo.processInfo.environment["EXTMOVER_Q03_CAPTURE_DIR"] != nil else { return }
-        captureManagerPNG(status: shortOK, name: "short")
-        captureManagerPNG(status: longOK, name: "long")
-        captureManagerPNG(status: longBroken, name: "broken-long")
-        captureManagerPNG(status: longOK, name: "long-detail", selectFirst: true)
+        await captureManagerPNG(status: shortOK, name: "short")
+        await captureManagerPNG(status: longOK, name: "long")
+        await captureManagerPNG(status: longBroken, name: "broken-long")
+        await captureManagerPNG(status: longOK, name: "long-detail", selectFirst: true)
     }
 }

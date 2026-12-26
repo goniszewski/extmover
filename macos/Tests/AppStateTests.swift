@@ -11,9 +11,9 @@ final class AppStateTests: XCTestCase {
         FakeCLIRunner(responses: ["version": version, "status": status, "disks": disks])
     }
 
-    func testSuccessfulHandshakePopulatesReadyState() {
+    func testSuccessfulHandshakePopulatesReadyState() async {
         let runner = fakeRunner()
-        let app = AppState.started(runner: runner)
+        let app = await AppState.started(runner: runner)
         XCTAssertEqual(app.phase, .ready)
         XCTAssertEqual(app.cliVersion?.cliVersion, "e69dd57-dirty-app06")
         XCTAssertEqual(app.status?.summary.total, 5)
@@ -24,27 +24,27 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(runner.calls.map { $0.first }, ["version", "status", "disks", "presets"])
     }
 
-    func testContractMismatchDisablesOperationSurfaces() {
+    func testContractMismatchDisablesOperationSurfaces() async {
         let runner = fakeRunner(version: .failure(ContractError.versionMismatch(expected: 1, received: 2)))
         // The real runner returns bytes; simulate a CLI answering v2.
         let runner2 = fakeRunner(version: .success(Fixtures.data("version_v2_mismatch")))
         _ = runner
-        let app = AppState.started(runner: runner2)
+        let app = await AppState.started(runner: runner2)
         XCTAssertEqual(app.phase, .contractMismatch(expected: 1, received: 2))
         XCTAssertNil(app.status, "fail closed: no status surface on mismatch")
         XCTAssertNil(app.disks, "fail closed: no disk surface on mismatch")
         XCTAssertFalse(app.needsAttention)
 
         // Refresh requests are ignored while the gate is closed.
-        app.refresh()
+        await app.refresh()
         app.requestRefresh()
         XCTAssertEqual(app.phase, .contractMismatch(expected: 1, received: 2))
         XCTAssertNil(app.status)
     }
 
-    func testCLIFailureSurfacesGate() {
+    func testCLIFailureSurfacesGate() async {
         let runner = fakeRunner(status: .failure(ContractError.cliFailed(exitCode: 1, stderr: "registry unreadable")))
-        let app = AppState.started(runner: runner)
+        let app = await AppState.started(runner: runner)
         // The handshake itself passed, but its first refresh failed, so the
         // gate is closed with the CLI's error surfaced verbatim.
         guard case let .failed(message) = app.phase else {
@@ -54,13 +54,13 @@ final class AppStateTests: XCTestCase {
         XCTAssertNil(app.status, "no fabricated snapshot when no refresh ever succeeded")
 
         // While the gate is closed, data commands are refused outright.
-        app.refresh()
+        await app.refresh()
         app.requestRefresh()
         XCTAssertEqual(runner.calls.count, 2, "version+status only; gated refresh never spawns")
 
         // Recovery: retrying the handshake with a healthy CLI reopens.
         runner.responses["status"] = .success(Fixtures.data("status_five_states"))
-        app.retryHandshake()
+        await app.retryHandshake()
         XCTAssertEqual(app.phase, .ready)
         XCTAssertEqual(app.status?.summary.total, 5)
     }
@@ -68,7 +68,7 @@ final class AppStateTests: XCTestCase {
     func testDebouncedRequestsCollapseIntoOneRefresh() async throws {
         let runner = fakeRunner()
         let app = AppState(runner: runner, debounceInterval: 0.3)
-        app.startIfNeeded()
+        await app.startIfNeeded()
         XCTAssertEqual(app.refreshCount, 1) // the initial refresh
         let before = app.refreshCount
 
@@ -82,19 +82,19 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(app.refreshCount, before + 1, "three mount events inside the window trigger exactly one refresh")
     }
 
-    func testRetryHandshakeRecoversFromMismatch() {
+    func testRetryHandshakeRecoversFromMismatch() async {
         let runner = fakeRunner(version: .success(Fixtures.data("version_v2_mismatch")))
-        let app = AppState.started(runner: runner)
+        let app = await AppState.started(runner: runner)
         XCTAssertEqual(app.phase, .contractMismatch(expected: 1, received: 2))
 
         runner.responses["version"] = .success(Fixtures.data("version_v1"))
-        app.retryHandshake()
+        await app.retryHandshake()
         XCTAssertEqual(app.phase, .ready)
         XCTAssertEqual(app.status?.summary.total, 5)
     }
 
-    func testMenuBarSymbolsAndLabels() {
-        let app = AppState.started(runner: fakeRunner())
+    func testMenuBarSymbolsAndLabels() async {
+        let app = await AppState.started(runner: fakeRunner())
         XCTAssertTrue(app.needsAttention, "fixture has broken entries")
         XCTAssertEqual(app.menuBarSymbol, "externaldrive.badge.exclamationmark")
         XCTAssertEqual(app.menuBarAccessibilityLabel, "Extmover, 3 broken links")
@@ -113,7 +113,7 @@ final class AppStateTests: XCTestCase {
             "disks": .success(Fixtures.data("disks_v1")),
         ])
         let quiet = AppState(runner: healthy, debounceInterval: 0.2)
-        quiet.startIfNeeded()
+        await quiet.startIfNeeded()
         XCTAssertEqual(quiet.menuBarSymbol, "externaldrive")
         XCTAssertEqual(quiet.menuBarAccessibilityLabel, "Extmover, all 1 link healthy")
     }
@@ -137,13 +137,13 @@ final class AppStateTests: XCTestCase {
     }
 
     private func diagnosticsApp(status: Data = Fixtures.data("status_five_states"),
-                                diagnostics: FakeDiagnosticRunner) -> (app: AppState, cli: FakeCLIRunner) {
+                                diagnostics: FakeDiagnosticRunner) async -> (app: AppState, cli: FakeCLIRunner) {
         let cli = fakeRunner(status: .success(status))
         let app = AppState(
             runner: cli,
             now: { Self.pinnedNow },
             diagnosticRunner: diagnostics)
-        app.startIfNeeded()
+        await app.startIfNeeded()
         return (app, cli)
     }
 
@@ -167,7 +167,7 @@ final class AppStateTests: XCTestCase {
                 ("2026-09-30T21:07:57.978592+02:00", "move"),
                 ("2026-09-30T21:08:24.356785+02:00", "undo"),
             ]))))
-        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, _) = await diagnosticsApp(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
 
         app.selectEntry(entry)
@@ -191,7 +191,7 @@ final class AppStateTests: XCTestCase {
     func testExplicitVerifyBindsIdentityAndCarriesCheckedTime() async {
         let diagnostics = FakeDiagnosticRunner(
             verify: .captured(.json(TestEnvelopes.verifyJSON(ok: true, verifiable: true, filesMatched: 3))))
-        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, _) = await diagnosticsApp(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
         app.selectEntry(entry)
         await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
@@ -218,7 +218,7 @@ final class AppStateTests: XCTestCase {
     func testVerifyDifferencesRemainVisibleWithExitOne() async {
         let diagnostics = FakeDiagnosticRunner(
             verify: .captured(.json(Fixtures.string("verify-differences"), exitStatus: 1)))
-        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, _) = await diagnosticsApp(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
         app.selectEntry(entry)
         await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
@@ -244,7 +244,7 @@ final class AppStateTests: XCTestCase {
             verify: .captured(.json(TestEnvelopes.verifyJSON(ok: false, verifiable: false,
                                                              error: TestEnvelopes.noManifestHint),
                                     exitStatus: 1)))
-        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, _) = await diagnosticsApp(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
         app.selectEntry(entry)
         await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
@@ -271,7 +271,7 @@ final class AppStateTests: XCTestCase {
     func testSupersededVerifyResponseCannotLand() async {
         let diagnostics = FakeDiagnosticRunner()
         diagnostics.hold("verify")
-        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, _) = await diagnosticsApp(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
         app.selectEntry(entry)
         await DiagnosticTestPump.waitUntil { diagnostics.recordedCalls.count == 1 }
@@ -306,7 +306,7 @@ final class AppStateTests: XCTestCase {
     func testLeavingSelectionRevertsInFlightAndDropsLateResult() async {
         let diagnostics = FakeDiagnosticRunner()
         diagnostics.hold("verify")
-        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, _) = await diagnosticsApp(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
         app.selectEntry(entry)
         await DiagnosticTestPump.waitUntil { diagnostics.recordedCalls.count == 1 }
@@ -335,7 +335,7 @@ final class AppStateTests: XCTestCase {
     func testRemovedEntryOnRefreshClearsSelectionAndDropsLateResult() async {
         let diagnostics = FakeDiagnosticRunner()
         diagnostics.hold("verify")
-        let (app, cli) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, cli) = await diagnosticsApp(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
         app.selectEntry(entry)
         await DiagnosticTestPump.waitUntil { diagnostics.recordedCalls.count == 1 }
@@ -347,7 +347,7 @@ final class AppStateTests: XCTestCase {
             id: "01K5ZQ00000000000000000009",
             source: "/tmp/extmover-app06-fixtures/home/src/Other",
             status: "ok")))
-        app.refresh()
+        await app.refresh()
 
         XCTAssertNil(app.selectedEntryID, "a removed entry cannot keep the detail open")
         XCTAssertNil(app.diagnostics[TestEnvelopes.photosID], "the pruned slot cannot resurrect")
@@ -363,7 +363,7 @@ final class AppStateTests: XCTestCase {
         let diagnostics = FakeDiagnosticRunner(
             verify: .captured(.json(TestEnvelopes.verifyJSON(ok: true, verifiable: true, filesMatched: 3))),
             history: .captured(.json(TestEnvelopes.emptyHistory)))
-        let (app, cli) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, cli) = await diagnosticsApp(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
         app.selectEntry(entry)
         await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
@@ -376,7 +376,7 @@ final class AppStateTests: XCTestCase {
         let before = app.diagnostics[TestEnvelopes.photosID]
 
         let cliCallsBefore = cli.calls.count
-        app.refresh()
+        await app.refresh()
         XCTAssertEqual(app.diagnostics[TestEnvelopes.photosID], before,
                        "earned results survive a refresh unchanged")
         XCTAssertEqual(cli.calls.count, cliCallsBefore + 2,
@@ -389,7 +389,7 @@ final class AppStateTests: XCTestCase {
     /// The two states never blur.
     func testHistoryEmptyIsNotUnreadable() async {
         let diagnostics = FakeDiagnosticRunner(history: .captured(.json(TestEnvelopes.emptyHistory)))
-        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, _) = await diagnosticsApp(diagnostics: diagnostics)
         app.selectEntry(photosEntry(in: app))
         await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
         guard case .loaded(let history) = app.diagnostics[TestEnvelopes.photosID]?.history else {
@@ -401,7 +401,7 @@ final class AppStateTests: XCTestCase {
     func testUnreadableJournalFailsWithCLIStderr() async {
         let diagnostics = FakeDiagnosticRunner(
             history: .captured(.json("", exitStatus: 1, stderr: "error: cannot read journal: permission denied")))
-        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, _) = await diagnosticsApp(diagnostics: diagnostics)
         app.selectEntry(photosEntry(in: app))
         let settled = await DiagnosticTestPump.waitUntil {
             if case .failed = app.diagnostics[TestEnvelopes.photosID]?.history { return true }
@@ -423,7 +423,7 @@ final class AppStateTests: XCTestCase {
     /// failures, and the detail's cancel records the cancelled state.
     func testRunnerUnavailableAndExplicitCancelBecomeExplicitStates() async {
         let diagnostics = FakeDiagnosticRunner(verify: .unavailable(.timedOut))
-        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, _) = await diagnosticsApp(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
         app.selectEntry(entry)
         await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
@@ -456,14 +456,14 @@ final class AppStateTests: XCTestCase {
 
     /// With the handshake gate closed, no diagnostics surface can spawn.
     func testDiagnosticsRefusedWhileGateClosed() async {
-        let healthy = AppState.started(runner: fakeRunner())
+        let healthy = await AppState.started(runner: fakeRunner())
         let entry = photosEntry(in: healthy)
 
         let diagnostics = FakeDiagnosticRunner()
         let app = AppState(
             runner: fakeRunner(version: .success(Fixtures.data("version_v2_mismatch"))),
             diagnosticRunner: diagnostics)
-        app.startIfNeeded()
+        await app.startIfNeeded()
         XCTAssertEqual(app.phase, .contractMismatch(expected: 1, received: 2))
         XCTAssertFalse(app.canRunDiagnostics)
 
@@ -483,7 +483,7 @@ final class AppStateTests: XCTestCase {
             verify: .captured(.json(TestEnvelopes.verifyJSON(ok: false, verifiable: true,
                                                              error: "external copy not found: /Volumes/Gone-Disk/archive"),
                                     exitStatus: 1)))
-        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, _) = await diagnosticsApp(diagnostics: diagnostics)
         let offline = app.status!.entries.first { $0.id == TestEnvelopes.archiveID }!
         XCTAssertFalse(offline.diskMounted)
 
@@ -516,7 +516,7 @@ final class AppStateTests: XCTestCase {
         let diagnostics = FakeDiagnosticRunner(
             history: .captured(.json(TestEnvelopes.emptyHistory)),
             plan: .captured(.json(Self.cannedPlan)))
-        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, _) = await diagnosticsApp(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
         app.selectEntry(entry)
         await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
@@ -562,7 +562,7 @@ final class AppStateTests: XCTestCase {
             let diagnostics = FakeDiagnosticRunner(
                 history: .captured(.json(TestEnvelopes.emptyHistory)),
                 plan: .captured(.json(payload)))
-            let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+            let (app, _) = await diagnosticsApp(diagnostics: diagnostics)
             let entry = photosEntry(in: app)
             app.selectEntry(entry)
             await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
@@ -598,7 +598,7 @@ final class AppStateTests: XCTestCase {
             let diagnostics = FakeDiagnosticRunner(
                 history: .captured(.json(TestEnvelopes.emptyHistory)),
                 plan: result)
-            let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+            let (app, _) = await diagnosticsApp(diagnostics: diagnostics)
             let entry = photosEntry(in: app)
             app.selectEntry(entry)
             await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
@@ -625,7 +625,7 @@ final class AppStateTests: XCTestCase {
         let diagnostics = FakeDiagnosticRunner(
             history: .captured(.json(TestEnvelopes.emptyHistory)),
             plan: .unavailable(.timedOut))
-        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, _) = await diagnosticsApp(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
         app.selectEntry(entry)
         await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
@@ -644,7 +644,7 @@ final class AppStateTests: XCTestCase {
     func testCancelRepairPlanRecordsCancelledState() async {
         let diagnostics = FakeDiagnosticRunner()
         diagnostics.hold("plan")
-        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, _) = await diagnosticsApp(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
         app.selectEntry(entry)
         await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
@@ -673,7 +673,7 @@ final class AppStateTests: XCTestCase {
         let diagnostics = FakeDiagnosticRunner(
             history: .captured(.json(TestEnvelopes.emptyHistory)),
             plan: .captured(.json(Self.cannedPlan)))
-        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, _) = await diagnosticsApp(diagnostics: diagnostics)
         let photos = photosEntry(in: app)
         let archive = app.status!.entries.first { $0.id == TestEnvelopes.archiveID }!
         app.selectEntry(photos)
@@ -712,7 +712,7 @@ final class AppStateTests: XCTestCase {
             verify: .captured(.json(TestEnvelopes.verifyJSON(ok: true, verifiable: true, filesMatched: 3))),
             history: .captured(.json(TestEnvelopes.emptyHistory)),
             plan: .captured(.json(Self.cannedPlan)))
-        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, _) = await diagnosticsApp(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
         app.selectEntry(entry)
         await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
@@ -727,7 +727,7 @@ final class AppStateTests: XCTestCase {
             return false
         }
 
-        app.refresh()
+        await app.refresh()
         if case .completed = app.diagnostics[TestEnvelopes.photosID]?.verify {} else {
             return XCTFail("earned verify answers survive a refresh")
         }
@@ -743,7 +743,7 @@ final class AppStateTests: XCTestCase {
     func testInFlightPlanDropsLateAnswerAfterSelectionLeaves() async {
         let diagnostics = FakeDiagnosticRunner()
         diagnostics.hold("plan")
-        let (app, _) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, _) = await diagnosticsApp(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
         app.selectEntry(entry)
         await waitUntilHistoryLoaded(app, TestEnvelopes.photosID)
@@ -763,14 +763,14 @@ final class AppStateTests: XCTestCase {
 
     /// With the diagnostics gate closed, the plan surface cannot spawn.
     func testRepairPlanRefusedWhileGateClosed() async {
-        let healthy = AppState.started(runner: fakeRunner())
+        let healthy = await AppState.started(runner: fakeRunner())
         let entry = photosEntry(in: healthy)
 
         let diagnostics = FakeDiagnosticRunner()
         let app = AppState(
             runner: fakeRunner(version: .success(Fixtures.data("version_v2_mismatch"))),
             diagnosticRunner: diagnostics)
-        app.startIfNeeded()
+        await app.startIfNeeded()
         XCTAssertFalse(app.canRunDiagnostics)
 
         app.selectEntry(entry)
@@ -789,7 +789,7 @@ extension AppStateTests {
         let diagnostics = FakeDiagnosticRunner()
         diagnostics.hold(kind)
         defer { diagnostics.releaseAll(with: .captured(.json(TestEnvelopes.emptyHistory))) }
-        let (app, cli) = diagnosticsApp(diagnostics: diagnostics)
+        let (app, cli) = await diagnosticsApp(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
         app.selectEntry(entry)
         if kind == "verify" { app.runVerify(for: entry) }
@@ -801,16 +801,16 @@ extension AppStateTests {
         if removeEntry {
             cli.responses["status"] = .success(Self.singleEntryStatus(
                 id: "01K5ZQ00000000000000000009", source: "/tmp/owned/Other", status: "ok"))
-            app.refresh()
+            await app.refresh()
             XCTAssertNil(app.diagnostics[entry.id])
         } else {
             cli.responses["status"] = .success(Self.singleEntryStatus(
                 id: entry.id, source: "/tmp/owned/Renamed", status: "ok"))
-            app.refresh()
+            await app.refresh()
             XCTAssertEqual(app.diagnostics[entry.id]?.source, "/tmp/owned/Renamed")
         }
         cli.responses["status"] = .success(Fixtures.data("status_five_states"))
-        app.refresh()
+        await app.refresh()
         app.selectEntry(entry)
         if kind == "verify" { app.runVerify(for: entry) }
         let restarted = await DiagnosticTestPump.waitUntil {

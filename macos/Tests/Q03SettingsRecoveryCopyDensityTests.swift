@@ -55,16 +55,16 @@ final class Q03SettingsRecoveryCopyDensityTests: XCTestCase {
     {"v":1,"cmd":"disks","generated_at":"2026-10-03T20:00:00Z","disks":[]}
     """
 
-    private func startedApp() -> AppState {
-        AppState.started(runner: FakeCLIRunner(responses: [
+    private func startedApp() async -> AppState {
+        await AppState.started(runner: FakeCLIRunner(responses: [
             "version": .success(Data(versionJSON.utf8)),
             "status": .success(Data(healthyStatusJSON.utf8)),
             "disks": .success(Data(emptyDisksJSON.utf8)),
         ]))
     }
 
-    private func mismatchApp() -> AppState {
-        AppState.started(runner: FakeCLIRunner(responses: [
+    private func mismatchApp() async -> AppState {
+        await AppState.started(runner: FakeCLIRunner(responses: [
             "version": .success(Data(mismatchedVersionJSON.utf8)),
         ]))
     }
@@ -278,8 +278,8 @@ final class Q03SettingsRecoveryCopyDensityTests: XCTestCase {
     /// The mismatch scenario at pane level: the handshake has answered, so
     /// the version row never claims "checking…", states the CLI
     /// unavailable, and the path half matches this host's real health.
-    func testMismatchPaneIsTruthfulAboutIdentityAndRecovery() throws {
-        let app = mismatchApp()
+    func testMismatchPaneIsTruthfulAboutIdentityAndRecovery() async throws {
+        let app = await mismatchApp()
         guard case .contractMismatch = app.phase else {
             return XCTFail("expected a contract mismatch, got \(app.phase)")
         }
@@ -306,8 +306,8 @@ final class Q03SettingsRecoveryCopyDensityTests: XCTestCase {
 
     /// Parity pin (must pass before and after): the lifecycle and
     /// removable-volumes guidance in the healthy pane is untouched.
-    func testLifecycleAndRemovableVolumeGuidanceIsPreserved() throws {
-        let app = startedApp()
+    func testLifecycleAndRemovableVolumeGuidanceIsPreserved() async throws {
+        let app = await startedApp()
         XCTAssertEqual(app.phase, .ready)
         let texts = try elements(of: SettingsView().environmentObject(app)).map(\.text)
         XCTAssertTrue(texts.contains { $0.contains("Closing the Manager or Settings leaves monitoring active") },

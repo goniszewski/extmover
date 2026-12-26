@@ -151,14 +151,17 @@ final class AppState: ObservableObject {
     }
 
     /// Launch handshake. Must pass before any data surface is populated.
-    func startIfNeeded() {
+    /// Runs the version child through the bounded read path, so a slow
+    /// or wedged CLI can never block the main actor at launch.
+    func startIfNeeded() async {
         guard !didStart else { return }
         didStart = true
         do {
-            cliVersion = try Contract.decodeVersion(runner.run(["version", "--json"]))
+            let data = try await runner.runBounded(["version", "--json"]).get()
+            cliVersion = try Contract.decodeVersion(data)
             phase = .ready
-            refresh()
-            loadPresets()
+            await refresh()
+            await loadPresets()
         } catch let error as ContractError {
             switch error {
             case let .versionMismatch(expected, received):
@@ -176,23 +179,45 @@ final class AppState: ObservableObject {
     /// change rarely and fetching them on every refresh would add
     /// latency. Failure is non-fatal: the guidance section simply stays
     /// hidden.
-    func loadPresets() {
+    func loadPresets() async {
         guard phase == .ready else { return }
-        guard let data = try? runner.run(["presets", "--json", "--detected"]),
+        guard let data = try? await runner.runBounded(["presets", "--json", "--detected"]).get(),
               let report = try? Contract.decodePresets(data) else { return }
         presets = report
     }
 
+    /// Serializes refresh rounds: a request that arrives while a refresh
+    /// is in flight queues exactly one trailing round behind it, so a
+    /// mount burst mid-refresh collapses into one further status+disks
+    /// pass — never a concurrent child and never a dropped request.
+    /// The read-modify-write happens without an intervening await on the
+    /// main actor, so concurrent callers cannot both read a stale chain.
+    private var refreshChain: Task<Void, Never>?
+
     /// Runs the read-only commands and publishes the decoded read models.
-    /// Only ever called after the handshake passed; a failed refresh leaves
-    /// the previous snapshot untouched and records the failure in `phase`.
-    func refresh() {
+    /// The children run off the main actor under the runner's bounded
+    /// deadline; only the @Published updates happen here. Only ever
+    /// called after the handshake passed; a failed refresh leaves the
+    /// previous snapshot untouched and records the failure in `phase`.
+    func refresh() async {
+        let previous = refreshChain
+        let round = Task { [weak self] in
+            await previous?.value
+            await self?.performRefresh()
+        }
+        refreshChain = round
+        await round.value
+    }
+
+    private func performRefresh() async {
         guard phase == .ready else { return }
         isRefreshing = true
         defer { isRefreshing = false }
         do {
-            let status = try Contract.decodeStatus(runner.run(["status", "--json"]))
-            let disks = try Contract.decodeDisks(runner.run(["disks", "--json"]))
+            let statusData = try await runner.runBounded(["status", "--json"]).get()
+            let disksData = try await runner.runBounded(["disks", "--json"]).get()
+            let status = try Contract.decodeStatus(statusData)
+            let disks = try Contract.decodeDisks(disksData)
             self.status = status
             self.disks = disks
             lastChecked = now()
@@ -220,17 +245,17 @@ final class AppState: ObservableObject {
             guard let self else { return }
             try? await Task.sleep(nanoseconds: UInt64(self.debounceInterval * 1_000_000_000))
             guard !Task.isCancelled else { return }
-            self.refresh()
+            await self.refresh()
         }
     }
 
     /// Recovery path after a contract mismatch or CLI failure: rerun the
     /// handshake (e.g. after the user fixed a CLI path override).
-    func retryHandshake() {
+    func retryHandshake() async {
         phase = .handshaking
         didStart = false
         debounceTask?.cancel()
-        startIfNeeded()
+        await startIfNeeded()
     }
 
     /// Any broken link that deserves the user's attention.
@@ -274,7 +299,9 @@ final class AppState: ObservableObject {
                 case let .captured(capture):
                     if capture.exitStatus == 0 {
                         self.writePhase = .idle
-                        self.refresh()
+                        // The refresh runs off the main actor; fire and
+                        // forget — the read models update when it lands.
+                        Task { await self.refresh() }
                     } else {
                         let message = String(decoding: capture.stderr, as: UTF8.self)
                             .trimmingCharacters(in: .whitespacesAndNewlines)

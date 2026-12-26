@@ -68,17 +68,17 @@ final class Q01SettingsInvalidCliPathTests: XCTestCase {
         return url
     }
 
-    private func startedApp(version: Data? = nil) -> AppState {
+    private func startedApp(version: Data? = nil) async -> AppState {
         let runner = FakeCLIRunner(responses: [
             "version": .success(version ?? Data(versionJSON.utf8)),
             "status": .success(Data(healthyStatusJSON.utf8)),
             "disks": .success(Data(emptyDisksJSON.utf8)),
         ])
-        return AppState.started(runner: runner)
+        return await AppState.started(runner: runner)
     }
 
-    private func failedApp() -> AppState {
-        AppState.started(runner: FakeCLIRunner(responses: [
+    private func failedApp() async -> AppState {
+        await AppState.started(runner: FakeCLIRunner(responses: [
             "version": .failure(ContractError.binaryNotFound(path: "/missing/cli")),
         ]))
     }
@@ -203,8 +203,8 @@ final class Q01SettingsInvalidCliPathTests: XCTestCase {
     /// The handshake has answered, so Settings must stop showing the
     /// "checking…" placeholder, must state the CLI is unavailable, and must
     /// name the recovery that matches the stored path state.
-    func testFailedHandshakePaneIsTruthfulAndNamesTheRecovery() throws {
-        let app = failedApp()
+    func testFailedHandshakePaneIsTruthfulAndNamesTheRecovery() async throws {
+        let app = await failedApp()
         guard case .failed = app.phase else {
             return XCTFail("expected a failed handshake, got \(app.phase)")
         }
@@ -232,8 +232,8 @@ final class Q01SettingsInvalidCliPathTests: XCTestCase {
 
     /// Healthy handshake: the version is named, no placeholder and no
     /// recovery noise clutter the default pane.
-    func testReadyPaneNamesTheVersionWithoutPlaceholders() throws {
-        let app = startedApp()
+    func testReadyPaneNamesTheVersionWithoutPlaceholders() async throws {
+        let app = await startedApp()
         XCTAssertEqual(app.phase, .ready)
         let texts = try labelsOf(SettingsView().environmentObject(app))
         XCTAssertTrue(texts.contains { $0.contains("q01") }, "the CLI version is shown: \(texts)")

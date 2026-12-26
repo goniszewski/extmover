@@ -460,7 +460,7 @@ struct ManagerView: View {
                 state: app,
                 selectedEntry: app.status?.entries.first { $0.id == app.selectedEntryID }
             )
-            Button("Refresh") { app.refresh() }
+            Button("Refresh") { Task { await app.refresh() } }
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(app.phase != .ready)
         }
@@ -496,7 +496,7 @@ struct ManagerView: View {
                 GateCard(icon: "exclamationmark.shield.fill", tint: .red,
                          title: "Contract version mismatch",
                          detail: "This app expects contract v\(expected); the bundled CLI reports v\(received). Operation surfaces are disabled until they match.",
-                         actionTitle: "Retry handshake") { app.retryHandshake() }
+                         actionTitle: "Retry handshake") { Task { await app.retryHandshake() } }
             }
             .padding()
         case let .failed(message):
@@ -504,7 +504,7 @@ struct ManagerView: View {
                 GateCard(icon: "xmark.shield.fill", tint: .red,
                          title: "Bundled CLI unavailable",
                          detail: message,
-                         actionTitle: "Retry handshake") { app.retryHandshake() }
+                         actionTitle: "Retry handshake") { Task { await app.retryHandshake() } }
             }
             .padding()
         case .ready:

@@ -10,7 +10,29 @@ import Foundation
 protocol CLIRunning {
     /// Runs the CLI with the given arguments and returns stdout.
     /// Throws `ContractError` on a missing binary or nonzero exit.
+    /// Synchronous and unbounded: production callers must use
+    /// `runBounded` instead so a slow or wedged child can never block
+    /// the calling actor.
     func run(_ args: [String]) throws -> Data
+
+    /// Bounded asynchronous read path (handshake, refresh, presets):
+    /// the child runs off the calling actor under a finite deadline,
+    /// and a wedged child is terminated (TERM, then KILL) and reaped
+    /// rather than blocking the caller forever. Returns stdout on
+    /// exit 0; failures carry `ContractError` (nonzero exit, missing
+    /// or non-executable binary, deadline).
+    func runBounded(_ args: [String]) async -> Result<Data, Error>
+}
+
+extension CLIRunning {
+    /// Default for instant fake/fixture runners: detach the synchronous
+    /// run so the calling actor stays responsive even against a
+    /// deliberately slow fake. Child-spawning runners override this
+    /// with the bounded implementation (ProcessCLIRunner does), which
+    /// adds the finite deadline and owned-child termination.
+    func runBounded(_ args: [String]) async -> Result<Data, Error> {
+        await Task.detached(priority: .utility) { Result { try self.run(args) } }.value
+    }
 }
 
 /// Spawns a real extmover binary and captures its stdout.
@@ -20,6 +42,11 @@ struct ProcessCLIRunner: CLIRunning {
     /// directory in tests; production leaves it inherited so the CLI finds
     /// the user's real registry.
     var environment: [String: String]?
+    /// Deadline for one bounded read-only child. Matches
+    /// DiagnosticRunner's default: a spinning disk or network volume must
+    /// surface an error within half a minute, never wedge the caller
+    /// forever. Injectable so tests can use a short deadline.
+    var readTimeout: TimeInterval = 30
 
     static func bundled() -> ProcessCLIRunner? {
         // The CLI is embedded (signed ad-hoc) at
@@ -112,6 +139,52 @@ struct ProcessCLIRunner: CLIRunning {
                                      reason: "permission denied (file is not executable)")
         }
         return .cliNotExecutable(path: path, reason: nsError.localizedDescription)
+    }
+
+    /// The bounded read path: the same child, spawned through
+    /// DiagnosticRunner's owned-child machinery — off the calling actor,
+    /// both pipes drained concurrently under the byte cap, a finite
+    /// deadline, and TERM-then-KILL of exactly the owned child on
+    /// timeout or cancellation. Exit 0 returns stdout; a nonzero exit
+    /// keeps the CLI's stderr verbatim, exactly like the synchronous
+    /// path.
+    func runBounded(_ args: [String]) async -> Result<Data, Error> {
+        let bounded = DiagnosticRunner(executableURL: executableURL, environment: environment)
+        let result = await bounded.runOwned(executableURL: executableURL,
+                                            arguments: args,
+                                            timeout: readTimeout)
+        switch result {
+        case let .captured(capture):
+            guard capture.exitStatus == 0 else {
+                return .failure(ContractError.cliFailed(
+                    exitCode: Int(capture.exitStatus),
+                    stderr: String(decoding: capture.stderr, as: UTF8.self)))
+            }
+            return .success(capture.stdout)
+        case let .unavailable(failure):
+            return .failure(mapReadFailure(failure))
+        }
+    }
+
+    /// Maps the bounded machinery's explicit non-answers onto the
+    /// contract's error vocabulary, honestly: a missing binary is
+    /// `binaryNotFound`, a non-executable one `cliNotExecutable`, the
+    /// deadline `cliTimedOut`.
+    private func mapReadFailure(_ failure: DiagnosticUnavailable) -> ContractError {
+        switch failure {
+        case let .launchFailed(path, reason):
+            return FileManager.default.fileExists(atPath: path)
+                ? .cliNotExecutable(path: path, reason: reason)
+                : .binaryNotFound(path: path)
+        case .timedOut:
+            return .cliTimedOut(path: executableURL.path, after: readTimeout)
+        case let .outputOverflow(limit):
+            return .malformed("the CLI's answer exceeded the \(limit)-byte output cap")
+        case .cancelled:
+            return .malformed("the read-only call was cancelled before an answer arrived")
+        case let .refusedSource(source):
+            return .malformed("refused argument: \(source)")
+        }
     }
 }
 

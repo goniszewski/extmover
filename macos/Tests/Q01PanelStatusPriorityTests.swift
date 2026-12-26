@@ -119,13 +119,13 @@ final class Q01PanelStatusPriorityTests: XCTestCase {
         ]
     }
 
-    private func startedApp(status: Data, disks: Data, version: Data? = nil) -> AppState {
+    private func startedApp(status: Data, disks: Data, version: Data? = nil) async -> AppState {
         let runner = FakeCLIRunner(responses: [
             "version": .success(version ?? Data(versionJSON.utf8)),
             "status": .success(status),
             "disks": .success(disks),
         ])
-        return AppState.started(runner: runner)
+        return await AppState.started(runner: runner)
     }
 
     // MARK: - Rendered-order lens
@@ -191,7 +191,7 @@ final class Q01PanelStatusPriorityTests: XCTestCase {
     /// disk, each reading "name: X% free, N links"; the expectations below
     /// match those card labels exactly and still pin the ordering — every
     /// card must follow the verdict.
-    func testEveryReadyScenarioLeadsWithAttentionBeforeVolumeInformation() throws {
+    func testEveryReadyScenarioLeadsWithAttentionBeforeVolumeInformation() async throws {
         let expectations: [String: (verdict: String, volume: [String])] = [
             "healthy": ("All 3 links healthy", ["Backup SSD: 50% free, 3 links"]),
             "sleeping": ("5 links healthy, 3 sleeping entries", ["Backup SSD: 50% free, 2 links"]),
@@ -206,7 +206,7 @@ final class Q01PanelStatusPriorityTests: XCTestCase {
         for (name, pair) in scenarios.sorted(by: { $0.key < $1.key })
         where expectations[name] != nil {
             let expected = expectations[name]!
-            let app = startedApp(status: pair.status, disks: pair.disks)
+            let app = await startedApp(status: pair.status, disks: pair.disks)
             XCTAssertEqual(app.phase, .ready, "\(name): scenario must reach ready")
             capturePNG(app, name: name)
 
@@ -231,13 +231,13 @@ final class Q01PanelStatusPriorityTests: XCTestCase {
 
     /// The broken scenario carries the actionable state in the verdict the
     /// user reads first; sleeping alone never claims attention.
-    func testBrokenLeadsAndSleepingStaysQuiet() throws {
-        let broken = startedApp(status: scenarios["broken"]!.status,
+    func testBrokenLeadsAndSleepingStaysQuiet() async throws {
+        let broken = await startedApp(status: scenarios["broken"]!.status,
                                 disks: scenarios["broken"]!.disks)
         XCTAssertTrue(broken.needsAttention)
         XCTAssertFalse(broken.onlySleeping)
 
-        let sleeping = startedApp(status: scenarios["sleeping"]!.status,
+        let sleeping = await startedApp(status: scenarios["sleeping"]!.status,
                                   disks: scenarios["sleeping"]!.disks)
         XCTAssertFalse(sleeping.needsAttention, "sleeping is not attention by definition")
         XCTAssertTrue(sleeping.onlySleeping)
@@ -246,10 +246,10 @@ final class Q01PanelStatusPriorityTests: XCTestCase {
     /// No disk data (every disk asleep or none attached) keeps the volume
     /// slot in place with one concise truthful line — it never silently
     /// vanishes from the compact summary.
-    func testNoDiskDataKeepsOneConciseVolumeLine() throws {
+    func testNoDiskDataKeepsOneConciseVolumeLine() async throws {
         for name in ["nodisks", "empty"] {
             let pair = scenarios[name]!
-            let app = startedApp(status: pair.status, disks: pair.disks)
+            let app = await startedApp(status: pair.status, disks: pair.disks)
             XCTAssertEqual(app.phase, .ready, "\(name): scenario must reach ready")
             capturePNG(app, name: name)
 
@@ -274,10 +274,10 @@ final class Q01PanelStatusPriorityTests: XCTestCase {
 
     /// Refresh pending: a refresh never blanks the compact summary — the
     /// last snapshot stays on screen with its verdict and volume line.
-    func testRefreshPendingKeepsLastSnapshotReadable() throws {
+    func testRefreshPendingKeepsLastSnapshotReadable() async throws {
         let pair = scenarios["broken"]!
-        let app = startedApp(status: pair.status, disks: pair.disks)
-        app.refresh()
+        let app = await startedApp(status: pair.status, disks: pair.disks)
+        await app.refresh()
         XCTAssertEqual(app.refreshCount, 2, "the explicit second refresh completes")
         XCTAssertFalse(app.isRefreshing)
         let labels = try panelLabels(app)
@@ -287,8 +287,8 @@ final class Q01PanelStatusPriorityTests: XCTestCase {
 
     /// Fail-closed: without a passed handshake only the gate card is shown —
     /// no verdict, no volume line, no footer.
-    func testGateCardReplacesDataWhenContractMismatches() throws {
-        let app = startedApp(status: scenarios["healthy"]!.status,
+    func testGateCardReplacesDataWhenContractMismatches() async throws {
+        let app = await startedApp(status: scenarios["healthy"]!.status,
                              disks: scenarios["healthy"]!.disks,
                              version: Data(mismatchJSON.utf8))
         guard case .contractMismatch = app.phase else {

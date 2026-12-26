@@ -238,7 +238,7 @@ final class Q03DiagnosticsScanHierarchyTests: XCTestCase {
 
     /// A started state over the golden status fixture (the Archive entry on
     /// it is the offline one), with the verify answer canned inline.
-    private func appWith(verify: Data) -> AppState {
+    private func appWith(verify: Data) async -> AppState {
         let app = AppState(
             runner: FakeCLIRunner(responses: [
                 "version": .success(Fixtures.data("version_v1")),
@@ -248,14 +248,14 @@ final class Q03DiagnosticsScanHierarchyTests: XCTestCase {
             now: { [pinnedNow] in pinnedNow },
             diagnosticRunner: FakeDiagnosticRunner(verify: .captured(
                 .json(String(decoding: verify, as: UTF8.self), exitStatus: 1))))
-        app.startIfNeeded()
+        await app.startIfNeeded()
         return app
     }
 
     /// The offline Archive entry from the status fixture, with its verify
     /// run to completion against the canned answer.
     private func offlineArchiveEntry(after verify: Data) async throws -> (AppState, StatusEntry) {
-        let app = appWith(verify: verify)
+        let app = await appWith(verify: verify)
         let entry = try XCTUnwrap(app.status?.entries.first { $0.id == TestEnvelopes.archiveID })
         XCTAssertFalse(entry.diskMounted, "the fixture entry must be the offline one")
         app.selectEntry(entry)
@@ -341,7 +341,7 @@ final class Q03DiagnosticsScanHierarchyTests: XCTestCase {
     /// keyboard-reachable Verify button survives the narrow layout.
     func testEmptyAndErrorStatesStayHonestAtNarrowWidth() async throws {
         // Empty: selected but never verified.
-        let idleApp = appWith(verify: Data())
+        let idleApp = await appWith(verify: Data())
         let entry = try XCTUnwrap(idleApp.status?.entries.first { $0.id == TestEnvelopes.archiveID })
         idleApp.selectEntry(entry)
         await DiagnosticTestPump.waitUntil { idleApp.diagnostics[entry.id]?.history != nil }

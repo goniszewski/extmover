@@ -189,9 +189,9 @@ final class Q03PanelUnknownVersusEmptyTests: XCTestCase {
     /// A refresh that fails after a good snapshot closes the gate and hides
     /// the last-good verdict: the panel must not keep displaying the old
     /// snapshot as if it were current.
-    func testFailedRefreshHidesLastGoodBehindTheGate() throws {
+    func testFailedRefreshHidesLastGoodBehindTheGate() async throws {
         let cli = runner(status: .success(brokenStatus), disks: .success(brokenDisks))
-        let app = AppState.started(runner: cli)
+        let app = await AppState.started(runner: cli)
         XCTAssertEqual(app.phase, .ready)
         XCTAssertEqual(app.refreshCount, 1)
         let freshLabels = try panelLabels(app)
@@ -201,7 +201,7 @@ final class Q03PanelUnknownVersusEmptyTests: XCTestCase {
         // The next refresh fails; the store keeps the last-good snapshot
         // (documented behavior) but the phase leaves ready.
         cli.responses["status"] = .failure(ContractError.cliFailed(exitCode: 1, stderr: "registry unreadable"))
-        app.refresh()
+        await app.refresh()
         guard case .failed = app.phase else {
             return XCTFail("expected failed phase, got \(app.phase)")
         }
@@ -221,14 +221,14 @@ final class Q03PanelUnknownVersusEmptyTests: XCTestCase {
     /// mismatch) keeps the stale data hidden; a retry that succeeds
     /// refetches and renders the fresh snapshot — the old verdict is
     /// replaced, never resurrected.
-    func testRetryKeepsStaleDataHiddenUntilARefetchedSnapshotArrives() throws {
+    func testRetryKeepsStaleDataHiddenUntilARefetchedSnapshotArrives() async throws {
         let cli = runner(status: .success(brokenStatus), disks: .success(brokenDisks))
-        let app = AppState.started(runner: cli)
+        let app = await AppState.started(runner: cli)
         XCTAssertEqual(app.refreshCount, 1)
 
         // First failure: status breaks, last-good stays in the store.
         cli.responses["status"] = .failure(ContractError.cliFailed(exitCode: 1, stderr: "gone"))
-        app.refresh()
+        await app.refresh()
         guard case .failed = app.phase else {
             return XCTFail("expected failed phase, got \(app.phase)")
         }
@@ -236,7 +236,7 @@ final class Q03PanelUnknownVersusEmptyTests: XCTestCase {
         // Retry into a contract mismatch: still gated, still no stale data.
         cli.responses["version"] = .success(Data(Self.mismatchJSON.utf8))
         cli.responses["status"] = .success(brokenStatus)
-        app.retryHandshake()
+        await app.retryHandshake()
         XCTAssertEqual(app.phase, .contractMismatch(expected: 1, received: 2))
         let mismatchLabels = try panelLabels(app)
         XCTAssertTrue(mismatchLabels.contains { $0.contains("Contract version mismatch") },
@@ -251,7 +251,7 @@ final class Q03PanelUnknownVersusEmptyTests: XCTestCase {
         cli.responses["status"] = .success(statusEnvelope([
             entryJSON(11, "ok"), entryJSON(12, "ok"), entryJSON(13, "ok"),
         ], ok: 3, offline: 0, bs: 0, be: 0, bb: 0))
-        app.retryHandshake()
+        await app.retryHandshake()
         XCTAssertEqual(app.phase, .ready)
         XCTAssertEqual(app.refreshCount, 2, "recovery refetches; it does not resurrect")
         XCTAssertEqual(cli.calls.map { $0.first }.suffix(4), ["version", "status", "disks", "presets"],
@@ -269,8 +269,8 @@ final class Q03PanelUnknownVersusEmptyTests: XCTestCase {
     /// healthy and the no-disk line without a link count. This test and
     /// testNilStatusRendersOnlyTheUnknownGate together pin the boundary:
     /// exactly one of the two copies is on screen in each state.
-    func testEmptyRegistryRendersItsOwnCopyNeverTheUnknownGate() throws {
-        let app = AppState.started(runner: runner(status: .success(emptyStatus),
+    func testEmptyRegistryRendersItsOwnCopyNeverTheUnknownGate() async throws {
+        let app = await AppState.started(runner: runner(status: .success(emptyStatus),
                                                   disks: .success(emptyDisks)))
         XCTAssertEqual(app.phase, .ready)
 
@@ -291,11 +291,11 @@ final class Q03PanelUnknownVersusEmptyTests: XCTestCase {
 
     /// The no-disk line's accessibility text names both facts: no mounted
     /// disks and how many links stay tracked (the links survive asleep).
-    func testNoDiskAccessibilityTextNamesLinksAndAbsence() throws {
+    func testNoDiskAccessibilityTextNamesLinksAndAbsence() async throws {
         let status = statusEnvelope([
             entryJSON(21, "ok"), entryJSON(22, "ok"), entryJSON(23, "ok"),
         ], ok: 3, offline: 0, bs: 0, be: 0, bb: 0)
-        let app = AppState.started(runner: runner(status: .success(status),
+        let app = await AppState.started(runner: runner(status: .success(status),
                                                   disks: .success(emptyDisks)))
         XCTAssertEqual(app.phase, .ready)
 
