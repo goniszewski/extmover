@@ -45,6 +45,46 @@ var (
 // listExternal is a seam so tests can pin the mounted-volume list.
 var listExternal = disks.ListExternal
 
+// Mover entry-point seams, replaceable in tests to capture the options each
+// command passes (notably the cancellation context) without running a real
+// operation.
+var (
+	moverMove    = mover.Move
+	moverRestore = mover.Restore
+	moverUndo    = mover.Undo
+)
+
+// interruptContext mirrors the plan command's SIGINT handling for the
+// mutating commands: the first SIGINT cancels the context — the engine
+// stops at the next safe phase boundary and cleans up its staging — and
+// default signal handling is restored so a second SIGINT kills the process
+// outright. ADR-0001 intended exactly this wiring; without it Ctrl-C hard
+// killed the process mid-copy and stranded staging with no cleanup.
+func interruptContext() (context.Context, context.CancelFunc) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+	return ctx, stop
+}
+
+// interrupted reports a SIGINT-cancelled operation and returns 130, the
+// conventional SIGINT exit code (matching the plan command). In JSON mode
+// it emits an error-member envelope so machine consumers see the
+// interruption too. The engine only honors cancellation before publishing,
+// so an interrupted operation never left a half-published state.
+func interrupted(w io.Writer, cmd string, asJSON bool, err error) int {
+	if asJSON {
+		if writeErr := contract.Write(w, cmd, map[string]any{"error": "interrupted: " + err.Error()}); writeErr != nil {
+			fmt.Fprintln(os.Stderr, "error:", writeErr)
+		}
+	} else {
+		fmt.Fprintf(os.Stderr, "%s: interrupted — stopped at a safe boundary before publishing; partial copies were cleaned up\n", cmd)
+	}
+	return 130
+}
+
 // internalVolume is a seam so tests can pin the internal-storage read.
 var internalVolume = disks.Internal
 
@@ -362,7 +402,10 @@ func runMove(w io.Writer, args []string) int {
 	// unaffected; the hard capacity refusal lives in the plan.
 	reg, _ := registry.Load()
 	warnVol := vol
-	entry, err := mover.Move(mover.MoveOptions{
+	ctx, stop := interruptContext()
+	defer stop()
+	entry, err := moverMove(mover.MoveOptions{
+		Context:     ctx,
 		Source:      abs,
 		Destination: dst,
 		DiskUUID:    vol.UUID,
@@ -388,6 +431,9 @@ func runMove(w io.Writer, args []string) int {
 		},
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			return interrupted(w, "move", mf.asJSON, err)
+		}
 		return moveError(w, &mf, err)
 	}
 
@@ -671,8 +717,11 @@ func runUndo(w io.Writer, args []string) int {
 		fmt.Fprintf(w, "Undoing move %s ← %s\n", e.Source, e.ExternalPath)
 	}
 
-	if err := mover.Undo(mover.UndoOptions{
-		Entry: e,
+	ctx, stop := interruptContext()
+	defer stop()
+	if err := moverUndo(mover.UndoOptions{
+		Context: ctx,
+		Entry:   e,
 		ProgressFn: func(line string) {
 			if !uf.asJSON {
 				fmt.Fprintln(w, line)
@@ -688,6 +737,9 @@ func runUndo(w io.Writer, args []string) int {
 			}
 		},
 	}); err != nil {
+		if ctx.Err() != nil {
+			return interrupted(w, "undo", uf.asJSON, err)
+		}
 		return undoError(w, &uf, e, err)
 	}
 
@@ -1581,7 +1633,10 @@ func runRestore(w io.Writer, args []string) int {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
 	}
-	if err := mover.Restore(mover.RestoreOptions{
+	ctx, stop := interruptContext()
+	defer stop()
+	if err := moverRestore(mover.RestoreOptions{
+		Context:  ctx,
 		Entry:    e,
 		KeepCopy: rf.keep,
 		ProgressFn: func(line string) {
@@ -1599,6 +1654,9 @@ func runRestore(w io.Writer, args []string) int {
 			}
 		},
 	}); err != nil {
+		if ctx.Err() != nil {
+			return interrupted(w, "restore", rf.asJSON, err)
+		}
 		if rf.asJSON {
 			writeRestoreJSON(w, restorePayload{Admissible: false, Error: err.Error()})
 			return 1
@@ -2831,8 +2889,14 @@ func runProfileApply(w io.Writer, args []string) int {
 		return 1
 	}
 
+	ctx, stop := interruptContext()
+	defer stop()
 	results, failures := applyResolved(resolved, *parallel, func(r profiles.ResolvedEntry) error {
-		_, err := mover.Move(mover.MoveOptions{
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		_, err := moverMove(mover.MoveOptions{
+			Context:     ctx,
 			Source:      r.ExpandedSource,
 			Destination: r.ResolvedDest,
 			DiskUUID:    r.VolumeUUID,
@@ -2840,6 +2904,9 @@ func runProfileApply(w io.Writer, args []string) int {
 		})
 		return err
 	})
+	if ctx.Err() != nil {
+		return interrupted(w, "profile apply", *asJSON, ctx.Err())
+	}
 
 	if *asJSON {
 		payload := map[string]any{

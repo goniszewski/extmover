@@ -29,7 +29,7 @@ Replaces the one-shot `move-and-symlink.zsh` pattern with full tracking: every m
 
 ### Safe Core (P0)
 
-- **Cancellation** — every move, restore, and undo accepts `context.Context`; Ctrl-C kills the copy subprocess mid-operation and cleans up partial copies automatically
+- **Cancellation** — every move, restore, and undo accepts `context.Context`, and the CLI wires SIGINT into it: the first Ctrl-C stops the operation at the next safe phase boundary (before anything is published), kills the copy subprocess, and cleans up partial copies automatically, exiting 130; a second Ctrl-C kills the process outright. (Quitting the TUI mid-operation is still a hard process kill; crash recovery via pending-move records covers it.)
 - **Crash recovery** — pending-move intent records survive process crashes; `extmover repair --plan` inspects interrupted operations read-only
 - **Structured progress** — phase-aware progress events (manifest → copy → verify → publish → register → reclaim) with byte and file counts, available via `ProgressCallback` for CLI, TUI, and future GUI consumers
 - **Filesystem limits warnings** — detects when the destination filesystem (exFAT, FAT32, NTFS) cannot preserve xattrs, resource forks, ACLs, sparse files, or case-sensitive names, and warns before the copy

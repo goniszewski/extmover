@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- CLI cancellation wiring (ADR-0001): `move`, `restore`, `undo`, and
+  `profile apply` now pass a SIGINT-cancelled context to the engine — the
+  first Ctrl-C stops at a safe phase boundary, cleans up partial copies,
+  and exits 130 (previously Ctrl-C hard-killed the process mid-copy and
+  stranded staging; the engine's cancellation was unreachable from every
+  shipped entry point).
 - `doctor --json` emits a `doctor` contract envelope (entries read model,
   problems count, size re-measurement outcome) — the flag its completions
   and README always advertised but the command silently ignored.
