@@ -112,6 +112,19 @@ func newMoveModel(vols []disks.Volume, reg *registry.Registry) moveModel {
 	l.Title = "Select destination disk"
 	l.SetShowHelp(false)
 
+	// Pre-select the registry's default disk when it is mounted and present
+	// in the list, matching the CLI's selectMoveVolume: the default wins
+	// over the first mounted volume. A default that is not mounted (or no
+	// default at all) leaves the cursor at the first volume.
+	if reg != nil && reg.DefaultDiskUUID != "" {
+		for i, v := range vols {
+			if v.UUID == reg.DefaultDiskUUID {
+				l.Select(i)
+				break
+			}
+		}
+	}
+
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
 
