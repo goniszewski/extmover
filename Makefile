@@ -25,6 +25,11 @@ install: build
 		mkdir -p $(HOME)/.local/share/man/man1 && \
 		install -m 644 docs/extmover.1 $(HOME)/.local/share/man/man1/extmover.1 && \
 		echo "Installed man page to $(HOME)/.local/share/man/man1/extmover.1"; \
+		echo "Note: macOS does not search ~/.local/share/man by default"; \
+		echo "(manpath lists /usr/share/man, /usr/local/share/man, ...). To read it:"; \
+		echo "  man -M $(HOME)/.local/share/man extmover"; \
+		echo "or add this to your shell profile for plain 'man extmover':"; \
+		echo "  export MANPATH=\"$(HOME)/.local/share/man:\$$MANPATH\""; \
 	fi
 	@echo "Installed to $(INSTALL_DIR)/extmover"
 
