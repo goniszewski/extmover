@@ -19,8 +19,10 @@ type disksPanelModel struct {
 	reg   *registry.Registry
 	// rowUUIDs holds each table row's volume UUID, mounted rows first, then
 	// registered-but-unmounted rows, so key actions can name the row under
-	// the cursor.
+	// the cursor. rowNames carries the matching display name for footer
+	// feedback.
 	rowUUIDs []string
+	rowNames []string
 	height   int
 	width    int
 }
@@ -81,6 +83,7 @@ func (m *disksPanelModel) refresh() {
 	seen := make(map[string]bool, len(m.vols))
 	rows := make([]table.Row, 0, len(m.vols))
 	m.rowUUIDs = make([]string, 0, len(m.vols))
+	m.rowNames = make([]string, 0, len(m.vols))
 	for _, v := range m.vols {
 		entries := 0
 		if m.reg != nil {
@@ -109,6 +112,7 @@ func (m *disksPanelModel) refresh() {
 			state.String(),
 		})
 		m.rowUUIDs = append(m.rowUUIDs, v.UUID)
+		m.rowNames = append(m.rowNames, v.Name)
 		seen[v.UUID] = true
 	}
 	// Registered destination volumes that are not mounted keep their place
@@ -139,6 +143,7 @@ func (m *disksPanelModel) refresh() {
 				disks.SpaceUnknown.String(),
 			})
 			m.rowUUIDs = append(m.rowUUIDs, e.DiskUUID)
+			m.rowNames = append(m.rowNames, name)
 		}
 	}
 	m.table.SetRows(rows)
@@ -171,19 +176,34 @@ func (m disksPanelModel) update(msg tea.Msg, app *App) (disksPanelModel, tea.Cmd
 	case tea.KeyMsg:
 		switch {
 		case key.Matches(msg, keys.Confirm):
-			// set selected disk as default
+			// Set the row under the cursor as the default disk. Rows
+			// include registered-but-unmounted volumes after the mounted
+			// ones, so the row is resolved through rowUUIDs (like the t
+			// key) instead of indexed into m.vols: an unmounted row must
+			// explain why nothing happened, not silently no-op.
 			idx := m.table.Cursor()
-			if idx < len(m.vols) {
-				uuid := m.vols[idx].UUID
-				reg, err := registry.Mutate(func(r *registry.Registry) error {
-					r.DefaultDiskUUID = uuid
-					return nil
-				})
-				if err != nil {
-					app.errMsg = err.Error()
-				} else {
-					app.reg = reg
-				}
+			if idx < 0 || idx >= len(m.rowUUIDs) {
+				return m, nil
+			}
+			name := m.rowNames[idx]
+			if idx >= len(m.vols) {
+				app.status = ""
+				app.errMsg = fmt.Sprintf("%s is not mounted — mount the disk before setting it as the default", name)
+				return m, nil
+			}
+			uuid := m.rowUUIDs[idx]
+			reg, err := registry.Mutate(func(r *registry.Registry) error {
+				r.DefaultDiskUUID = uuid
+				return nil
+			})
+			if err != nil {
+				app.status = ""
+				app.errMsg = err.Error()
+			} else {
+				app.reg = reg
+				m.reg = reg
+				app.errMsg = ""
+				app.status = fmt.Sprintf("Default disk set to %s", name)
 			}
 			return m, nil
 		case key.Matches(msg, keys.ToggleWarn):
