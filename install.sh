@@ -84,7 +84,8 @@ Next steps:
   extmover                                 # launch the TUI
   extmover service install && killall Finder   # Finder Quick Action
 
-The macOS app ships separately as a DMG on the release page
+The macOS app is a separate local build, not an automatic release
+asset: make -C macos dmg produces dist/Extmover-<version>.dmg
 (drag Extmover to Applications; ad-hoc signed — right-click → Open on
 first launch of a downloaded copy).
 EOF
