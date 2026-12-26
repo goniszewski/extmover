@@ -724,6 +724,14 @@ func Restore(opts RestoreOptions) error {
 		} else if err := os.RemoveAll(e.ExternalPath); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: could not remove external copy %s: %v\n", e.ExternalPath, err)
 		}
+	} else if opts.Untrack {
+		// KeepCopy with Untrack: the entry is gone, so the retained
+		// external copy is no longer managed by anything — say so
+		// loudly instead of letting it look like tracked data. (The
+		// copy itself was verified against the baseline before the
+		// swap; what is skipped with KeepCopy is only the deletion-time
+		// re-verify, which guards a deletion that does not happen.)
+		fmt.Fprintf(os.Stderr, "warning: external copy retained at %s per --keep; the entry is now untracked, so this copy is no longer managed — inspect it before deleting anything\n", e.ExternalPath)
 	}
 
 	cleanup()

@@ -131,3 +131,59 @@ func TestRestoreUntrackFailureRollsBack(t *testing.T) {
 	}
 	requireNotExist(t, fx.root+RestoreTmpSuffix, "restore marker")
 }
+
+// TestRestoreKeepCopyWarnsAboutUnmanagedCopy pins the --keep honesty
+// warning: with KeepCopy and Untrack, the retained external copy is no
+// longer managed by any registry entry, and the restore says so instead
+// of letting the copy look like tracked data. Without Untrack the entry
+// still manages the copy, so no warning is emitted.
+func TestRestoreKeepCopyWarnsAboutUnmanagedCopy(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	regPath := filepath.Join(home, "registry.json")
+	swapCommit(t, regPath)
+
+	fx := makeFidelityFixture(t, filepath.Join(home, "src", "item"))
+	dst := filepath.Join(home, "Volumes", "TestDisk", "item")
+	entry, err := Move(MoveOptions{Source: fx.root, Destination: dst})
+	if err != nil {
+		t.Fatalf("Move: %v", err)
+	}
+	seedRegistry(t, regPath, entry)
+
+	stderr := captureStderr(t, func() {
+		if err := Restore(RestoreOptions{Entry: entry, KeepCopy: true, Untrack: true}); err != nil {
+			t.Fatalf("Restore: %v", err)
+		}
+	})
+	if !strings.Contains(stderr, "no longer managed") {
+		t.Fatalf("stderr %q does not warn that the retained copy is unmanaged", stderr)
+	}
+	// The copy is retained and the entry is gone (from the seeded registry).
+	if _, err := os.Stat(dst); err != nil {
+		t.Fatalf("external copy not retained: %v", err)
+	}
+	reg, err := registry.MutatePath(regPath, func(*registry.Registry) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reg.FindByID(entry.ID) != nil {
+		t.Error("entry still registered after untracking keep-copy restore")
+	}
+
+	// Without Untrack the entry still manages the copy: no warning.
+	fx2 := makeFidelityFixture(t, filepath.Join(home, "src", "item2"))
+	dst2 := filepath.Join(home, "Volumes", "TestDisk", "item2")
+	entry2, err := Move(MoveOptions{Source: fx2.root, Destination: dst2})
+	if err != nil {
+		t.Fatalf("Move 2: %v", err)
+	}
+	stderr2 := captureStderr(t, func() {
+		if err := Restore(RestoreOptions{Entry: entry2, KeepCopy: true}); err != nil {
+			t.Fatalf("Restore 2: %v", err)
+		}
+	})
+	if strings.Contains(stderr2, "no longer managed") {
+		t.Fatalf("warning emitted although the entry still manages the copy: %q", stderr2)
+	}
+}
