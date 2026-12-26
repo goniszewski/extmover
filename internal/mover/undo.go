@@ -528,15 +528,16 @@ func commitUndo(r *registry.Registry, e *registry.Entry, swap undoSwap) error {
 	return nil
 }
 
-// rollbackUndoSwap puts the filesystem back to its pre-undo state after a
-// failed commit whose body may already have performed the swap (a registry
-// persist error after commitUndo returned nil). It is a no-op when the
+// rollbackUndoSwap puts the filesystem back to its pre-operation state
+// after a failed commit whose body may already have performed the swap (a
+// registry persist error after commitUndo returned nil, or a failed
+// registry untrack at the end of Restore). It is a no-op when the
 // source is still the symlink (the swap never happened or was already
-// rolled back inside commitUndo). Otherwise it moves the installed copy
-// back to the staging path and restores the parked symlink — or recreates
-// it — so a failed undo leaves the filesystem exactly as it found it. The
-// external copy is guaranteed intact here: Undo only removes it after a
-// successful commit.
+// rolled back inside the commit body). Otherwise it moves the installed
+// copy back to the staging path and restores the parked symlink — or
+// recreates it — so a failed operation leaves the filesystem exactly as
+// it found it. The external copy is guaranteed intact here: Restore and
+// Undo only remove it after the registry step succeeds.
 func rollbackUndoSwap(e *registry.Entry, swap undoSwap) error {
 	fi, err := os.Lstat(e.Source)
 	switch {

@@ -1639,6 +1639,7 @@ func runRestore(w io.Writer, args []string) int {
 		Context:  ctx,
 		Entry:    e,
 		KeepCopy: rf.keep,
+		Untrack:  true,
 		ProgressFn: func(line string) {
 			if !rf.asJSON {
 				fmt.Fprintln(w, line)
@@ -1664,21 +1665,10 @@ func runRestore(w io.Writer, args []string) int {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
 	}
-	// Only the removal is transactional: the restore copy itself can take
-	// minutes and must not hold the registry lock.
-	_, err = registry.Mutate(func(r *registry.Registry) error {
-		r.Remove(e.ID)
-		return nil
-	})
-	if err != nil {
-		if rf.asJSON {
-			writeRestoreJSON(w, restorePayload{Admissible: false, Error: err.Error()})
-			return 1
-		}
-		fmt.Fprintln(os.Stderr, "error:", err)
-		return 1
-	}
-
+	// The entry removal happened inside mover.Restore's own registry
+	// transaction (RestoreOptions.Untrack), before the external copy was
+	// deleted; a failure there rolled the swap back, so reaching this
+	// point means the restore and the untrack both committed.
 	journalEvent(journal.Record{
 		Event:        journal.Restore,
 		EntryID:      e.ID,

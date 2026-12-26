@@ -68,6 +68,14 @@ type RestoreOptions struct {
 	KeepCopy        bool
 	ProgressFn      func(line string)
 	ProgressCallback func(ProgressEvent)
+	// Untrack removes the entry inside a registry transaction after the
+	// swap succeeds and before the external copy is deleted. On failure
+	// the swap is rolled back (the parked symlink goes back, the staged
+	// copy returns to staging) and the external copy is left intact, so
+	// the refusal leaves the filesystem and registry exactly as they
+	// were. Callers that manage the registry themselves (the TUI) leave
+	// it false and untrack separately.
+	Untrack bool
 }
 
 // ctxOrBackground returns opts.Context, or context.Background() when nil,
@@ -607,6 +615,27 @@ func Restore(opts RestoreOptions) error {
 	if err := syncManifestDir(filepath.Dir(src)); err != nil {
 		keepMarker = true
 		return fmt.Errorf("restored copy installed at %q but syncing the original location failed: %w — external copy retained at %q; previous link at %q", src, err, e.ExternalPath, previousLink)
+	}
+
+	// Untrack inside a registry transaction, before the external copy is
+	// deleted: a persist failure here rolls the swap back, so the refusal
+	// leaves the symlink, the external copy, and the registry exactly as
+	// they were instead of stranding a stale entry that points at a
+	// deleted external path.
+	if opts.Untrack {
+		if _, err := seamCommit(func(r *registry.Registry) error {
+			if r.FindByID(e.ID) == nil {
+				return fmt.Errorf("entry %s is no longer in the registry", e.ID)
+			}
+			r.Remove(e.ID)
+			return nil
+		}); err != nil {
+			if rbErr := rollbackUndoSwap(e, undoSwap{staged: staged, previousLink: previousLink}); rbErr != nil {
+				keepMarker = true
+				return fmt.Errorf("restored copy installed at %q but the registry untrack failed: %w (rollback incomplete: %v; previous link retained at %q, restored copy at %q)", src, err, rbErr, previousLink, staged)
+			}
+			return fmt.Errorf("restore refused at the registry untrack: %w — rolled back: the symlink is restored at %q and the external copy at %q is intact", err, src, e.ExternalPath)
+		}
 	}
 
 	if !opts.KeepCopy {

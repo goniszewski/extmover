@@ -67,6 +67,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [ADR-0015](docs/adr/0015-automated-formula-updates.md).
 
 ### Fixed
+- Restore now untracks the registry entry inside the engine's own
+  transaction, before the external copy is deleted, and rolls the swap
+  back on failure — previously the CLI untracked in a separate step
+  afterwards, so a persist failure exited 1 with the restore fully done
+  and a stale entry pointing at a deleted external path (unrecoverable
+  without hand-editing the registry).
 - Remount repairs now re-anchor the stored manifest: after a disk remounts
   at a different path, `repair` verifies the content at the new path against
   the stored manifest (refusing on mismatch) and re-persists the manifest
