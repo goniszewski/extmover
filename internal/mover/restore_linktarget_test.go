@@ -201,7 +201,7 @@ func TestRestoreRefusesRealFileSwappedInDuringCopy(t *testing.T) {
 func TestRestoreRefusesOperationMarkers(t *testing.T) {
 	markers := map[string]string{
 		"restore staging": RestoreTmpSuffix,
-		"undo staging":    undoTempSuffix,
+		"undo staging":    UndoTmpSuffix,
 	}
 	for name, suffix := range markers {
 		t.Run(name, func(t *testing.T) {
