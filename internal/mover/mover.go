@@ -980,13 +980,28 @@ func rsyncDir(ctx context.Context, src, dst string, progressFn func(string)) err
 		for scanner.Scan() {
 			progressFn(scanner.Text())
 		}
-		return <-errCh
+		return attributeCopyError(ctx, <-errCh)
 	}
-	return cmd.Run()
+	return attributeCopyError(ctx, cmd.Run())
 }
 
 func dittoFile(ctx context.Context, src, dst string) error {
-	return exec.CommandContext(ctx, "ditto", src, dst).Run()
+	return attributeCopyError(ctx, exec.CommandContext(ctx, "ditto", src, dst).Run())
+}
+
+// attributeCopyError attributes a failed copy subprocess to the
+// cancellation when the context was cancelled: exec.CommandContext kills
+// the child on cancel, but Wait returns a bare "signal: killed"
+// *ExitError that does NOT wrap ctx.Err() (verified empirically on
+// go1.27), so without this the CLI would report a confusing generic
+// error with exit 1 instead of an honest interruption with exit 130.
+// A nil error passes through untouched — a copy that completed despite
+// the cancel is caught by the caller's post-copy ctx check.
+func attributeCopyError(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() != nil {
+		return fmt.Errorf("copy interrupted: %w", ctx.Err())
+	}
+	return err
 }
 
 // volumeRoot is a package-level seam so tests can inject volume-root

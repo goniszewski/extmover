@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"extmover/internal/registry"
 )
@@ -521,5 +522,94 @@ func TestUndoCancelBeforeCommit(t *testing.T) {
 	}
 	if reg.FindByID(entry.ID) == nil {
 		t.Error("registry entry removed despite the cancelled undo")
+	}
+}
+
+// TestCopySubprocessCancelAttributesCancellation pins the real-subprocess
+// cancellation path: exec.CommandContext kills the child on cancel, but
+// Wait returns a bare "signal: killed" *ExitError that does NOT wrap
+// ctx.Err() (verified empirically on go1.27) — without attributeCopyError
+// the CLI would report a generic error with exit 1 instead of an honest
+// interruption with exit 130. These tests run the REAL rsync/ditto
+// against a large file and cancel mid-copy; no seams are stubbed.
+func TestCopySubprocessCancelAttributesCancellation(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Large enough that the copy cannot finish before the cancel lands.
+	big := filepath.Join(src, "big.bin")
+	f, err := os.Create(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := make([]byte, 4<<20)
+	for i := 0; i < 64; i++ { // 256 MiB
+		if _, err := f.Write(chunk); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("ditto single file", func(t *testing.T) {
+		// ditto clone-copies instantly on APFS (same volume), so a
+		// mid-copy cancel is not reachable there; the attribution
+		// wrapper is identical for both copy tools and is unit-tested
+		// below. Here we only pin that an un-cancelled ditto succeeds.
+		dst := filepath.Join(root, "ditto-out")
+		if err := dittoFile(context.Background(), big, dst); err != nil {
+			t.Fatalf("dittoFile without cancel: %v", err)
+		}
+	})
+
+	t.Run("rsync directory", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(30*time.Millisecond, cancel)
+		dst := filepath.Join(root, "rsync-out")
+		err := rsyncDir(ctx, src, dst, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("rsyncDir error = %v, want errors.Is(context.Canceled)", err)
+		}
+	})
+
+	t.Run("rsync directory with progress", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(30*time.Millisecond, cancel)
+		dst := filepath.Join(root, "rsync-progress-out")
+		err := rsyncDir(ctx, src, dst, func(string) {})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("rsyncDir(progress) error = %v, want errors.Is(context.Canceled)", err)
+		}
+	})
+
+	t.Run("no cancel still succeeds", func(t *testing.T) {
+		dst := filepath.Join(root, "ditto-ok")
+		if err := dittoFile(context.Background(), big, dst); err != nil {
+			t.Fatalf("dittoFile without cancel: %v", err)
+		}
+	})
+}
+
+// TestAttributeCopyError pins the wrapper's three cases directly: a
+// failed subprocess under a cancelled context is attributed to the
+// cancellation (errors.Is holds), a failure with a live context passes
+// through untouched, and a nil error passes through (a copy that
+// completed despite the cancel is caught by the caller's post-copy
+// check, not here).
+func TestAttributeCopyError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := attributeCopyError(ctx, errors.New("signal: killed")); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled ctx: error = %v, want errors.Is(context.Canceled)", err)
+	}
+	if err := attributeCopyError(context.Background(), errors.New("disk full")); err == nil || err.Error() != "disk full" {
+		t.Errorf("live ctx: error = %v, want the original error untouched", err)
+	}
+	if err := attributeCopyError(ctx, nil); err != nil {
+		t.Errorf("nil error: got %v, want nil", err)
 	}
 }
