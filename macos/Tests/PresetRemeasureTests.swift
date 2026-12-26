@@ -26,14 +26,14 @@ final class PresetRemeasureTests: XCTestCase {
         }
     }
 
-    private func makeApp(_ diagnostics: DiagnosticRunning) -> AppState {
+    private func makeApp(_ diagnostics: DiagnosticRunning) async -> AppState {
         let runner = FakeCLIRunner(responses: [
             "version": .success(Fixtures.data("version_v1")),
             "status": .success(Fixtures.data("status_five_states")),
             "disks": .success(Fixtures.data("disks_v1")),
         ])
         let app = AppState(runner: runner, diagnosticRunner: diagnostics)
-        app.startIfNeeded()
+        await app.startIfNeeded()
         return app
     }
 
@@ -58,7 +58,7 @@ final class PresetRemeasureTests: XCTestCase {
 
     func testRemeasureDoesNothingWhenSizesNeverLoaded() async {
         let stub = StubDiagnostics(result: presetsResult())
-        let app = makeApp(stub)
+        let app = await makeApp(stub)
         XCTAssertEqual(app.phase, .ready)
         XCTAssertNil(app.presetSizes)
 
@@ -73,7 +73,7 @@ final class PresetRemeasureTests: XCTestCase {
 
     func testRemeasureReloadsSizesAlreadyOnDisplay() async {
         let stub = StubDiagnostics(result: presetsResult())
-        let app = makeApp(stub)
+        let app = await makeApp(stub)
 
         // The dashboard measured once, as its appear does.
         app.loadPresetSizes()

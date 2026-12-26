@@ -36,7 +36,7 @@ final class Q03DiagnosticEntryChangeRaceTests: XCTestCase {
      "summary":{"total":2,"ok":2,"offline":0,"broken_symlink":0,"broken_external":0,"broken_both":0}}
     """.utf8)
 
-    private func twinApp(_ diagnostics: FakeDiagnosticRunner) -> AppState {
+    private func twinApp(_ diagnostics: FakeDiagnosticRunner) async -> AppState {
         let cli = FakeCLIRunner(responses: [
             "version": .success(Fixtures.data("version_v1")),
             "status": .success(Self.twinNameStatus),
@@ -45,7 +45,7 @@ final class Q03DiagnosticEntryChangeRaceTests: XCTestCase {
         let app = AppState(runner: cli,
                            now: { Date(timeIntervalSince1970: 10_000) },
                            diagnosticRunner: diagnostics)
-        app.startIfNeeded()
+        await app.startIfNeeded()
         return app
     }
 
@@ -60,7 +60,7 @@ final class Q03DiagnosticEntryChangeRaceTests: XCTestCase {
     func testLateVerifyAnswerCannotCrossSameNamedSelectionSwitch() async {
         let diagnostics = FakeDiagnosticRunner()
         diagnostics.hold("verify")
-        let app = twinApp(diagnostics)
+        let app = await twinApp(diagnostics)
         let first = entry(Self.firstID, in: app)
         let second = entry(Self.secondID, in: app)
         XCTAssertEqual(first.sourceName, second.sourceName,
@@ -102,7 +102,7 @@ final class Q03DiagnosticEntryChangeRaceTests: XCTestCase {
     func testLateHistoryAnswerCannotCrossSameNamedSelectionSwitch() async {
         let diagnostics = FakeDiagnosticRunner()
         diagnostics.hold("history")
-        let app = twinApp(diagnostics)
+        let app = await twinApp(diagnostics)
         let first = entry(Self.firstID, in: app)
         let second = entry(Self.secondID, in: app)
 
@@ -152,7 +152,7 @@ final class Q03DiagnosticEntryChangeRaceTests: XCTestCase {
                                                              filesMatched: 7,
                                                              source: Self.firstSource))),
             history: .captured(.json(TestEnvelopes.emptyHistory)))
-        let app = twinApp(diagnostics)
+        let app = await twinApp(diagnostics)
         let first = entry(Self.firstID, in: app)
         let second = entry(Self.secondID, in: app)
 

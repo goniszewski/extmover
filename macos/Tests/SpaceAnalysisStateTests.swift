@@ -10,7 +10,7 @@ import XCTest
 final class SpaceAnalysisStateTests: XCTestCase {
     private let pinnedNow = Date(timeIntervalSince1970: 10_000)
 
-    private func appWith(diagnostics: FakeDiagnosticRunner) -> AppState {
+    private func appWith(diagnostics: FakeDiagnosticRunner) async -> AppState {
         let app = AppState(
             runner: FakeCLIRunner(responses: [
                 "version": .success(Fixtures.data("version_v1")),
@@ -19,18 +19,34 @@ final class SpaceAnalysisStateTests: XCTestCase {
             ]),
             now: { [pinnedNow] in pinnedNow },
             diagnosticRunner: diagnostics)
-        app.startIfNeeded()
+        await app.startIfNeeded()
         return app
     }
 
-    /// Pumps the run loop until the condition holds or the deadline passes.
-    private func pump(until condition: () -> Bool, seconds: TimeInterval = 5) -> Bool {
+    /// Pumps until the condition holds or the deadline passes. DELIBERATE
+    /// UPDATE: yields to the main actor instead of spinning RunLoop.main.
+    /// These test methods are async now (the handshake is awaited), so the
+    /// test method itself occupies the main actor — a RunLoop spin would
+    /// starve the very MainActor tasks the condition waits for. Awaiting
+    /// releases the actor between checks.
+    private func pump(until condition: () -> Bool, seconds: TimeInterval = 5) async -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline {
             if condition() { return true }
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 2_000_000)
         }
         return condition()
+    }
+
+    /// Asserts the pumped condition, hoisting the await out of XCTAssert's
+    /// autoclosure (which cannot be async).
+    @discardableResult
+    private func expectPump(_ condition: () -> Bool, _ message: String = "",
+                            seconds: TimeInterval = 5) async -> Bool {
+        let settled = await pump(until: condition, seconds: seconds)
+        XCTAssertTrue(settled, message)
+        return settled
     }
 
     private static func analyzeJSON(root: String, bytes: Int64) -> String {
@@ -68,15 +84,15 @@ final class SpaceAnalysisStateTests: XCTestCase {
 
     // MARK: - Survey lifecycle
 
-    func testAnalyzeLoadsReportThroughBoundedSeam() {
+    func testAnalyzeLoadsReportThroughBoundedSeam() async {
         let fake = FakeDiagnosticRunner(analyze: .captured(.json(Self.analyzeJSON(root: "/Users/test/Library", bytes: 4096))))
-        let app = appWith(diagnostics: fake)
+        let app = await appWith(diagnostics: fake)
 
         app.runAnalyze(path: "/Users/test/Library")
         guard case .running = app.analysis else {
             return XCTFail("analysis should be running, got \(app.analysis)")
         }
-        XCTAssertTrue(pump { if case .loaded = app.analysis { return true }; return false })
+        await expectPump( { if case .loaded = app.analysis { return true }; return false })
         guard case let .loaded(report) = app.analysis else {
             return XCTFail("analysis should be loaded, got \(app.analysis)")
         }
@@ -87,24 +103,24 @@ final class SpaceAnalysisStateTests: XCTestCase {
                        .analyze(path: "/Users/test/Library", depth: 3, maxNodes: 20_000))
     }
 
-    func testSupersededSurveyAnswerIsDropped() {
+    func testSupersededSurveyAnswerIsDropped() async {
         let fake = FakeDiagnosticRunner()
         fake.hold("analyze")
-        let app = appWith(diagnostics: fake)
+        let app = await appWith(diagnostics: fake)
 
         // Start the first survey and wait until its (held) call is
         // recorded before starting the second: task scheduling order is
         // not guaranteed, and releaseFirst below releases held calls in
         // recording order, so the two starts must be serialized.
         app.runAnalyze(path: "/first")
-        XCTAssertTrue(pump { fake.recordedCalls.count == 1 })
+        await expectPump( { fake.recordedCalls.count == 1 })
         app.runAnalyze(path: "/second")
-        XCTAssertTrue(pump { fake.recordedCalls.count == 2 })
+        await expectPump( { fake.recordedCalls.count == 2 })
 
         // The first (superseded) answer arrives late and must be dropped.
         XCTAssertTrue(fake.releaseFirst("analyze", with: .captured(.json(Self.analyzeJSON(root: "/first", bytes: 1)))))
         // Give the superseded task time to deliver its answer.
-        _ = pump(until: { false }, seconds: 0.3)
+        _ = await pump(until: { false }, seconds: 0.3)
         if case let .loaded(report) = app.analysis {
             return XCTFail("superseded answer must be dropped, got loaded \(report.path)")
         }
@@ -114,18 +130,18 @@ final class SpaceAnalysisStateTests: XCTestCase {
 
         // The current request's answer lands.
         XCTAssertTrue(fake.releaseFirst("analyze", with: .captured(.json(Self.analyzeJSON(root: "/second", bytes: 2)))))
-        XCTAssertTrue(pump { if case .loaded = app.analysis { return true }; return false })
+        await expectPump( { if case .loaded = app.analysis { return true }; return false })
         guard case let .loaded(report) = app.analysis else {
             return XCTFail("expected loaded, got \(app.analysis)")
         }
         XCTAssertEqual(report.path, "/second")
     }
 
-    func testFailedSurveySurfacesMessage() {
+    func testFailedSurveySurfacesMessage() async {
         let fake = FakeDiagnosticRunner(analyze: .unavailable(.timedOut))
-        let app = appWith(diagnostics: fake)
+        let app = await appWith(diagnostics: fake)
         app.runAnalyze(path: "/slow")
-        XCTAssertTrue(pump {
+        await expectPump( {
             if case .failed = app.analysis { return true }; return false
         })
         guard case let .failed(message, path) = app.analysis else {
@@ -135,19 +151,19 @@ final class SpaceAnalysisStateTests: XCTestCase {
         XCTAssertFalse(message.isEmpty)
     }
 
-    func testCancelAnalysisReturnsToIdle() {
+    func testCancelAnalysisReturnsToIdle() async {
         let fake = FakeDiagnosticRunner()
         fake.hold("analyze")
-        let app = appWith(diagnostics: fake)
+        let app = await appWith(diagnostics: fake)
         app.runAnalyze(path: "/Users/test")
-        XCTAssertTrue(pump { fake.recordedCalls.count == 1 })
+        await expectPump( { fake.recordedCalls.count == 1 })
         app.cancelAnalysis()
         guard case .idle = app.analysis else {
             return XCTFail("cancel must return to idle, got \(app.analysis)")
         }
         // A late answer after cancellation is dropped.
         fake.releaseAll(with: .captured(.json(Self.analyzeJSON(root: "/Users/test", bytes: 1))))
-        _ = pump(until: { false }, seconds: 0.3)
+        _ = await pump(until: { false }, seconds: 0.3)
         guard case .idle = app.analysis else {
             return XCTFail("late answer after cancel must be dropped, got \(app.analysis)")
         }
@@ -155,11 +171,11 @@ final class SpaceAnalysisStateTests: XCTestCase {
 
     // MARK: - Dashboard derivation
 
-    func testSuggestionsRankByMeasuredSize() {
+    func testSuggestionsRankByMeasuredSize() async {
         let fake = FakeDiagnosticRunner(presets: .captured(.json(Self.presetsJSON)))
-        let app = appWith(diagnostics: fake)
+        let app = await appWith(diagnostics: fake)
         app.loadPresetSizes()
-        XCTAssertTrue(pump { app.presetSizes != nil })
+        await expectPump( { app.presetSizes != nil })
 
         let suggestions = app.suggestions
         XCTAssertEqual(suggestions.count, 3)
@@ -171,8 +187,8 @@ final class SpaceAnalysisStateTests: XCTestCase {
         XCTAssertFalse(suggestions[1].regenerable)
     }
 
-    func testPotentialFreeBytesIsNilBeforeMeasurement() {
-        let app = appWith(diagnostics: FakeDiagnosticRunner())
+    func testPotentialFreeBytesIsNilBeforeMeasurement() async {
+        let app = await appWith(diagnostics: FakeDiagnosticRunner())
         XCTAssertNil(app.potentialFreeBytes)
         XCTAssertTrue(app.suggestions.isEmpty)
     }
@@ -194,11 +210,11 @@ final class SpaceAnalysisStateTests: XCTestCase {
         XCTAssertFalse(plain.iconHelpText.contains("Warning:"))
     }
 
-    func testSuggestionHelpTextAppendsPresetWarning() {
+    func testSuggestionHelpTextAppendsPresetWarning() async {
         let fake = FakeDiagnosticRunner(presets: .captured(.json(Self.presetsJSON)))
-        let app = appWith(diagnostics: fake)
+        let app = await appWith(diagnostics: fake)
         app.loadPresetSizes()
-        XCTAssertTrue(pump { app.presetSizes != nil })
+        await expectPump( { app.presetSizes != nil })
 
         guard let archives = app.suggestions.first(where: { $0.name == "Xcode Archives" }) else {
             return XCTFail("expected the Xcode Archives suggestion")
@@ -215,25 +231,25 @@ final class SpaceAnalysisStateTests: XCTestCase {
         XCTAssertFalse(npm.iconHelpText.contains("Warning:"))
     }
 
-    func testActivityFeedLoadsNewestLastAsEmitted() {
+    func testActivityFeedLoadsNewestLastAsEmitted() async {
         let fake = FakeDiagnosticRunner(historyAll: .captured(.json(Self.historyAllJSON)))
-        let app = appWith(diagnostics: fake)
+        let app = await appWith(diagnostics: fake)
         app.loadActivityFeed()
-        XCTAssertTrue(pump { app.activityFeed != nil })
+        await expectPump( { app.activityFeed != nil })
         XCTAssertEqual(app.activityFeed?.count, 2)
         // The CLI's own order is kept (oldest first); the view reverses.
         XCTAssertEqual(app.activityFeed?.first?.event, "move")
         XCTAssertEqual(app.activityFeed?.last?.event, "undo")
     }
 
-    func testAnalysisRequiresReadyPhaseAndRunner() {
+    func testAnalysisRequiresReadyPhaseAndRunner() async {
         // No diagnostic runner at all: every control stays truthfully inert.
         let app = AppState(runner: FakeCLIRunner(responses: [
             "version": .success(Fixtures.data("version_v1")),
             "status": .success(Fixtures.data("status_five_states")),
             "disks": .success(Fixtures.data("disks_v1")),
         ]), now: { [pinnedNow] in pinnedNow })
-        app.startIfNeeded()
+        await app.startIfNeeded()
         XCTAssertFalse(app.canRunAnalysis)
         app.runAnalyze(path: "/Users/test")
         guard case .idle = app.analysis else {
@@ -249,21 +265,21 @@ final class SpaceAnalysisStateTests: XCTestCase {
                       currentFile: nil, message: name)
     }
 
-    func testMeasurementPublishesProgressThenLoaded() {
+    func testMeasurementPublishesProgressThenLoaded() async {
         let fake = FakeDiagnosticRunner(presets: .captured(.json(Self.presetsJSON)))
         fake.hold("presets")
-        let app = appWith(diagnostics: fake)
+        let app = await appWith(diagnostics: fake)
 
         app.loadPresetSizes()
         guard case let .measuring(measured, total, _) = app.presetSizesPhase,
               measured == 0, total == 0 else {
             return XCTFail("measurement should start measuring, got \(app.presetSizesPhase)")
         }
-        XCTAssertTrue(pump { fake.recordedCalls.count == 1 })
+        await expectPump( { fake.recordedCalls.count == 1 })
 
         // Streamed per-candidate progress updates the published phase.
         fake.emitProgress(at: 0, Self.progressEvent(done: 1, total: 3, name: "Xcode DerivedData"))
-        XCTAssertTrue(pump {
+        await expectPump( {
             if case let .measuring(m, t, n) = app.presetSizesPhase {
                 return m == 1 && t == 3 && n == "Xcode DerivedData"
             }
@@ -272,16 +288,16 @@ final class SpaceAnalysisStateTests: XCTestCase {
 
         // The final answer lands: loaded, with the measured data.
         XCTAssertTrue(fake.releaseFirst("presets", with: .captured(.json(Self.presetsJSON))))
-        XCTAssertTrue(pump { app.presetSizesPhase == .loaded })
+        await expectPump( { app.presetSizesPhase == .loaded })
         XCTAssertEqual(app.presetSizes?.count, 3)
     }
 
-    func testMeasurementFailureSurfacesReason() {
+    func testMeasurementFailureSurfacesReason() async {
         let fake = FakeDiagnosticRunner(presets: .unavailable(.timedOut))
-        let app = appWith(diagnostics: fake)
+        let app = await appWith(diagnostics: fake)
 
         app.loadPresetSizes()
-        XCTAssertTrue(pump {
+        await expectPump( {
             if case .failed = app.presetSizesPhase { return true }; return false
         })
         guard case let .failed(message) = app.presetSizesPhase else {
@@ -291,14 +307,14 @@ final class SpaceAnalysisStateTests: XCTestCase {
         XCTAssertNil(app.presetSizes)
     }
 
-    func testMeasurementWithoutRunnerFailsTruthfully() {
+    func testMeasurementWithoutRunnerFailsTruthfully() async {
         // A click that cannot run must surface a reason, never no-op.
         let app = AppState(runner: FakeCLIRunner(responses: [
             "version": .success(Fixtures.data("version_v1")),
             "status": .success(Fixtures.data("status_five_states")),
             "disks": .success(Fixtures.data("disks_v1")),
         ]), now: { [pinnedNow] in pinnedNow })
-        app.startIfNeeded()
+        await app.startIfNeeded()
         XCTAssertFalse(app.canRunAnalysis)
 
         app.loadPresetSizes()
@@ -308,19 +324,19 @@ final class SpaceAnalysisStateTests: XCTestCase {
         XCTAssertFalse(message.isEmpty)
     }
 
-    func testSupersededMeasurementAnswerIsDropped() {
+    func testSupersededMeasurementAnswerIsDropped() async {
         let fake = FakeDiagnosticRunner()
         fake.hold("presets")
-        let app = appWith(diagnostics: fake)
+        let app = await appWith(diagnostics: fake)
 
         app.loadPresetSizes()
-        XCTAssertTrue(pump { fake.recordedCalls.count == 1 })
+        await expectPump( { fake.recordedCalls.count == 1 })
         app.loadPresetSizes()
-        XCTAssertTrue(pump { fake.recordedCalls.count == 2 })
+        await expectPump( { fake.recordedCalls.count == 2 })
 
         // The superseded run's late answer must not land.
         XCTAssertTrue(fake.releaseFirst("presets", with: .captured(.json(Self.presetsJSON))))
-        _ = pump(until: { false }, seconds: 0.3)
+        _ = await pump(until: { false }, seconds: 0.3)
         XCTAssertNil(app.presetSizes)
         guard case .measuring = app.presetSizesPhase else {
             return XCTFail("superseded answer changed the phase, got \(app.presetSizesPhase)")
@@ -328,23 +344,23 @@ final class SpaceAnalysisStateTests: XCTestCase {
 
         // The current run's answer lands.
         XCTAssertTrue(fake.releaseFirst("presets", with: .captured(.json(Self.presetsJSON))))
-        XCTAssertTrue(pump { app.presetSizesPhase == .loaded })
+        await expectPump( { app.presetSizesPhase == .loaded })
         XCTAssertEqual(app.presetSizes?.count, 3)
     }
 
-    func testStaleProgressEventIsDropped() {
+    func testStaleProgressEventIsDropped() async {
         let fake = FakeDiagnosticRunner()
         fake.hold("presets")
-        let app = appWith(diagnostics: fake)
+        let app = await appWith(diagnostics: fake)
 
         app.loadPresetSizes()
-        XCTAssertTrue(pump { fake.recordedCalls.count == 1 })
+        await expectPump( { fake.recordedCalls.count == 1 })
         app.loadPresetSizes()
-        XCTAssertTrue(pump { fake.recordedCalls.count == 2 })
+        await expectPump( { fake.recordedCalls.count == 2 })
 
         // Progress from the superseded request (handler 0) is dropped.
         fake.emitProgress(at: 0, Self.progressEvent(done: 2, total: 3, name: "Stale"))
-        _ = pump(until: { false }, seconds: 0.3)
+        _ = await pump(until: { false }, seconds: 0.3)
         guard case let .measuring(measured, total, name) = app.presetSizesPhase else {
             return XCTFail("expected measuring, got \(app.presetSizesPhase)")
         }
@@ -354,7 +370,7 @@ final class SpaceAnalysisStateTests: XCTestCase {
 
         // Progress from the current request (handler 1) applies.
         fake.emitProgress(at: 1, Self.progressEvent(done: 1, total: 3, name: "Fresh"))
-        XCTAssertTrue(pump {
+        await expectPump( {
             if case let .measuring(m, t, n) = app.presetSizesPhase {
                 return m == 1 && t == 3 && n == "Fresh"
             }

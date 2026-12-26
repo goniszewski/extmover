@@ -100,14 +100,14 @@ final class FakeEjectRunner: EjectRunning, @unchecked Sendable {
 /// touched.
 @MainActor
 final class WriteSafetyTests: XCTestCase {
-    private func makeApp(write: WriteRunning?, eject: EjectRunning?) -> AppState {
+    private func makeApp(write: WriteRunning?, eject: EjectRunning?) async -> AppState {
         let cli = FakeCLIRunner(responses: [
             "version": .success(Fixtures.data("version_v1")),
             "status": .success(Fixtures.data("status_five_states")),
             "disks": .success(Fixtures.data("disks_v1")),
         ])
         let app = AppState(runner: cli, writeRunner: write, ejectRunner: eject)
-        app.startIfNeeded()
+        await app.startIfNeeded()
         return app
     }
 
@@ -130,7 +130,7 @@ final class WriteSafetyTests: XCTestCase {
         let write = FakeWriteRunner()
         write.hold()
         let eject = FakeEjectRunner()
-        let app = makeApp(write: write, eject: eject)
+        let app = await makeApp(write: write, eject: eject)
         XCTAssertEqual(app.phase, .ready)
 
         app.runMove(source: "/tmp/owned/src", diskUUID: "DISK-UUID")
@@ -178,7 +178,7 @@ final class WriteSafetyTests: XCTestCase {
     /// With no eject runner configured, eject is refused truthfully
     /// rather than pretending to run.
     func testEjectRefusedWhenNoRunnerConfigured() async {
-        let app = makeApp(write: FakeWriteRunner(), eject: nil)
+        let app = await makeApp(write: FakeWriteRunner(), eject: nil)
         app.ejectDisk(mountPoint: "/Volumes/Fixture", name: "Fixture")
         XCTAssertNotNil(app.ejectRefusal)
         XCTAssertTrue(app.ejectRefusal?.contains("unavailable") ?? false)
@@ -193,7 +193,7 @@ final class WriteSafetyTests: XCTestCase {
     func testEjectSuccessReturnsToIdleAndRefreshes() async {
         let eject = FakeEjectRunner()
         eject.result = .captured(.json("", exitStatus: 0))
-        let app = makeApp(write: FakeWriteRunner(), eject: eject)
+        let app = await makeApp(write: FakeWriteRunner(), eject: eject)
         let refreshesBefore = app.refreshCount
 
         app.ejectDisk(mountPoint: "/Volumes/Fixture", name: "Fixture")
@@ -215,7 +215,7 @@ final class WriteSafetyTests: XCTestCase {
     func testEjectFailureSurfacesDiskutilStderr() async {
         let eject = FakeEjectRunner()
         eject.result = .captured(.json("", exitStatus: 1, stderr: "Volume is busy"))
-        let app = makeApp(write: FakeWriteRunner(), eject: eject)
+        let app = await makeApp(write: FakeWriteRunner(), eject: eject)
 
         app.ejectDisk(mountPoint: "/Volumes/Fixture", name: "Fixture")
         let settled = await DiagnosticTestPump.waitUntil {
@@ -241,7 +241,7 @@ final class WriteSafetyTests: XCTestCase {
     func testCancelDuringEjectRecordsCancelledAndDropsLateAnswer() async {
         let eject = FakeEjectRunner()
         eject.hold()
-        let app = makeApp(write: FakeWriteRunner(), eject: eject)
+        let app = await makeApp(write: FakeWriteRunner(), eject: eject)
 
         app.ejectDisk(mountPoint: "/Volumes/Fixture", name: "Fixture")
         let started = await DiagnosticTestPump.waitUntil { eject.recordedCalls.count == 1 }
