@@ -42,11 +42,17 @@ build:
 ifeq ($(UNAME_S),Darwin)
 	@files=$$($(CGO_ENV) $(GO) list -f '{{.GoFiles}}' ./internal/fsevents); \
 	case "$$files" in \
-	*fsevents_darwin.go*) echo "FSEvents: enabled (min macOS $(MACOS_MIN_VERSION))";; \
+	*fsevents_darwin.go*) ;; \
 	*) echo "ERROR: this build would ship WITHOUT FSEvents (stub selected: $$files)." >&2; \
 	   echo "FSEvents needs a cgo-enabled darwin build; install the Xcode command line tools." >&2; \
 	   exit 1;; \
-	esac
+	esac; \
+	minos=$$(otool -l $(BIN) | awk '/minos/{print $$2; exit}'); \
+	if [ "$$minos" != "$(MACOS_MIN_VERSION)" ]; then \
+		echo "ERROR: built binary has minos $$minos, expected $(MACOS_MIN_VERSION) — the deployment-target pin did not take effect." >&2; \
+		exit 1; \
+	fi; \
+	echo "FSEvents: enabled (min macOS $$minos)"
 endif
 
 install: build
