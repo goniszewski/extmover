@@ -41,6 +41,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Backup planning caches per-path `tmutil isexcluded` results (with TTL)
   instead of shelling out per entry
   ([#eb3e0c5](https://github.com/goniszewski/extmover/commit/eb3e0c5)).
+- CI policy resolved (maintainer decision, 2026-12-26): hosted CI is
+  reduced to a single fast formula lint on pull requests — the hosted
+  test/build jobs and the release job were removed (the release job could
+  never trigger: the workflow had no `tags` filter). Releases are now cut
+  **locally** by the maintainer (`make dist`, `make -C macos dmg`,
+  `scripts/formula.sh update` run by hand, then committed/tagged/pushed
+  deliberately); see the 2026-12-26 status updates appended to
+  [ADR-0009](docs/adr/0009-release-engineering.md) and
+  [ADR-0015](docs/adr/0015-automated-formula-updates.md).
 
 ### Fixed
 - Transfer view now offers only real CLI modes; writes chain truthfully
