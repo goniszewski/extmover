@@ -288,6 +288,69 @@ func loadStoredManifest(entryID string) (StoredManifest, error) {
 	return stored, nil
 }
 
+// checkRemountContent verifies, read-only, that the content at newPath
+// matches the entry's stored manifest. mover.Repair calls it before
+// relinking to a remounted path: manifest node paths are relative to the
+// copy root, so the comparison is independent of the mount point, and a
+// mismatch refuses the repair rather than relinking to unverified bytes.
+// Entries without a stored manifest have no baseline to check against and
+// keep today's behavior.
+func checkRemountContent(e *registry.Entry, newPath string) error {
+	stored, err := loadStoredManifest(e.ID)
+	if err != nil {
+		if errors.Is(err, ErrNoStoredManifest) {
+			return nil
+		}
+		return fmt.Errorf("repair refused: cannot load the stored manifest: %w", err)
+	}
+	if stored.EntryID != e.ID || manifestIdentityPath(stored.Source) != manifestIdentityPath(e.Source) {
+		return fmt.Errorf("repair refused: the stored manifest belongs to a different entry (identity mismatch)")
+	}
+	now, err := buildManifest(newPath)
+	if err != nil {
+		return fmt.Errorf("repair refused: cannot read the remounted copy at %s: %w", newPath, err)
+	}
+	changed, missing, unexpected, _ := compareManifestDetailed(stored.Entries, now)
+	if len(changed) > 0 || len(missing) > 0 || len(unexpected) > 0 {
+		return fmt.Errorf("repair refused: content at the remounted path %s does not match the stored manifest (%d changed, %d missing, %d unexpected); refusing to relink to unverified bytes — inspect both copies, then re-baseline with verify --baseline if the remounted copy is the one to keep", newPath, len(changed), len(missing), len(unexpected))
+	}
+	return nil
+}
+
+// reanchorStoredManifest re-persists the entry's stored manifest with its
+// current ExternalPath identity after a remount repair updated the entry.
+// Without this, the manifest would keep recording the old mount point and
+// every later verify, restore, or undo would refuse with a manifest
+// identity mismatch until a manual re-baseline. The content is re-verified
+// against the stored entries first, so a manifest is never re-anchored
+// onto bytes that do not match the baseline. Entries without a stored
+// manifest have nothing to re-anchor.
+func reanchorStoredManifest(e *registry.Entry) error {
+	stored, err := loadStoredManifest(e.ID)
+	if err != nil {
+		if errors.Is(err, ErrNoStoredManifest) {
+			return nil
+		}
+		return fmt.Errorf("re-anchor manifest: %w", err)
+	}
+	if stored.EntryID != e.ID || manifestIdentityPath(stored.Source) != manifestIdentityPath(e.Source) {
+		return fmt.Errorf("re-anchor manifest: identity mismatch (the stored manifest belongs to a different entry)")
+	}
+	now, err := buildManifest(e.ExternalPath)
+	if err != nil {
+		return fmt.Errorf("re-anchor manifest: cannot read %s: %w", e.ExternalPath, err)
+	}
+	changed, missing, unexpected, _ := compareManifestDetailed(stored.Entries, now)
+	if len(changed) > 0 || len(missing) > 0 || len(unexpected) > 0 {
+		return fmt.Errorf("re-anchor manifest: content at %s no longer matches the stored manifest (%d changed, %d missing, %d unexpected); leaving the manifest unchanged", e.ExternalPath, len(changed), len(missing), len(unexpected))
+	}
+	stored.ExternalPath = e.ExternalPath
+	if err := persistStoredManifest(stored); err != nil {
+		return fmt.Errorf("re-anchor manifest: %w", err)
+	}
+	return nil
+}
+
 // WriteBaselineManifest records the external copy's current state as the
 // entry's manifest. This is the documented way to give pre-manifest entries
 // a baseline: it is explicit, it hashes what is on disk right now, and it

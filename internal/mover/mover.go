@@ -646,6 +646,14 @@ func Restore(opts RestoreOptions) error {
 // symlink is in place — or, when the link already sits on the live target
 // (the crash window of an interrupted repair), immediately: the completion
 // is then registry-only and writes nothing to the filesystem.
+//
+// After a remount (the target recomputed under a new mount point), Repair
+// additionally verifies the content at the new path against the stored
+// manifest before relinking — refusing on mismatch rather than pointing the
+// managed link at unverified bytes — and re-anchors the stored manifest to
+// the new path afterwards, so later verify, restore, and undo keep working
+// instead of refusing on a stale manifest identity. volumeRoot is a seam so
+// tests can exercise the remount path with synthetic fixtures.
 func Repair(e *registry.Entry, currentMountPoint string) error {
 	if _, err := os.Lstat(e.Source + MoveBackupSuffix); !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("pending move recovery at %q; run repair --plan before changing the link", e.Source+MoveBackupSuffix)
@@ -691,6 +699,16 @@ func Repair(e *registry.Entry, currentMountPoint string) error {
 		return fmt.Errorf("refusing to repair: relink target %s is a volume root, not a tracked external copy", desired)
 	}
 
+	// Remount: the relink target moved to a new mount point. Verify the
+	// content there against the stored manifest before relinking (read-
+	// only), so the repair never points the managed link at bytes the
+	// baseline does not know.
+	if desired != e.ExternalPath {
+		if err := checkRemountContent(e, desired); err != nil {
+			return err
+		}
+	}
+
 	if hadSymlink {
 		if target, err := os.Readlink(e.Source); err == nil &&
 			filepath.Clean(target) == filepath.Clean(desired) {
@@ -698,9 +716,15 @@ func Repair(e *registry.Entry, currentMountPoint string) error {
 			// change, but a previous repair may have crashed between the
 			// link swap and the registry persist, leaving the entry
 			// recorded under the old mount point. Complete the repair
-			// registry-side only; the caller persists e.
+			// registry-side only; the caller persists e. The stored
+			// manifest is re-anchored to the new path as well, so a
+			// crash between the two persists stays recoverable by
+			// re-running repair.
 			if desired != e.ExternalPath {
 				e.ExternalPath = desired
+				if err := reanchorStoredManifest(e); err != nil {
+					return fmt.Errorf("link already points at the remounted path %s, but re-anchoring the stored manifest failed: %w", desired, err)
+				}
 			}
 			return nil
 		}
@@ -721,6 +745,14 @@ func Repair(e *registry.Entry, currentMountPoint string) error {
 
 	if desired != e.ExternalPath {
 		e.ExternalPath = desired
+		// Re-anchor the stored manifest to the new mount point so later
+		// verify, restore, and undo keep working instead of refusing on
+		// a stale manifest identity. The content was verified against
+		// the baseline before the swap; reanchorStoredManifest re-checks
+		// it before persisting.
+		if err := reanchorStoredManifest(e); err != nil {
+			return fmt.Errorf("link repaired to %s, but re-anchoring the stored manifest failed: %w — re-run repair to complete the registry side", desired, err)
+		}
 	}
 	return nil
 }
@@ -770,8 +802,13 @@ func dittoFile(ctx context.Context, src, dst string) error {
 	return exec.CommandContext(ctx, "ditto", src, dst).Run()
 }
 
-// volumeRoot returns the /Volumes/<name> prefix of a path, or "".
-func volumeRoot(path string) string {
+// volumeRoot is a package-level seam so tests can inject volume-root
+// classification for synthetic (non-/Volumes) fixtures; production uses
+// realVolumeRoot.
+var volumeRoot = realVolumeRoot
+
+// realVolumeRoot returns the /Volumes/<name> prefix of a path, or "".
+func realVolumeRoot(path string) string {
 	if !strings.HasPrefix(path, "/Volumes/") {
 		return ""
 	}

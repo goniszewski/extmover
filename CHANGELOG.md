@@ -67,6 +67,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [ADR-0015](docs/adr/0015-automated-formula-updates.md).
 
 ### Fixed
+- Remount repairs now re-anchor the stored manifest: after a disk remounts
+  at a different path, `repair` verifies the content at the new path against
+  the stored manifest (refusing on mismatch) and re-persists the manifest
+  with the updated identity — previously every remount+repair made verify,
+  restore, and undo refuse with a manifest identity mismatch until a manual
+  re-baseline. (The remount path also gained a test seam; it was previously
+  untestable with synthetic fixtures.)
 - Data-safety hardening of restore and undo (regression-tested against the
   pre-fix code): concurrent restores/undos of one entry now refuse via an
   exclusive operation marker instead of racing on a shared staging path;
