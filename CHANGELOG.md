@@ -67,6 +67,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [ADR-0015](docs/adr/0015-automated-formula-updates.md).
 
 ### Fixed
+- Refusal-path hardening (each regression-tested against the pre-fix code):
+  `repair` fails closed when pending-move records cannot be inspected
+  (previously it proceeded on inspection warnings); `move` refuses a
+  duplicate source before any filesystem mutation (previously the refusal
+  came only at register time, after the copy, leaving residue); the
+  recovery-state ancestor sync walk terminates at the filesystem root
+  (previously it could loop forever if the state dir was not under home);
+  registry reads are capped at 64 MiB with a loud `ErrRegistryTooLarge`
+  refusal (previously an unbounded read); journal appends refuse symlinked
+  journal paths and parents and fsync the parent directory on creation
+  (previously a symlinked journal path was followed silently).
 - Cancellation attribution is now exact: `move`, `restore`, `undo`, and
   `profile apply` report an interruption (exit 130) only when the operation
   actually failed *because* of the SIGINT — a real error that merely
