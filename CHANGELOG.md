@@ -78,8 +78,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operation marker sits at the source (previously only its own marker was
   reserved, stranding an interrupted restore/undo's staging); the
   remount repair hashes the tree once instead of twice while holding the
-  registry lock; and the `.undo-tmp` marker is now visible to
-  `repair --plan` residue detection and guards `repair` itself.
+  registry lock; the `.undo-tmp` marker is now visible to
+  `repair --plan` residue detection and guards `repair` itself; and a
+  `--keep` restore warns that the retained external copy is no longer
+  managed once the entry is untracked. Remaining accepted risks are
+  documented in README's "Known limitations".
 - Release binaries keep FSEvents on both architectures and pin their
   deployment target: the universal build now compiles the amd64 slice with
   cgo explicitly enabled (Go disables cgo when cross-compiling, so the

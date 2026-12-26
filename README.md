@@ -139,6 +139,12 @@ Full command reference, JSON output contract, and read-model semantics: **[docs/
 - Hash-verified copies: SHA-256 manifests (hardware-accelerated on Apple Silicon) check content, size, mode, symlink targets, and xattrs before and after every copy
 - The macOS app never writes the registry — only the CLI child process does, and only after explicit confirmation
 
+### Known limitations (accepted risks, data-safe)
+
+- A crash in the narrow window after a restore/undo untracks the entry but before the external copy is deleted leaves the external copy and its operation marker on disk with no registry entry pointing at them, so `repair --plan` (which works from registry entries) cannot see them. Nothing is lost — the restored copy at the source is complete and verified — but the orphaned external copy needs manual removal. Entry-independent residue scanning would close this; it is not implemented.
+- Operation markers are derived from the registry's recorded source path. A hand-edited registry with a non-canonical source path (symlinks, `..` segments) can desynchronize marker paths from the real location; hand-editing the registry is outside the supported contract.
+- Once an operation's first atomic rename runs, cancellation is deliberately not honored until the operation completes — a cancel cannot strand a half-published state. Ctrl-C during that (short) window waits for the operation to finish.
+
 ## Development
 
 ```sh
