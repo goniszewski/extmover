@@ -2909,17 +2909,13 @@ func runProfileApply(w io.Writer, args []string) int {
 
 	ctx, stop := interruptContext()
 	defer stop()
-	// Track how many failures were caused by the SIGINT itself, so a
-	// coincident real failure is never misreported as an interruption
-	// (and vice versa). applyResolved runs entries concurrently.
-	var cancelMu sync.Mutex
-	cancelFailures := 0
+	// Cancel attribution travels with the error itself (cancelFailure),
+	// so applyResolved can propagate it through dependency skips: an
+	// entry that was never attempted because its dependency was
+	// interrupted is part of the interruption, not a real error.
 	results, failures := applyResolved(resolved, *parallel, func(r profiles.ResolvedEntry) error {
 		if ctx.Err() != nil {
-			cancelMu.Lock()
-			cancelFailures++
-			cancelMu.Unlock()
-			return ctx.Err()
+			return &cancelFailure{ctx.Err()}
 		}
 		entry, err := moverMove(mover.MoveOptions{
 			Context:     ctx,
@@ -2941,20 +2937,36 @@ func runProfileApply(w io.Writer, args []string) int {
 			})
 		}
 		if errors.Is(err, context.Canceled) {
-			cancelMu.Lock()
-			cancelFailures++
-			cancelMu.Unlock()
+			return &cancelFailure{err}
 		}
 		return err
 	})
 
-	// When every failure was the SIGINT itself, report the interruption
-	// with the conventional exit code — but keep the results visible:
-	// entries that completed before the cancel are registered, and
-	// machine consumers must be able to tell what completed. Mixed
+	// Classify the non-OK results: a failure is either a real error or
+	// attributed to the interrupt — directly, or through a dependency
+	// skip whose cascade root was interrupted (fresh-review finding: a
+	// nested profile interrupted at the child used to count the
+	// parent's dependency skip as a real error, exiting 1 with a false
+	// "the failures above are real errors" instead of 130).
+	realFailures, interruptedFailures := 0, 0
+	for _, r := range results {
+		if r.OK {
+			continue
+		}
+		if r.Interrupted {
+			interruptedFailures++
+		} else {
+			realFailures++
+		}
+	}
+
+	// When every non-OK result is attributed to the SIGINT, report the
+	// interruption with the conventional exit code — but keep the results
+	// visible: entries that completed before the cancel are registered,
+	// and machine consumers must be able to tell what completed. Mixed
 	// real+cancel failures and success-despite-cancel are reported
 	// honestly below.
-	if failures > 0 && cancelFailures == failures && ctx.Err() != nil {
+	if failures > 0 && interruptedFailures == failures && ctx.Err() != nil {
 		if *asJSON {
 			payload := map[string]any{
 				"profile":  p.Name,
@@ -2993,8 +3005,14 @@ func runProfileApply(w io.Writer, args []string) int {
 		fmt.Fprintf(w, "\n%d/%d moves succeeded.\n", len(results)-failures, len(results))
 	}
 	if failures > 0 {
-		if cancelFailures > 0 {
-			fmt.Fprintf(os.Stderr, "profile apply: %d entries were skipped because of the SIGINT; the failures above are real errors\n", cancelFailures)
+		switch {
+		case realFailures > 0 && interruptedFailures > 0:
+			fmt.Fprintf(os.Stderr, "profile apply: %d entries did not complete because of real errors (including dependency skips they caused); %d were skipped because of the SIGINT (directly or through a dependency)\n", realFailures, interruptedFailures)
+		case interruptedFailures > 0:
+			// Unreachable in practice (attribution requires the cancel,
+			// which the 130 branch above handles), but never claim real
+			// errors that did not occur.
+			fmt.Fprintf(os.Stderr, "profile apply: %d entries were skipped because of the SIGINT (directly or through a dependency)\n", interruptedFailures)
 		}
 		return 1
 	}
@@ -3013,7 +3031,23 @@ type applyResult struct {
 	Dest   string `json:"destination"`
 	OK     bool   `json:"ok"`
 	Error  string `json:"error,omitempty"`
+	// Skipped marks an entry that was never attempted because a
+	// dependency did not complete.
+	Skipped bool `json:"skipped,omitempty"`
+	// Interrupted marks a non-OK result attributed to the interrupt,
+	// directly or through a dependency skip whose cascade root was
+	// interrupted.
+	Interrupted bool `json:"interrupted,omitempty"`
 }
+
+// cancelFailure wraps a move error attributed to the interrupt, so
+// applyResolved can propagate the attribution through dependency skips.
+// A real error that merely coincides with the cancel is NOT wrapped —
+// attributeCopyError keeps its cause — and stays a real failure.
+type cancelFailure struct{ err error }
+
+func (e *cancelFailure) Error() string { return e.err.Error() }
+func (e *cancelFailure) Unwrap() error { return e.err }
 
 // applyResolved executes resolved profile entries in dependency order:
 // levels run sequentially, entries within a level run concurrently up to
@@ -3045,19 +3079,34 @@ func applyResolved(resolved []profiles.ResolvedEntry, parallel int, move func(pr
 		var wg sync.WaitGroup
 		for _, i := range level {
 			blocked := ""
+			blockedBy := -1
 			for _, d := range sched.Deps[i] {
 				if !results[d].OK {
 					blocked = fmt.Sprintf("dependency %s did not complete; skipping to avoid moving a nested tree", resolved[d].ExpandedSource)
+					blockedBy = d
 					break
 				}
 			}
 			if blocked != "" {
 				results[i].Error = blocked
+				results[i].Skipped = true
+				// A skip inherits the interruption attribution of the
+				// dependency that blocked it (levels run in dependency
+				// order, so that result is final): the cascade root is
+				// what the user interrupted, and the skip is part of the
+				// interruption rather than a real error.
+				if blockedBy >= 0 && results[blockedBy].Interrupted {
+					results[i].Interrupted = true
+				}
 				continue
 			}
 			run := func(i int) {
 				if err := move(resolved[i]); err != nil {
 					results[i].Error = err.Error()
+					var cf *cancelFailure
+					if errors.As(err, &cf) {
+						results[i].Interrupted = true
+					}
 				} else {
 					results[i].OK = true
 				}

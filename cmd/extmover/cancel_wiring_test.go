@@ -491,3 +491,117 @@ func TestRunMoveSIGTERMWiresGracefulStop(t *testing.T) {
 		t.Error("source became a symlink despite the SIGTERM-stopped move")
 	}
 }
+
+// TestRunProfileApplyNestedSIGINTCascadeExits130 pins the fresh-review
+// finding: with a nested profile, a SIGINT that cancels the child's move
+// used to leave the parent's dependency skip counted as a real error —
+// exit 1 with a false "the failures above are real errors" instead of
+// the conventional 130. The skip now inherits the interruption
+// attribution of the dependency that blocked it, so an all-cancel
+// cascade reports the interruption with the results visible.
+func TestRunProfileApplyNestedSIGINTCascadeExits130(t *testing.T) {
+	inTempHome(t)
+	root := t.TempDir()
+	volMount := filepath.Join(root, "Vol")
+	if err := os.MkdirAll(volMount, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pinVolumes(t, []disks.Volume{{UUID: "V-1", Name: "Vol", MountPoint: volMount}})
+
+	// Nested sources: child inside parent. The schedule moves the child
+	// first; the parent depends on it.
+	parent := filepath.Join(root, "alpha")
+	child := filepath.Join(parent, "beta")
+	for _, dir := range []string{parent, child} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "file.txt"), []byte(dir), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	profilePath := writeTestProfile(t, root, parent, child)
+
+	entered := make(chan struct{})
+	pinMoverSeams(t, func(opts mover.MoveOptions) (*registry.Entry, error) {
+		if opts.Source != child {
+			t.Errorf("moverMove called for %s; the parent must be dependency-blocked, never attempted", opts.Source)
+			return nil, fmt.Errorf("unexpected call")
+		}
+		close(entered)
+		<-opts.Context.Done()
+		return nil, opts.Context.Err()
+	}, nil, nil)
+
+	type outcome struct {
+		code   int
+		out    string
+		stderr string
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		var buf bytes.Buffer
+		code := 0
+		stderr := captureStderr(t, func() {
+			code = runProfileApply(&buf, []string{"--json", profilePath})
+		})
+		done <- outcome{code, buf.String(), stderr}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("moverMove stub was never entered for the child")
+	}
+	proc, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Signal(os.Interrupt); err != nil {
+		t.Fatalf("send SIGINT: %v", err)
+	}
+
+	select {
+	case o := <-done:
+		if o.code != 130 {
+			t.Fatalf("runProfileApply exit = %d, want 130 when the whole cascade is the SIGINT; stderr: %s", o.code, o.stderr)
+		}
+		var envelope map[string]any
+		if err := json.Unmarshal([]byte(o.out), &envelope); err != nil {
+			t.Fatalf("output is not a single JSON envelope: %v\n%s", err, o.out)
+		}
+		if _, ok := envelope["error"]; !ok {
+			t.Fatalf("envelope missing the error member: %s", o.out)
+		}
+		results, ok := envelope["results"].([]any)
+		if !ok || len(results) != 2 {
+			t.Fatalf("envelope results = %v, want 2 entries", envelope["results"])
+		}
+		// The child failed by cancellation; the parent was skipped and
+		// inherits the interruption attribution — neither is a real
+		// error.
+		var childResult, parentResult map[string]any
+		for _, r := range results {
+			m := r.(map[string]any)
+			if strings.HasSuffix(m["source"].(string), "beta") {
+				childResult = m
+			} else {
+				parentResult = m
+			}
+		}
+		if childResult == nil || parentResult == nil {
+			t.Fatalf("results do not name both sources: %s", o.out)
+		}
+		if childResult["interrupted"] != true {
+			t.Errorf("child result not marked interrupted: %v", childResult)
+		}
+		if parentResult["skipped"] != true || parentResult["interrupted"] != true {
+			t.Errorf("parent skip not marked skipped+interrupted: %v", parentResult)
+		}
+		if strings.Contains(o.stderr, "real errors") {
+			t.Errorf("stderr claims real errors for an all-cancel cascade: %q", o.stderr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runProfileApply did not return after SIGINT")
+	}
+}
