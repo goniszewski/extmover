@@ -2456,6 +2456,13 @@ func runVersion(w io.Writer, args []string) int {
 // Extracted so the selection logic is unit-testable without entering the
 // blocking watch loop.
 func newMonitorForBackend(backendFlag string, interval time.Duration) (*monitor.Monitor, monitor.Backend, error) {
+	// Refuse a non-positive interval here, at the single construction
+	// chokepoint, instead of letting it reach time.NewTicker in the
+	// polling loop, where it panics with a goroutine stack trace and
+	// exit 2 (fresh-review finding: monitor --interval 0s).
+	if interval <= 0 {
+		return nil, "", fmt.Errorf("interval must be positive (got %s)", interval)
+	}
 	switch backendFlag {
 	case "auto":
 		m, backend := monitorNewAuto(monitor.WithInterval(interval))

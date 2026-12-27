@@ -72,3 +72,32 @@ func TestMonitorOneShotRefusesWatchOnlyFlags(t *testing.T) {
 		}
 	}
 }
+
+// TestMonitorRefusesNonPositiveInterval pins the fresh-review finding:
+// monitor --watch --interval 0s (or negative) used to reach
+// time.NewTicker in the polling loop, which panics with a goroutine
+// stack trace and exit 2. The construction chokepoint now refuses the
+// value with exit 1 and a clear error, for every backend.
+func TestMonitorRefusesNonPositiveInterval(t *testing.T) {
+	for _, args := range [][]string{
+		{"--watch", "--backend", "polling", "--interval", "0s"},
+		{"--watch", "--backend", "polling", "--interval", "-5s"},
+		{"--watch", "--interval", "0s"},
+	} {
+		var out bytes.Buffer
+		if code := runMonitor(&out, args); code != 1 {
+			t.Errorf("runMonitor(%v) exit = %d, want 1 (a non-positive interval must be refused, not panicked on)", args, code)
+		}
+	}
+	// The chokepoint itself returns a descriptive error.
+	if _, _, err := newMonitorForBackend("polling", 0); err == nil {
+		t.Error("newMonitorForBackend(polling, 0) error = nil, want a refusal")
+	}
+	if _, _, err := newMonitorForBackend("auto", -time.Second); err == nil {
+		t.Error("newMonitorForBackend(auto, -1s) error = nil, want a refusal")
+	}
+	// A positive interval still constructs fine.
+	if _, _, err := newMonitorForBackend("polling", time.Second); err != nil {
+		t.Errorf("newMonitorForBackend(polling, 1s) error = %v, want nil", err)
+	}
+}

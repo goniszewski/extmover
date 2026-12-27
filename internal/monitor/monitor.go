@@ -74,7 +74,10 @@ type Monitor struct {
 // Option configures a Monitor.
 type Option func(*Monitor)
 
-// WithInterval sets the polling interval. Default: 30 seconds.
+// WithInterval sets the polling interval. Default: 30 seconds. The
+// interval must be positive: time.NewTicker panics otherwise, so the CLI
+// refuses non-positive values at its construction chokepoint
+// (newMonitorForBackend) before a Monitor is ever built.
 func WithInterval(d time.Duration) Option {
 	return func(m *Monitor) { m.interval = d }
 }
