@@ -235,6 +235,10 @@ drive its live progress UI; without the flag stderr carries only warnings.
 - Refusals exit 1 in every mode, and JSON failure envelopes carry an `error`
   member, so exit-code-gating scripts and envelope consumers always agree.
 
+### `monitor`
+
+`monitor` reports four conflict types: `symlink-missing`, `symlink-retargeted`, `external-missing`, and `external-drift` (the external copy's content differs from the manifest persisted at move time). One honesty note on `external-drift`: the managed symlink exists so applications keep working through the original path, and every write through it lands in the external tree — so ordinary use diverges from the move-time baseline exactly like a change made directly on the volume would. The monitor cannot tell the two apart, and the conflict's resolution plan says so instead of claiming the data changed behind your back. Inspect with `extmover verify <src>`; if the current external state is the one to keep (including your own through-link edits), accept it as the new baseline with `extmover verify <src> --baseline`. Entries with no stored manifest (imported or pre-manifest) never report drift — there is no baseline to drift from.
+
 ### `status --json`
 
 `status` prints the shared read model produced by `internal/status` — the same classifier `list`, `doctor`, and the TUI Status column consume. Each entry carries its recorded registry fields (`id`, `source`, `external_path`, `disk_uuid`, `disk_name`, `recorded_size_bytes`, `moved_at`, `imported`) plus the live verification result (`status`, `source_kind`, `read_target`, `disk_mounted`, `disk_mount_point`, `checked_at`), the safe-action flags `repair_safe` and `restore_safe`, the one-line `restore_refusal` reason (set when the live check refuses restore for a cause not derivable from the other fields, such as operation-marker residue or a volume-root external path), and any `warnings`. A `summary` counts entries per status. The command is a read model, not a gate: entry statuses never change its exit code (use `doctor` for the exit-code gate). It exits 1 only when its own inputs fail — an unparseable flag, a stray argument, or an unreadable registry.

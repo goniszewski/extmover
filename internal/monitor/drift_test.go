@@ -215,3 +215,24 @@ func TestPlanResolutionExternalDrift(t *testing.T) {
 		t.Errorf("external-drift plan must not recommend a repair command:\n%s", joined)
 	}
 }
+
+// TestExternalDriftPlanSaysThroughLinkEditsAreNormal pins the honest
+// messaging (fresh-review finding F6): the monitor cannot distinguish
+// edits made through the managed symlink — ordinary use — from changes
+// made directly on the volume, so the resolution plan must say that
+// instead of implying the data changed behind the user's back.
+func TestExternalDriftPlanSaysThroughLinkEditsAreNormal(t *testing.T) {
+	entry := &registry.Entry{ID: "E-drift-msg", Source: "/Users/x/a", ExternalPath: "/Volumes/D/a"}
+	c := Conflict{Entry: entry, Type: ConflictExternalDrift}
+	plan := PlanResolution(c)
+	joined := strings.Join(plan.Steps, "\n")
+	if !strings.Contains(joined, "through the managed symlink") {
+		t.Errorf("plan steps do not explain through-symlink edits: %v", plan.Steps)
+	}
+	if strings.Contains(joined, "behind") {
+		t.Errorf("plan steps still claim the data changed behind the user's back: %v", plan.Steps)
+	}
+	if plan.Command != "" {
+		t.Errorf("Command = %q, want empty (manual-only)", plan.Command)
+	}
+}

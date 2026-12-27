@@ -45,7 +45,14 @@ const (
 	// offline or data deleted).
 	ConflictExternalMissing ConflictType = "external-missing"
 	// ConflictExternalDrift means the external copy's content differs from
-	// the stored manifest (data changed on the external drive).
+	// the stored move-time manifest. The difference is real but its cause
+	// is not knowable from here: edits made THROUGH the managed symlink
+	// (the link exists precisely so apps keep working through the original
+	// path, and every such write lands in the external tree) are
+	// indistinguishable from changes made directly on the volume, so this
+	// conflict fires on ordinary use as well as on tampering. The detail
+	// and resolution plan say exactly that instead of claiming the data
+	// changed "behind the user's back" (fresh-review finding F6).
 	ConflictExternalDrift ConflictType = "external-drift"
 )
 
@@ -261,8 +268,15 @@ func checkEntry(e *registry.Entry, now time.Time) *Conflict {
 
 	// Symlink and external copy are otherwise healthy: compare the
 	// external copy's current content against the entry's stored
-	// manifest. A difference is external-drift — data changed on the
-	// external drive behind the user's back.
+	// manifest. A difference is external-drift — but note what that does
+	// and does not mean: the managed symlink exists so applications keep
+	// working through the original path, and every write through it lands
+	// in the external tree, so ordinary use diverges from the move-time
+	// baseline exactly like a change made directly on the volume would.
+	// The two are indistinguishable from here, so the conflict reports
+	// the observable fact (content differs from the baseline) and the
+	// resolution plan says so, rather than claiming the data changed
+	// behind the user's back (fresh-review finding F6).
 	//
 	// Any error means the comparison could not be performed (no stored
 	// manifest, foreign or corrupt manifest, unreadable copy). That is
@@ -368,10 +382,14 @@ func PlanResolution(c Conflict) ResolutionPlan {
 		// Command stays empty and auto-resolve never applies (the CLI
 		// only auto-resolves symlink-missing). A human must judge
 		// whether the new external content is intentional before any
-		// re-baseline; both sides are preserved either way.
+		// re-baseline; both sides are preserved either way. The steps
+		// say plainly that through-symlink edits — normal use — are the
+		// common cause, because the monitor cannot tell them apart from
+		// changes made directly on the volume (fresh-review finding F6).
 		plan.Steps = []string{
+			"Note: edits made through the managed symlink land in the external tree and show up here — that is ordinary use, not necessarily tampering; the monitor cannot tell the two apart",
 			fmt.Sprintf("1. Inspect the drift: extmover verify %s", c.Entry.Source),
-			fmt.Sprintf("2. If the changes are intentional, re-baseline: extmover verify %s --baseline", c.Entry.Source),
+			fmt.Sprintf("2. If the changes are intentional (including your own through-link edits), re-baseline: extmover verify %s --baseline", c.Entry.Source),
 			"3. If the changes are unexpected, investigate before proceeding — do not delete either side",
 		}
 	}
