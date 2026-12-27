@@ -155,6 +155,25 @@ func manifestEntryFor(info fs.FileInfo, path string) (manifestEntry, error) {
 	return e, nil
 }
 
+// firstSpecialNode returns the lexicographically first relative path whose
+// manifest kind is "other" — a device, FIFO, or socket that syncMoveTree
+// cannot durably sync — or "" when the tree has none. Restore and Undo use
+// it to refuse such trees before the copy starts instead of failing at the
+// post-copy sync (fresh-review finding F18).
+func firstSpecialNode(m map[string]manifestEntry) string {
+	var bad []string
+	for rel, e := range m {
+		if e.Kind == "other" {
+			bad = append(bad, rel)
+		}
+	}
+	if len(bad) == 0 {
+		return ""
+	}
+	sort.Strings(bad)
+	return bad[0]
+}
+
 func fileSHA256(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {

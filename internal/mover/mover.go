@@ -703,6 +703,14 @@ func Restore(opts RestoreOptions) error {
 	if err != nil {
 		return fmt.Errorf("manifest external: %w", err)
 	}
+	// Refuse special files up front: syncMoveTree cannot durably sync
+	// devices/FIFOs/sockets, and discovering that only after the full
+	// copy (fresh-review finding F18) wasted the copy and produced a
+	// confusing late failure. Move refuses such trees at plan time;
+	// legacy or imported entries can still carry them.
+	if bad := firstSpecialNode(extManifest); bad != "" {
+		return fmt.Errorf("restore refused: external copy %s contains special file %q (device/FIFO/socket), which the durability sync cannot handle — remove it from the copy and re-run", e.ExternalPath, bad)
+	}
 	totalBytes, totalFiles := manifestTotals(extManifest)
 
 	// Refuse drift from the manifest persisted at move time before anything

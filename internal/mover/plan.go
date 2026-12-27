@@ -1,6 +1,7 @@
 package mover
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -59,6 +60,10 @@ type PlanOptions struct {
 //	source_readable    every node under the source can be traversed and
 //	                   every regular file opened for reading (a copy would
 //	                   fail mid-move otherwise)
+//	source_no_special_files
+//	                   the source contains no device/FIFO/socket entries,
+//	                   which the post-copy durability sync cannot handle
+//	                   (refused up front rather than after the full copy)
 //	destination_free   nothing exists at the destination path yet
 //	volume_identity    the destination lies under the declared volume mount
 //	                   point and the volume has a UUID
@@ -113,10 +118,6 @@ func PlanMove(opts PlanOptions) Plan {
 		var files, dirs, symlinks, others int64
 		plan.LogicalBytes, files, dirs, symlinks, others, walkErrs = surveyTree(src)
 		plan.FileCount, plan.DirCount, plan.SymlinkCount, plan.OtherCount = files, dirs, symlinks, others
-		if others > 0 {
-			plan.Warnings = append(plan.Warnings,
-				"source contains special (device/FIFO/socket) entries; the copy must reproduce them or the move fails verification")
-		}
 	}
 
 	// -- volume context ---------------------------------------------------
@@ -181,6 +182,17 @@ func PlanMove(opts PlanOptions) Plan {
 		readable.Detail = "source is not fully readable: " + strings.Join(walkErrs, "; ")
 	}
 	checks = append(checks, readable)
+
+	// Special files (devices, FIFOs, sockets) used to be a non-blocking
+	// warning, but the move then failed unconditionally at the post-copy
+	// durability sync — syncMoveTree cannot sync them — after the full
+	// copy had already run (fresh-review finding F18). Refuse at plan
+	// time instead, before any copy starts.
+	noSpecial := PlanCheck{Name: "source_no_special_files", OK: plan.OtherCount == 0}
+	if !noSpecial.OK {
+		noSpecial.Detail = fmt.Sprintf("source contains %d special (device/FIFO/socket) entries; the durability sync cannot handle them and the move would fail only after the full copy — remove them from the source and re-run", plan.OtherCount)
+	}
+	checks = append(checks, noSpecial)
 
 	dstFree := PlanCheck{Name: "destination_free", OK: true}
 	if _, err := os.Lstat(dst); err == nil {

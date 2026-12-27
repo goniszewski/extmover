@@ -357,6 +357,13 @@ func Undo(opts UndoOptions) error {
 	if err != nil {
 		return fmt.Errorf("manifest external: %w", err)
 	}
+	// Refuse special files up front, before the copy: syncMoveTree cannot
+	// durably sync devices/FIFOs/sockets, and discovering that only after
+	// the full copy (fresh-review finding F18) wasted the copy. See
+	// Restore for the same guard.
+	if bad := firstSpecialNode(extManifest); bad != "" {
+		return fmt.Errorf("undo refused: external copy %s contains special file %q (device/FIFO/socket), which the durability sync cannot handle — remove it from the copy and re-run", e.ExternalPath, bad)
+	}
 	totalBytes, totalFiles := manifestTotals(extManifest)
 
 	// Refuse drift from the manifest persisted at move time before staging
