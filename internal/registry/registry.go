@@ -215,6 +215,14 @@ func saveAtomic(regPath string, r *Registry, validated destID) error {
 	if err != nil {
 		return fmt.Errorf("marshal registry: %w", err)
 	}
+	// Write-side ceiling, mirroring the read-side one in loadFromPath:
+	// never persist a registry this version would refuse to read back.
+	// Without this, a mutation that grew the file past the cap wedged
+	// every command (Load, status, repair, move, monitor) with no
+	// recovery path, because Mutate itself failed at the reload.
+	if int64(len(data)) > maxRegistryBytes {
+		return fmt.Errorf("%w: refusing to write a %d-byte registry that this version cannot read back (limit %d); remove stale entries or move the file aside to recover", ErrRegistryTooLarge, len(data), maxRegistryBytes)
+	}
 	dir := filepath.Dir(regPath)
 	pinned, err := pinRegistryDir(dir)
 	if err != nil {
@@ -451,6 +459,40 @@ func (r *Registry) AddIfNew(e *Entry) bool {
 	return true
 }
 
+// CheckRegisterSize projects whether registering e would grow the
+// registry past maxRegistryBytes — the size loadFromPath refuses to read
+// back — and returns a loud ErrRegistryTooLarge error when it would. The
+// mover calls this before its publish renames so a move that cannot be
+// registered is refused while the source is still untouched, instead of
+// failing at register time after the source has been parked (which is
+// fail-safe — both copies retained — but strands the operation for
+// manual recovery).
+//
+// This is an early warning, not an authority: the authoritative checks
+// are the move's lapse recheck (which fails closed on an unreadable
+// registry) and saveAtomic's write-side ceiling (which refuses the write
+// under the mutation lock). An unreadable registry or a marshal failure
+// therefore passes through here as nil rather than duplicating those
+// refusals.
+func CheckRegisterSize(e *Entry) error {
+	reg, err := LoadReadOnly()
+	if err != nil {
+		return nil
+	}
+	// Probe on a copy: Add stamps ID and MovedAt on the entry it is
+	// given, and this check must not mutate the caller's entry.
+	probe := *e
+	reg.AddIfNew(&probe)
+	data, err := marshalRegistry(reg)
+	if err != nil {
+		return nil
+	}
+	if int64(len(data)) > maxRegistryBytes {
+		return fmt.Errorf("%w: registering this entry would grow the registry to %d bytes, past the %d-byte read limit; remove stale entries before registering more", ErrRegistryTooLarge, len(data), maxRegistryBytes)
+	}
+	return nil
+}
+
 func (r *Registry) Remove(id string) bool {
 	for i, e := range r.Entries {
 		if e.ID == id {
@@ -493,14 +535,14 @@ func loadFromPath(path string) (*Registry, error) {
 		return nil, fmt.Errorf("stat registry: %w", err)
 	}
 	if fi.Size() > maxRegistryBytes {
-		return nil, fmt.Errorf("%w: %s is %d bytes, limit is %d", ErrRegistryTooLarge, path, fi.Size(), maxRegistryBytes)
+		return nil, fmt.Errorf("%w: %s is %d bytes, limit is %d; to recover, move the file aside (extmover starts a fresh registry) or edit out entries to bring it under the limit", ErrRegistryTooLarge, path, fi.Size(), maxRegistryBytes)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxRegistryBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read registry: %w", err)
 	}
 	if int64(len(data)) > maxRegistryBytes {
-		return nil, fmt.Errorf("%w: %s is over %d bytes", ErrRegistryTooLarge, path, maxRegistryBytes)
+		return nil, fmt.Errorf("%w: %s is over %d bytes; to recover, move the file aside (extmover starts a fresh registry) or edit out entries to bring it under the limit", ErrRegistryTooLarge, path, maxRegistryBytes)
 	}
 	var r Registry
 	if err := json.Unmarshal(data, &r); err != nil {

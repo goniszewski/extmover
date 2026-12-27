@@ -19,6 +19,10 @@ const MoveBackupSuffix = ".pre-symlink-backup"
 // Keep a seam for an injected registry write/flush failure.
 var moveRegister = registry.MutateAfterSave
 
+// Seam for the pre-publish registry-growth projection, so tests can
+// drive the refusal without building a 64 MiB registry.
+var checkRegisterSize = registry.CheckRegisterSize
+
 // The link seam lets the subprocess test stop after the original rename.
 var installMoveLink = os.Symlink
 

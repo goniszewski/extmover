@@ -109,3 +109,90 @@ func TestLoadRefusesOversizedRegistryFile(t *testing.T) {
 		t.Fatal("Mutate ran fn against an oversized registry")
 	}
 }
+
+// TestSaveAtomicRefusesOversizedWrite pins the write-side ceiling
+// (fresh-review finding: the caps were read-side only, so extmover could
+// persist a registry it then refused to read, wedging every command with
+// no recovery path). A mutation that would grow the file past the cap is
+// refused at the single persist chokepoint, the previous file stays
+// byte-identical, and after() does not run.
+func TestSaveAtomicRefusesOversizedWrite(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const cap = 4096
+	shrinkRegistryCap(t, cap)
+
+	// Seed a small registry that saves fine.
+	seed := &Entry{ID: "01K5ZQ00000000000000000001", Source: "/a", ExternalPath: "/Volumes/D/a"}
+	if _, err := Mutate(func(r *Registry) error { r.Add(seed); return nil }); err != nil {
+		t.Fatalf("seeding mutation: %v", err)
+	}
+	before, err := os.ReadFile(Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A mutation whose result would exceed the cap is refused.
+	afterRan := false
+	_, err = MutateAfterSave(func(r *Registry) error {
+		r.Add(&Entry{ID: "01K5ZQ00000000000000000002", Source: "/" + strings.Repeat("x", cap), ExternalPath: "/Volumes/D/b"})
+		return nil
+	}, func() { afterRan = true })
+	if !errors.Is(err, ErrRegistryTooLarge) {
+		t.Fatalf("Mutate error = %v, want ErrRegistryTooLarge", err)
+	}
+	if afterRan {
+		t.Error("after() ran despite the refused save")
+	}
+	after, readErr := os.ReadFile(Path())
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if string(after) != string(before) {
+		t.Error("refused save changed the registry file; want byte-identical")
+	}
+	// The registry remains readable and holds only the seeded entry.
+	reg, err := LoadReadOnly()
+	if err != nil {
+		t.Fatalf("registry unreadable after refused save: %v", err)
+	}
+	if len(reg.Entries) != 1 || reg.Entries[0].Source != "/a" {
+		t.Fatalf("registry after refused save = %+v, want only the seeded entry", reg.Entries)
+	}
+}
+
+// TestCheckRegisterSize pins the pre-publish projection the mover uses to
+// refuse a move that cannot be registered while the source is still
+// untouched: it errors when adding the entry would cross the cap, passes
+// when it would not, passes through (nil) when the registry is unreadable
+// — that refusal belongs to the lapse recheck and the write-side ceiling —
+// and never mutates the caller's entry.
+func TestCheckRegisterSize(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const cap = 4096
+	shrinkRegistryCap(t, cap)
+
+	small := &Entry{ID: "01K5ZQ00000000000000000001", Source: "/a", ExternalPath: "/Volumes/D/a"}
+	if err := CheckRegisterSize(small); err != nil {
+		t.Fatalf("small entry against an empty registry: %v, want nil", err)
+	}
+	if small.MovedAt.IsZero() == false {
+		t.Error("CheckRegisterSize mutated the caller's entry (MovedAt stamped)")
+	}
+
+	huge := &Entry{ID: "01K5ZQ00000000000000000002", Source: "/" + strings.Repeat("x", cap), ExternalPath: "/Volumes/D/b"}
+	if err := CheckRegisterSize(huge); !errors.Is(err, ErrRegistryTooLarge) {
+		t.Fatalf("huge entry: error = %v, want ErrRegistryTooLarge", err)
+	}
+
+	// Unreadable registry passes through: the authoritative refusals
+	// live elsewhere and this projection must not duplicate them.
+	if err := os.MkdirAll(Dir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(Path(), []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckRegisterSize(small); err != nil {
+		t.Fatalf("unreadable registry: error = %v, want nil (pass-through)", err)
+	}
+}

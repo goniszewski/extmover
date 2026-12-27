@@ -322,6 +322,19 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 		}
 		return nil, fmt.Errorf("move cancelled before publish: %w", err)
 	}
+	// Last size refusal point: if registering this move would grow the
+	// registry past the read limit, refuse now — while the source is
+	// untouched and the pending record and manifest retire cleanly —
+	// instead of failing at register time after the publish renames.
+	if err := checkRegisterSize(entry); err != nil {
+		if clearErr := retirePendingMove(entry.ID); clearErr != nil {
+			return nil, fmt.Errorf("move refused before publish: %w (and retiring the pending record failed: %v; record left for recovery)", err, clearErr)
+		}
+		if rmErr := removeStoredManifest(entry.ID); rmErr != nil {
+			return nil, fmt.Errorf("move refused before publish: %w (and removing the orphaned manifest failed: %v)", err, rmErr)
+		}
+		return nil, fmt.Errorf("move refused before publish (the registry cannot grow any further): %w", err)
+	}
 	progress.emitPhase(PhasePublish, "publishing verified copy")
 	if err := moveExclusive(staged, dst); err != nil {
 		// Exclusive publish did not happen. Nothing needs recovery.

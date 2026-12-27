@@ -206,6 +206,16 @@ func persistStoredManifest(stored StoredManifest) error {
 	if err != nil {
 		return fmt.Errorf("marshal manifest: %w", err)
 	}
+	// Write-side ceiling, mirroring the read-side one in
+	// loadStoredManifest: never persist a manifest this version would
+	// refuse to read back. Without this, moving a tree with more nodes
+	// than the cap could baseline succeeded and left a manifest that
+	// verify could not read and restore/undo refused on permanently.
+	// In Move this runs before the source is touched, so the refusal is
+	// clean; on re-baseline the previous manifest stays untouched.
+	if int64(len(data)) > maxStoredManifestBytes {
+		return fmt.Errorf("%w: refusing to write a %d-byte manifest that this version cannot read back (limit %d); the tree has too many nodes to baseline — trim it below the limit and re-run", ErrManifestTooLarge, len(data), maxStoredManifestBytes)
+	}
 	dir := ManifestsDir()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create manifests dir: %w", err)
@@ -274,14 +284,14 @@ func loadStoredManifest(entryID string) (StoredManifest, error) {
 		return StoredManifest{}, fmt.Errorf("read manifest %s: %w", path, err)
 	}
 	if fi.Size() > maxStoredManifestBytes {
-		return StoredManifest{}, fmt.Errorf("%w: %s is %d bytes, limit is %d", ErrManifestTooLarge, path, fi.Size(), maxStoredManifestBytes)
+		return StoredManifest{}, fmt.Errorf("%w: %s is %d bytes, limit is %d; to recover, delete the manifest file (verify, restore, and undo fall back to the no-baseline path) or trim the tree and re-baseline with verify --baseline", ErrManifestTooLarge, path, fi.Size(), maxStoredManifestBytes)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxStoredManifestBytes+1))
 	if err != nil {
 		return StoredManifest{}, fmt.Errorf("read manifest %s: %w", path, err)
 	}
 	if int64(len(data)) > maxStoredManifestBytes {
-		return StoredManifest{}, fmt.Errorf("%w: %s is over %d bytes", ErrManifestTooLarge, path, maxStoredManifestBytes)
+		return StoredManifest{}, fmt.Errorf("%w: %s is over %d bytes; to recover, delete the manifest file (verify, restore, and undo fall back to the no-baseline path) or trim the tree and re-baseline with verify --baseline", ErrManifestTooLarge, path, maxStoredManifestBytes)
 	}
 
 	// Exactly one JSON object: a second Decode must hit end of input, so
