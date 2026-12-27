@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -432,5 +433,61 @@ func TestRunProfileApplyMixedFailuresExit1(t *testing.T) {
 	}
 	if strings.Contains(stderr, "interrupted —") {
 		t.Fatalf("mixed failures were misreported as a plain interruption: %q", stderr)
+	}
+}
+
+// TestRunMoveSIGTERMWiresGracefulStop pins that SIGTERM — the signal the
+// macOS app uses to terminate CLI children on cancel/timeout — routes into
+// the same graceful safe-boundary stop as SIGINT (exit 130, source
+// untouched) instead of Go's default instant kill mid-copy. Without this,
+// every app-initiated cancellation bypassed the entire cancellation
+// machinery added in 1c4f06c/b36cd90.
+func TestRunMoveSIGTERMWiresGracefulStop(t *testing.T) {
+	inTempHome(t)
+	root := t.TempDir()
+	src, volMount, _ := moveFixture(t, root)
+	pinVolumes(t, []disks.Volume{{UUID: "V-1", Name: "TestDisk", MountPoint: volMount}})
+
+	entered := make(chan struct{})
+	pinMoverSeams(t, func(opts mover.MoveOptions) (*registry.Entry, error) {
+		close(entered)
+		<-opts.Context.Done()
+		return nil, opts.Context.Err()
+	}, nil, nil)
+
+	code := make(chan int, 1)
+	go func() {
+		var buf bytes.Buffer
+		code <- runMove(&buf, []string{src, "--to", "TestDisk"})
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("moverMove stub was never entered")
+	}
+	proc, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+
+	select {
+	case c := <-code:
+		if c != 130 {
+			t.Fatalf("runMove exit = %d, want 130 after SIGTERM", c)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runMove did not return after SIGTERM")
+	}
+
+	fi, err := os.Lstat(src)
+	if err != nil {
+		t.Fatalf("source missing after SIGTERM-stopped move: %v", err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		t.Error("source became a symlink despite the SIGTERM-stopped move")
 	}
 }

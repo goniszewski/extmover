@@ -463,3 +463,39 @@ func TestMoveRefusalRemovesCreatedDestinationParents(t *testing.T) {
 		}
 	}
 }
+
+// TestMoveRefusalCleansPartialMkdirAll pins that a PARTIAL MkdirAll
+// failure (a path component too long) still cleans up the directories it
+// managed to create — the createdParents cleanup defer is registered
+// before MkdirAll, and the ancestor walk treats ENAMETOOLONG as proof of
+// non-existence. Previously the defer was registered only after a
+// successful MkdirAll, leaking every directory it had created (review
+// probe: 29 dirs left behind).
+func TestMoveRefusalCleansPartialMkdirAll(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	src := filepath.Join(root, "src")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "doc.txt"), []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A destination whose final parent component exceeds NAME_MAX: MkdirAll
+	// creates the shallow parents, then fails on the long component.
+	longName := strings.Repeat("x", 300)
+	dst := filepath.Join(root, "newvol", "extmover", longName, "item")
+
+	_, err := Move(MoveOptions{Source: src, Destination: dst, DiskUUID: "V-1"})
+	if err == nil {
+		t.Fatal("Move succeeded despite the over-long destination path")
+	}
+	// The shallow parents MkdirAll managed to create are removed again.
+	for _, d := range []string{filepath.Join(root, "newvol", "extmover"), filepath.Join(root, "newvol")} {
+		if _, lerr := os.Lstat(d); !errors.Is(lerr, os.ErrNotExist) {
+			t.Errorf("partially-created destination parent left behind: %s", d)
+		}
+	}
+	// The source is untouched.
+	assertFileContent(t, filepath.Join(src, "doc.txt"), "payload")
+}

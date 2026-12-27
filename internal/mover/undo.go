@@ -530,10 +530,13 @@ func commitUndo(r *registry.Registry, e *registry.Entry, swap undoSwap) error {
 	if err := os.Rename(e.Source, swap.previousLink); err != nil {
 		return fmt.Errorf("remove symlink: %w", err)
 	}
-	if err := os.Rename(swap.staged, e.Source); err != nil {
+	// Promote exclusively: a foreign node appearing at the source in the
+	// park→promote window is refused, never silently replaced.
+	if err := moveExclusive(swap.staged, e.Source); err != nil {
 		// Put the parked link back so nothing is left broken; the
-		// external copy is still intact at this point either way.
-		if rerr := os.Rename(swap.previousLink, e.Source); rerr != nil {
+		// external copy is still intact at this point either way. The
+		// rollback never overwrites a foreign node either.
+		if rerr := restoreParkedLink(swap.previousLink, e.Source); rerr != nil {
 			return fmt.Errorf("rename restored copy: %w (and rolling back the symlink failed: %v; previous link at %q, restored copy at %q)", err, rerr, swap.previousLink, swap.staged)
 		}
 		return fmt.Errorf("rename restored copy: %w", err)

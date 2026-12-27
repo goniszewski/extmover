@@ -149,3 +149,93 @@ func TestMoveDoesNotOverwriteExistingBackupOrLateDestination(t *testing.T) {
 		}
 	})
 }
+
+// TestMoveLinkFailureRetiresRecordAndManifest pins the installMoveLink
+// failure path: when link creation fails after publish+park and the
+// rollback restores the original, the pending record and persisted
+// manifest must be retired/removed — previously the record survived
+// pointing into the deleted marker and wedged repair for that source
+// forever with no resolution verb (empirically reproduced by review).
+func TestMoveLinkFailureRetiresRecordAndManifest(t *testing.T) {
+	src, dst := reclaimFixture(t)
+	orig := installMoveLink
+	installMoveLink = func(string, string) error { return errors.New("symlink: file name too long") }
+	t.Cleanup(func() { installMoveLink = orig })
+
+	_, err := Move(MoveOptions{Source: src, Destination: dst})
+	if err == nil {
+		t.Fatal("Move succeeded despite the link-creation failure")
+	}
+	if !strings.Contains(err.Error(), "original restored") {
+		t.Fatalf("error %q does not report the restored original", err)
+	}
+	// The original is back at the source; the verified copy is retained
+	// at dst and reported in the error.
+	assertOriginalRestored := func() {
+		fi, lerr := os.Lstat(src)
+		if lerr != nil {
+			t.Fatalf("source missing after rollback: %v", lerr)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			t.Error("source is a symlink after the rolled-back move")
+		}
+	}
+	assertOriginalRestored()
+	if _, serr := os.Stat(dst); serr != nil {
+		t.Errorf("verified copy not retained at dst: %v", serr)
+	}
+	// No pending record, no orphaned manifest, no marker.
+	if entries, rerr := os.ReadDir(pendingMovesDir()); rerr == nil && len(entries) > 0 {
+		t.Errorf("pending-move record left behind: %v", entries)
+	}
+	if entries, rerr := os.ReadDir(ManifestsDir()); rerr == nil && len(entries) > 0 {
+		t.Errorf("orphaned manifest left behind: %v", entries)
+	}
+	if _, merr := os.Lstat(src + MoveBackupSuffix); !errors.Is(merr, os.ErrNotExist) {
+		t.Error("move marker left behind")
+	}
+}
+
+// TestRestoreParkedLinkRefusesForeignNode pins the rollback helper: it
+// puts a parked link back when the source path is free, and refuses —
+// leaving the foreign node untouched — when something appeared there in
+// the park→promote window.
+func TestRestoreParkedLinkRefusesForeignNode(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	parked := filepath.Join(root, "marker", "previous-link")
+	if err := os.MkdirAll(filepath.Dir(parked), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "ext")
+	if err := os.Symlink(target, parked); err != nil {
+		t.Fatal(err)
+	}
+
+	// Free source path: the parked link goes back.
+	if err := restoreParkedLink(parked, src); err != nil {
+		t.Fatalf("restoreParkedLink on free path: %v", err)
+	}
+	if got := linkTarget(t, src); got != target {
+		t.Fatalf("link target = %q, want %q", got, target)
+	}
+
+	// Occupied source path: refuse, leave the foreign node untouched.
+	if err := os.Remove(src); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, parked); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src, []byte("foreign"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := restoreParkedLink(parked, src)
+	if err == nil {
+		t.Fatal("restoreParkedLink overwrote a foreign node")
+	}
+	assertFileContent(t, src, "foreign")
+	if got := linkTarget(t, parked); got != target {
+		t.Errorf("parked link disturbed: %q", got)
+	}
+}

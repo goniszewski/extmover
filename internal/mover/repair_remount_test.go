@@ -265,3 +265,38 @@ func TestRepairMissingSourceRemovesStaleRepairTmp(t *testing.T) {
 	}
 	requireNotExist(t, src+RepairTmpSuffix, "stale repair marker")
 }
+
+// TestRepairRefusesSourceSubstitutedDuringRemountHash pins the pre-rename
+// re-validation: the remount content hash can take minutes on a large
+// tree, and os.Rename atomically replaces whatever sits at the source —
+// including a foreign regular file swapped in meanwhile. The repair must
+// refuse and leave the foreign node untouched. The substitution is
+// injected through the buildManifest seam (which the remount hash uses).
+func TestRepairRefusesSourceSubstitutedDuringRemountHash(t *testing.T) {
+	fx, entry, _, newMount, _ := remountFixture(t)
+
+	orig := buildManifest
+	buildManifest = func(root string) (map[string]manifestEntry, error) {
+		m, err := orig(root)
+		// After the first hash (the remount content check), replace the
+		// managed symlink with a foreign regular file.
+		if root == entry.ExternalPath || strings.HasPrefix(root, newMount) {
+			if err := os.Remove(fx.root); err == nil {
+				_ = os.WriteFile(fx.root, []byte("foreign"), 0o600)
+			}
+		}
+		return m, err
+	}
+	t.Cleanup(func() { buildManifest = orig })
+
+	err := Repair(entry, newMount)
+	if err == nil {
+		t.Fatal("Repair succeeded despite the source being substituted mid-hash")
+	}
+	if !strings.Contains(err.Error(), "changed during the repair") {
+		t.Fatalf("error %q does not name the pre-rename re-validation", err)
+	}
+	// The foreign file is untouched and no repair marker is left behind.
+	assertFileContent(t, fx.root, "foreign")
+	requireNotExist(t, fx.root+RepairTmpSuffix, "repair tmp")
+}

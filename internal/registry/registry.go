@@ -378,8 +378,18 @@ func verifyDestination(pinned *pinnedDir, regPath string, validated destID) erro
 // holder crashes. flock serializes separate processes and separate open file
 // descriptions, so in-process goroutines are covered by the same regime.
 func lockRegistryFlock(lockPath string) (func(), error) {
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	// Refuse a substituted lock path before anything is created or
+	// locked: a symlinked sidecar would redirect the flock onto an
+	// arbitrary file and break mutual exclusion between mutating
+	// processes — the same refusal regime the journal sidecar received.
+	if err := checkNotSymlink(lockPath, "registry lock"); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, &PathSubstitutionError{Path: lockPath, Detail: "registry lock is a symlink"}
+		}
 		return nil, fmt.Errorf("open registry lock: %w", err)
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {

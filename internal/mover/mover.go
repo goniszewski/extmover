@@ -154,7 +154,11 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 	for d := filepath.Dir(dst); ; d = filepath.Dir(d) {
 		if _, err := os.Lstat(d); err == nil {
 			break // first existing ancestor: everything above it exists too
-		} else if !errors.Is(err, os.ErrNotExist) {
+		} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENAMETOOLONG) {
+			// Any other error (EACCES etc.) is ambiguous — stop rather
+			// than risk collecting a pre-existing directory we did not
+			// create. ENAMETOOLONG proves the path cannot exist, so it
+			// is safe to keep walking up.
 			break
 		}
 		createdParents = append(createdParents, d)
@@ -162,14 +166,18 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 			break
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return nil, fmt.Errorf("create destination parent: %w", err)
-	}
+	// Registered before MkdirAll so a PARTIAL MkdirAll failure (ENOSPC,
+	// ENAMETOOLONG partway down) also cleans up the directories it managed
+	// to create — the removal is empty-only, so it is a no-op for
+	// directories that pre-existed or already hold the published copy.
 	defer func() {
 		for _, d := range createdParents {
 			_ = os.Remove(d) // deepest first; fails harmlessly on non-empty dirs
 		}
 	}()
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return nil, fmt.Errorf("create destination parent: %w", err)
+	}
 
 	marker := src + MoveBackupSuffix
 	if err := os.Mkdir(marker, 0o700); err != nil {
@@ -336,7 +344,21 @@ func Move(opts MoveOptions) (*registry.Entry, error) {
 	}
 	if err := installMoveLink(dst, src); err != nil {
 		if undoErr := moveExclusive(backup, src); undoErr != nil {
+			// Rollback failed: the original is still parked in the
+			// marker and the verified copy sits at dst — keep the
+			// pending record and manifest as recovery handles.
 			return nil, fmt.Errorf("create link: %w; rollback refused: %v; original at %q, verified copy at %q", err, undoErr, backup, dst)
+		}
+		// Rollback succeeded: the original is back at the source and the
+		// marker is empty, so the pending record would point at destroyed
+		// artifacts and wedge repair for this source forever. Retire it
+		// and remove the orphaned manifest; the retained verified copy
+		// is reported in the error either way.
+		if clearErr := retirePendingMove(entry.ID); clearErr != nil {
+			return nil, fmt.Errorf("create link: %w; original restored, verified copy retained at %q (and retiring the pending record failed: %v)", err, dst, clearErr)
+		}
+		if rmErr := removeStoredManifest(entry.ID); rmErr != nil {
+			return nil, fmt.Errorf("create link: %w; original restored, verified copy retained at %q (and removing the orphaned manifest failed: %v)", err, dst, rmErr)
 		}
 		return nil, fmt.Errorf("create link: %w; original restored, verified copy retained at %q", err, dst)
 	}
@@ -725,8 +747,11 @@ func Restore(opts RestoreOptions) error {
 	if err := os.Rename(src, previousLink); err != nil {
 		return fmt.Errorf("remove symlink: %w", err)
 	}
-	if err := os.Rename(staged, src); err != nil {
-		if rerr := os.Rename(previousLink, src); rerr != nil {
+	// Promote the verified copy. moveExclusive (RENAME_EXCL) refuses if a
+	// foreign node appeared at the source in the park→promote window —
+	// a plain os.Rename would silently replace it.
+	if err := moveExclusive(staged, src); err != nil {
+		if rerr := restoreParkedLink(previousLink, src); rerr != nil {
 			keepMarker = true
 			return fmt.Errorf("rename restored copy: %w (and rolling back the symlink failed: %v; previous link retained at %q, restored copy at %q)", err, rerr, previousLink, staged)
 		}
@@ -930,6 +955,18 @@ func Repair(e *registry.Entry, currentMountPoint string) error {
 		_ = os.Remove(tmp)
 		if err := os.Symlink(desired, tmp); err != nil {
 			return fmt.Errorf("create repaired symlink: %w", err)
+		}
+		// Re-validate the source node immediately before the rename —
+		// the remount content hash above can take minutes on a large
+		// tree, and os.Rename atomically replaces whatever sits at the
+		// source, including a foreign regular file swapped in meanwhile
+		// (the symlink-replaced scenario the monitor exists to catch).
+		// Every other destructive path re-validates before its rename;
+		// Repair was the outlier. A changed node refuses, leaving the
+		// foreign state untouched.
+		if err := stillSame(e.Source, fi); err != nil {
+			os.Remove(tmp)
+			return fmt.Errorf("refusing to repair: source %s changed during the repair (%v); leaving it untouched — re-run repair to re-classify", e.Source, err)
 		}
 		if err := os.Rename(tmp, e.Source); err != nil {
 			os.Remove(tmp)

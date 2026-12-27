@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"syscall"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -56,13 +57,17 @@ var (
 )
 
 // interruptContext mirrors the plan command's SIGINT handling for the
-// mutating commands: the first SIGINT cancels the context — the engine
-// stops at the next safe phase boundary and cleans up its staging — and
-// default signal handling is restored so a second SIGINT kills the process
-// outright. ADR-0001 intended exactly this wiring; without it Ctrl-C hard
-// killed the process mid-copy and stranded staging with no cleanup.
+// mutating commands: the first SIGINT (Ctrl-C) or SIGTERM cancels the
+// context — the engine stops at the next safe phase boundary and cleans
+// up its staging — and default signal handling is restored so a second
+// signal kills the process outright. SIGTERM matters because the macOS
+// app terminates CLI children with SIGTERM on cancel/timeout: without
+// handling it, Go's default action kills the process mid-copy with no
+// cleanup, bypassing the entire safe-boundary machinery. ADR-0001
+// intended exactly this wiring; without it Ctrl-C hard killed the
+// process mid-copy and stranded staging with no cleanup.
 func interruptContext() (context.Context, context.CancelFunc) {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-ctx.Done()
 		stop()

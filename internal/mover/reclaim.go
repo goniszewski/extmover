@@ -1,6 +1,7 @@
 package mover
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -36,6 +37,19 @@ func removeEmptyMoveMarker(path string, expected fs.FileInfo) {
 	if stillSame(path, expected) == nil {
 		_ = unix.Rmdir(path) // Never unlinks a file, symlink, or nonempty recovery directory.
 	}
+}
+
+// restoreParkedLink puts a parked symlink back at src after a failed
+// promotion, refusing to overwrite a foreign node that appeared at the
+// source in the meantime — the rollback must not destroy what it was
+// trying to protect. Callers report the retained locations on failure.
+func restoreParkedLink(parked, src string) error {
+	if _, err := os.Lstat(src); err == nil {
+		return fmt.Errorf("source path %s is occupied by a foreign node; parked link retained at %q", src, parked)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat source during rollback: %w", err)
+	}
+	return os.Rename(parked, src)
 }
 
 // checkMoveNodes re-validates that the source, recovery marker, and
