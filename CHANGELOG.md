@@ -67,6 +67,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [ADR-0015](docs/adr/0015-automated-formula-updates.md).
 
 ### Fixed
+- Third adversarial-review pass (fresh-session audit of develop) fixes:
+  the macOS app no longer kills writes at a 30 s read timeout — writes
+  run without a deadline and cancel via SIGINT with a grace period, and
+  the CLI routes SIGTERM into the same graceful stop as SIGINT; Repair
+  re-validates the source immediately before its destructive rename and
+  Restore/Undo promote with exclusive renames; a failed move-link
+  creation retires its pending record and manifest instead of wedging
+  repair; partial `MkdirAll` output is cleaned on refusal; the registry
+  lock sidecar refuses symlink substitution; copy errors that coincide
+  with a cancel keep their real cause instead of being masked as
+  "context canceled"; `monitor --interval 0s` is refused instead of
+  panicking; `repair --plan` text mode no longer presents an unreadable
+  registry as an empty one; registry and manifest size caps are enforced
+  on the write side too (with recovery hints), and a move that cannot be
+  registered is refused before its publish renames; profile apply
+  attributes dependency-skip cascades to the SIGINT (exit 130, not a
+  false "real errors" exit 1); the TUI/app restore gate refuses
+  operation-marker residue and volume-root external paths like the
+  engine does; retained-copy outcomes and engine warnings now travel a
+  structured channel (envelope `warnings` array, outcome `kept_copy`,
+  TUI progress lines, app result dialog) instead of stderr only, and
+  `--keep` no longer skips the mid-operation divergence re-verify
+  silently; special files (device/FIFO/socket) are refused before the
+  copy instead of failing at the post-copy sync; pre-special-bit
+  manifests compare with the bits masked so old entries do not show
+  permanent drift; the monitor's external-drift plan no longer claims
+  behind-your-back changes (through-symlink edits are ordinary use);
+  release recipes run under `set -e`, tarball names match the formula
+  URL asset name (checked at release time), `clean-dist` announces DMG
+  removal, and minos checks normalize "14" vs "14.0"; assorted CLI
+  contract honesty fixes (interrupted envelopes carry `admissible`,
+  service refuses extra args, `--dry-run --parallel` refused, helpFlag
+  stops hijacking flag values, fish completion stops offering `--json`
+  for `profile diff`, `import` honors `--`, status text uses shared
+  labels); the journal terminates crash-truncated tails before appending
+  and gains the registry's size ceilings. The macOS app decodes the new
+  warning/outcome fields and refreshes status before the undo
+  confirmation.
 - Second adversarial-review pass fixes: pre-publish move refusals now
   leave no residue (pending-record and manifest retirement on clean
   refusals, recovery handles kept on volume loss, created destination
