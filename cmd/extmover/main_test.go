@@ -668,7 +668,11 @@ func TestStatusHumanOutput(t *testing.T) {
 		t.Fatalf("runStatus exit = %d", code)
 	}
 	out := buf.String()
-	if !strings.HasPrefix(out, "STATUS") || !strings.Contains(out, "broken_both") ||
+	// Text mode prints the shared labels (BROKEN for broken_both), the
+	// same words list and doctor print — not the raw classifier strings
+	// (fresh-review finding F21).
+	if !strings.HasPrefix(out, "STATUS") || !strings.Contains(out, "BROKEN") ||
+		strings.Contains(out, "broken_both") ||
 		!strings.Contains(out, "/Users/demo/Projects/BigLib") {
 		t.Fatalf("human status output changed:\n%q", out)
 	}

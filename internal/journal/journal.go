@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -45,6 +46,21 @@ type Record struct {
 func Path() string {
 	return filepath.Join(registry.Dir(), "journal.jsonl")
 }
+
+// maxJournalBytesDefault caps the journal file, mirroring the registry's
+// ceiling (registry.maxRegistryBytesDefault): the journal is the uncapped
+// sibling of the capped registry, and an unbounded append-only file would
+// otherwise grow until reads allocate without limit (fresh-review finding
+// F21). ~64 MiB admits hundreds of thousands of records — far beyond any
+// realistic lifetime of use.
+const maxJournalBytesDefault = 64 << 20
+
+// maxJournalBytes is the ceiling in force; a variable so tests can shrink
+// it, mirroring registry.maxRegistryBytes.
+var maxJournalBytes = int64(maxJournalBytesDefault)
+
+// ErrJournalTooLarge reports that the journal file is over the byte cap.
+var ErrJournalTooLarge = errors.New("journal exceeds size limit")
 
 // Append adds one record as a single line at the end of the journal and
 // returns any write error. Production callers never fail the operation they
@@ -129,13 +145,38 @@ var appendRec = func(path string, rec Record) error {
 	// between or into existing lines, and the file's prior bytes are never
 	// touched. O_NOFOLLOW on the final component: an append must never
 	// follow a symlinked journal path, even one swapped in after the check
-	// above.
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+	// above. O_RDWR (not O_WRONLY) so the crash-tail check below can read
+	// the last byte; O_APPEND still forces every write to the end.
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
 			return &registry.PathSubstitutionError{Path: path, Detail: "journal path is a symlink"}
 		}
 		return fmt.Errorf("open journal: %w", err)
+	}
+	// Size ceiling on the write side, mirroring the read side in
+	// loadPath: never grow a journal this version would refuse to read
+	// back. Callers treat an Append error as a warning and never fail the
+	// operation they describe, so hitting the cap stops history growth
+	// loudly instead of wedging every command (fresh-review finding F21).
+	if info, err := f.Stat(); err == nil && info.Size()+int64(len(line)) > maxJournalBytes {
+		f.Close()
+		return fmt.Errorf("%w: journal is %d bytes, limit is %d; truncate or remove %s to resume recording (existing history is preserved by truncating whole lines)", ErrJournalTooLarge, info.Size(), maxJournalBytes, path)
+	}
+	// A crash mid-append can leave a partial final line without its
+	// newline. Appending onto it would glue the new record onto the
+	// corrupt tail, and Load skips unparseable lines — destroying the new
+	// record too (fresh-review finding F21). Terminate the partial line
+	// first so the new record starts on its own line; Load skips the
+	// corrupt tail as it always has.
+	if info, err := f.Stat(); err == nil && info.Size() > 0 {
+		last := []byte{0}
+		if _, rerr := f.ReadAt(last, info.Size()-1); rerr == nil && last[0] != '\n' {
+			if _, werr := f.Write([]byte("\n")); werr != nil {
+				f.Close()
+				return fmt.Errorf("terminate partial journal line: %w", werr)
+			}
+		}
 	}
 	if _, err := f.Write(line); err != nil {
 		f.Close()
@@ -257,8 +298,15 @@ var loadPath = func(path string) ([]Record, error) {
 	}
 	defer f.Close()
 
+	// Read-side ceiling, mirroring the registry: refuse an oversized
+	// journal before reading it, with a recovery hint, so a runaway file
+	// cannot dictate the process's allocation (fresh-review finding F21).
+	if info, err := f.Stat(); err == nil && info.Size() > maxJournalBytes {
+		return nil, fmt.Errorf("%w: %s is %d bytes, limit is %d; truncate whole lines or remove the file to recover (history before the truncation point is lost)", ErrJournalTooLarge, path, info.Size(), maxJournalBytes)
+	}
+
 	var recs []Record
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(io.LimitReader(f, maxJournalBytes+1))
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())

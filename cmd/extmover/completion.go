@@ -224,8 +224,10 @@ complete -c extmover -n "__fish_seen_subcommand_from monitor" -l interval -d "Po
 complete -c extmover -n "__fish_seen_subcommand_from monitor" -l backend -d "Watch backend" -r -a "auto polling fsevents"
 complete -c extmover -n "__fish_seen_subcommand_from monitor" -l auto-resolve -d "Automatically resolve symlink-missing conflicts"
 # --json is offered only for commands that actually implement it; import,
-# service, completion and help reject it.
-complete -c extmover -n "__fish_seen_subcommand_from list status move plan undo verify history restore repair disks presets analyze monitor doctor version profile" -l json -d "JSON output"
+# service, completion and help reject it. profile is split out because
+# profile diff rejects --json while validate/plan/apply/export accept it.
+complete -c extmover -n "__fish_seen_subcommand_from list status move plan undo verify history restore repair disks presets analyze monitor doctor version" -l json -d "JSON output"
+complete -c extmover -n "__fish_seen_subcommand_from profile; and not __fish_seen_subcommand_from diff" -l json -d "JSON output"
 complete -c extmover -n "__fish_seen_subcommand_from apply" -l dry-run -d "Plan only, do not execute"
 complete -c extmover -n "__fish_seen_subcommand_from apply" -l parallel -d "Max concurrent moves" -r
 

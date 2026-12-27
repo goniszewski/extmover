@@ -265,3 +265,61 @@ func TestProfileExportRefusesMultiVolumeRegistry(t *testing.T) {
 		t.Errorf("single-volume export lost the volume reference:\n%s", buf2.String())
 	}
 }
+
+// TestHelpFlagDoesNotHijackFlagValues pins that main's uniform --help
+// handling does not steal a flag's value (fresh-review finding F21):
+// `profile export --name --help` sets the name to "--help"; it must not
+// print usage and exit 0 before the command's parser sees the args.
+func TestHelpFlagDoesNotHijackFlagValues(t *testing.T) {
+	if _, ok := helpFlag("profile", []string{"export", "--name", "--help"}); ok {
+		t.Error("helpFlag fired on --help used as the value of --name")
+	}
+	if _, ok := helpFlag("move", []string{"--help"}); !ok {
+		t.Error("helpFlag did not fire on a bare --help")
+	}
+	if _, ok := helpFlag("move", []string{"src", "--help"}); !ok {
+		t.Error("helpFlag did not fire on --help after a positional")
+	}
+	if _, ok := helpFlag("move", []string{"--to", "-h"}); ok {
+		t.Error("helpFlag fired on -h used as the value of --to")
+	}
+}
+
+// TestProfileApplyDryRunRefusesParallel pins the no-silent-no-op rule
+// (fresh-review finding F21): --parallel used to be accepted and silently
+// dropped on the --dry-run path, which delegates to plan and runs no moves.
+func TestProfileApplyDryRunRefusesParallel(t *testing.T) {
+	inTempHome(t)
+	root := t.TempDir()
+	volMount := filepath.Join(root, "Vol")
+	if err := os.MkdirAll(volMount, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pinVolumes(t, []disks.Volume{{UUID: "V-1", Name: "Vol", MountPoint: volMount}})
+	src := filepath.Join(root, "alpha")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "file.txt"), []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	profilePath := writeTestProfile(t, root, src)
+
+	var buf bytes.Buffer
+	var stderr string
+	code := 0
+	stderr = captureStderr(t, func() {
+		code = runProfileApply(&buf, []string{"--dry-run", "--parallel", "4", profilePath})
+	})
+	if code != 1 {
+		t.Errorf("exit = %d, want 1 for --dry-run --parallel", code)
+	}
+	if !strings.Contains(stderr, "--parallel") {
+		t.Errorf("stderr = %q, want it to name --parallel", stderr)
+	}
+	// The plain dry run still works.
+	buf.Reset()
+	if code := runProfileApply(&buf, []string{"--dry-run", profilePath}); code != 0 {
+		t.Errorf("plain --dry-run exit = %d, want 0; output:\n%s", code, buf.String())
+	}
+}

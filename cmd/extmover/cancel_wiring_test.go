@@ -175,6 +175,16 @@ func TestInterruptedEnvelopeJSON(t *testing.T) {
 	if !strings.Contains(out, `"error"`) || !strings.Contains(out, "interrupted") {
 		t.Errorf("envelope missing the interruption error:\n%s", out)
 	}
+	// The strict write-contract decoders require the admissible member;
+	// without it the macOS app could not decode the envelope at all and
+	// reported a confusing "no envelope" error (fresh-review finding F21).
+	var envelope map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &envelope); err != nil {
+		t.Fatalf("not a JSON envelope: %v\n%s", err, out)
+	}
+	if envelope["admissible"] != false {
+		t.Errorf("admissible = %v, want false so strict decoders decode the failure cleanly", envelope["admissible"])
+	}
 }
 
 // TestRunMoveCoincidentFailureNotMisreportedAsInterrupted pins the

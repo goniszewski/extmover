@@ -197,7 +197,47 @@ func TestWrongTargetSymlinkAgreesEverywhere(t *testing.T) {
 	if code := runStatus(&statusBuf, nil); code != 0 {
 		t.Errorf("status exit = %d, want 0", code)
 	}
-	if !strings.Contains(statusBuf.String(), "broken_symlink") {
-		t.Errorf("status must report broken_symlink, got:\n%s", statusBuf.String())
+	if !strings.Contains(statusBuf.String(), "BROKEN-SYMLINK") {
+		t.Errorf("status must label the wrong-target symlink BROKEN-SYMLINK like list and doctor, got:\n%s", statusBuf.String())
+	}
+}
+
+// TestStatusTextUsesSharedLabels pins that `status` text mode prints the
+// same labels as list and doctor (fresh-review finding F21): it used to
+// print the raw classifier strings ("ok", "broken_symlink") where the
+// other commands print OK / BROKEN-SYMLINK.
+func TestStatusTextUsesSharedLabels(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	statusLabelVolumes(t, home, true)
+
+	good := labelEntry(t, home, "good", sourceCorrectLink, true, true)
+	bad := labelEntry(t, home, "bad", sourceWrongLink, true, true)
+	if _, err := registry.Mutate(func(r *registry.Registry) error {
+		r.Add(good)
+		r.Add(bad)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if code := runStatus(&buf, nil); code != 0 {
+		t.Fatalf("runStatus exit = %d, want 0; output:\n%s", code, buf.String())
+	}
+	out := buf.String()
+	labels := map[string]bool{}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] == "STATUS" || fields[0] == "!" {
+			continue
+		}
+		labels[fields[0]] = true
+	}
+	if !labels["OK"] || !labels["BROKEN-SYMLINK"] {
+		t.Errorf("status labels = %v, want OK and BROKEN-SYMLINK (the shared labels, not raw classifier strings):\n%s", labels, out)
+	}
+	if strings.Contains(out, "broken_symlink") || strings.Contains(out, "\tok\t") {
+		t.Errorf("status text still prints raw classifier strings:\n%s", out)
 	}
 }

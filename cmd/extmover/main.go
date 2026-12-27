@@ -78,11 +78,19 @@ func interruptContext() (context.Context, context.CancelFunc) {
 // interrupted reports a SIGINT-cancelled operation and returns 130, the
 // conventional SIGINT exit code (matching the plan command). In JSON mode
 // it emits an error-member envelope so machine consumers see the
-// interruption too. The engine only honors cancellation before publishing,
+// interruption too. The envelope carries admissible: false because the
+// strict write-contract decoders require that member — without it the
+// macOS app failed to decode the envelope at all and reported a
+// confusing "no envelope" error instead of the interruption (fresh-review
+// finding F21). The engine only honors cancellation before publishing,
 // so an interrupted operation never left a half-published state.
 func interrupted(w io.Writer, cmd string, asJSON bool, err error) int {
 	if asJSON {
-		if writeErr := contract.Write(w, cmd, map[string]any{"error": "interrupted: " + err.Error()}); writeErr != nil {
+		payload := map[string]any{
+			"error":      "interrupted: " + err.Error(),
+			"admissible": false,
+		}
+		if writeErr := contract.Write(w, cmd, payload); writeErr != nil {
 			fmt.Fprintln(os.Stderr, "error:", writeErr)
 		}
 	} else {
@@ -353,7 +361,7 @@ func runStatus(w io.Writer, args []string) int {
 		if e.DiskMounted {
 			mounted = "yes"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", cliRecoveryLabel(string(e.Status), e.MoveRecovery), e.Source, e.DiskName, mounted)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", cliRecoveryLabel(cliStatusLabel(e.Status), e.MoveRecovery), e.Source, e.DiskName, mounted)
 		for _, warning := range e.Warnings {
 			fmt.Fprintf(tw, "  ! %s\n", warning)
 		}
@@ -2060,14 +2068,23 @@ func writeRepairApplyJSON(w io.Writer, p repairApplyPayload) {
 // AddIfNew and record nothing. Arguments that begin with `-` are refused
 // with the usage line — `import --help` must not walk a root named --help.
 func runImport(w io.Writer, args []string) int {
+	// A bare -- ends option processing, so roots whose names begin with
+	// a dash can still be passed (import -- ./-weird); it used to be
+	// refused like any other option (fresh-review finding F21).
+	var roots []string
+	noMoreFlags := false
 	for _, arg := range args {
-		if strings.HasPrefix(arg, "-") {
+		if !noMoreFlags && arg == "--" {
+			noMoreFlags = true
+			continue
+		}
+		if !noMoreFlags && strings.HasPrefix(arg, "-") {
 			fmt.Fprintf(os.Stderr, "error: import takes roots, not options: %s\n", arg)
 			fmt.Fprintln(os.Stderr, "usage: extmover import [<root>...]")
 			return 1
 		}
+		roots = append(roots, arg)
 	}
-	roots := args
 	if len(roots) == 0 {
 		roots = scanner.DefaultRoots()
 	}
@@ -2907,6 +2924,20 @@ func runProfileApply(w io.Writer, args []string) int {
 		// Delegate to plan with only the flags plan understands, rebuilt
 		// from the parsed values, so both `apply <file> --dry-run` and
 		// `apply --dry-run <file>` (and --json in either position) work.
+		// --parallel is refused rather than silently dropped: a plan runs
+		// no moves, so the flag would be accepted and ignored (fresh-review
+		// finding F21) — the same no-silent-no-op rule monitor applies to
+		// its watch-only flags.
+		parallelSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "parallel" {
+				parallelSet = true
+			}
+		})
+		if parallelSet {
+			fmt.Fprintln(os.Stderr, "error: --parallel requires an actual apply (a --dry-run plan runs no moves)")
+			return 1
+		}
 		planArgs := []string{positionals[0]}
 		if *asJSON {
 			planArgs = append(planArgs, "--json")
@@ -3405,7 +3436,9 @@ func runDoctor(w io.Writer, args []string) int {
 }
 
 func cmdService(args []string) {
-	if len(args) < 1 {
+	if len(args) != 1 {
+		// Exactly one subcommand, nothing else: extra arguments used to be
+		// silently ignored (service install --json bogus installed anyway).
 		fmt.Fprintln(os.Stderr, "usage: extmover service install|uninstall")
 		os.Exit(1)
 	}
@@ -3620,13 +3653,20 @@ var commandUsage = map[string]string{
 
 // helpFlag returns the command's usage line when args contain -h or
 // --help, so main can answer `extmover <command> --help` uniformly before
-// the command's own parser sees the flag.
+// the command's own parser sees the flag. An arg that follows another
+// flag is skipped: it may be that flag's VALUE (`profile export --name
+// --help` sets the name, it does not ask for help), and main must not
+// hijack flag values the command's own parser would consume (fresh-review
+// finding F21). This mirrors what the command parser would do with the
+// same args.
 func helpFlag(command string, args []string) (string, bool) {
+	prevFlag := false
 	for _, arg := range args {
-		if arg == "--help" || arg == "-h" {
+		if (arg == "--help" || arg == "-h") && !prevFlag {
 			usage, ok := commandUsage[command]
 			return usage, ok
 		}
+		prevFlag = strings.HasPrefix(arg, "-") && arg != "--help" && arg != "-h"
 	}
 	return "", false
 }

@@ -43,7 +43,15 @@ func TestCompletionsDoNotOfferRejectedFlags(t *testing.T) {
 	if !strings.Contains(bash.String(), "list|status|disks|doctor|version") {
 		t.Error("bash completion lost the --json group for commands that implement it")
 	}
-	if !strings.Contains(fish.String(), "__fish_seen_subcommand_from list status move plan undo verify history restore repair disks presets analyze monitor doctor version profile") {
+	if !strings.Contains(fish.String(), "__fish_seen_subcommand_from list status move plan undo verify history restore repair disks presets analyze monitor doctor version") {
 		t.Error("fish completion lost the scoped --json rule")
+	}
+	if strings.Contains(fish.String(), "monitor doctor version profile") {
+		t.Error("fish completion still groups profile into the broad --json rule")
+	}
+	// fish: profile diff rejects --json, so the profile-scoped rule must
+	// exclude it (fresh-review finding F21).
+	if !strings.Contains(fish.String(), "__fish_seen_subcommand_from profile; and not __fish_seen_subcommand_from diff") {
+		t.Error("fish completion offers --json for profile diff, which rejects it")
 	}
 }
