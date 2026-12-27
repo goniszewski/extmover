@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"extmover/internal/mover"
 	"extmover/internal/registry"
 )
 
@@ -112,5 +115,119 @@ func TestRepairPlanHealthyTextModeUnaffected(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "no tracked entries") {
 		t.Errorf("healthy empty registry no longer prints the empty-plan line:\n%s", buf.String())
+	}
+}
+
+// TestRunRestoreJSONReportsOutcomeAndWarnings pins the structured warning
+// channel end to end (fresh-review finding: retained-copy outcomes went
+// only to stderr, and the restore envelope's kept_copy echoed the
+// requested --keep flag rather than the outcome). The engine's WarningFn
+// and Outcome now flow into the envelope: warnings as an array, kept_copy
+// as what actually happened.
+func TestRunRestoreJSONReportsOutcomeAndWarnings(t *testing.T) {
+	inTempHome(t)
+	root := t.TempDir()
+	src := filepath.Join(root, "item")
+	ext := filepath.Join(root, "Vol", "item")
+	if _, err := registry.Mutate(func(r *registry.Registry) error {
+		r.Add(&registry.Entry{ID: "01K5ZQ00000000000000000001", Source: src, ExternalPath: ext, DiskUUID: "V-1", DiskName: "Vol"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("retained copy reported as outcome with warnings", func(t *testing.T) {
+		pinMoverSeams(t, nil, func(opts mover.RestoreOptions) error {
+			opts.WarningFn("external copy retained at " + ext + " per --keep; the entry is now untracked")
+			opts.Outcome.ExternalRetained = true
+			return nil
+		}, nil)
+
+		var buf bytes.Buffer
+		if code := runRestore(&buf, []string{"--json", src}); code != 0 {
+			t.Fatalf("exit = %d, want 0; output:\n%s", code, buf.String())
+		}
+		var envelope map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &envelope); err != nil {
+			t.Fatalf("not a JSON envelope: %v\n%s", err, buf.String())
+		}
+		if envelope["kept_copy"] != true {
+			t.Errorf("kept_copy = %v, want true (the outcome, not the request)", envelope["kept_copy"])
+		}
+		warnings, ok := envelope["warnings"].([]any)
+		if !ok || len(warnings) != 1 {
+			t.Fatalf("warnings = %v, want one entry", envelope["warnings"])
+		}
+		if !strings.Contains(warnings[0].(string), "retained") {
+			t.Errorf("warning = %q, want the retained-copy warning", warnings[0])
+		}
+	})
+
+	t.Run("clean removal reports kept_copy false and no warnings", func(t *testing.T) {
+		pinMoverSeams(t, nil, func(opts mover.RestoreOptions) error { return nil }, nil)
+
+		var buf bytes.Buffer
+		if code := runRestore(&buf, []string{"--json", src}); code != 0 {
+			t.Fatalf("exit = %d, want 0; output:\n%s", code, buf.String())
+		}
+		var envelope map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &envelope); err != nil {
+			t.Fatalf("not a JSON envelope: %v\n%s", err, buf.String())
+		}
+		if envelope["kept_copy"] != false {
+			t.Errorf("kept_copy = %v, want false", envelope["kept_copy"])
+		}
+		if _, present := envelope["warnings"]; present {
+			t.Errorf("warnings present on a clean restore: %v", envelope["warnings"])
+		}
+	})
+}
+
+// TestRunUndoJSONReportsOutcomeAndWarnings pins the undo side: the undo
+// envelope previously had no kept_copy field at all, so a copy retained
+// by detected drift was invisible to machine consumers.
+func TestRunUndoJSONReportsOutcomeAndWarnings(t *testing.T) {
+	inTempHome(t)
+	root := t.TempDir()
+	src := filepath.Join(root, "item")
+	ext := filepath.Join(root, "Vol", "item")
+	// Real post-move state so PlanUndo is admissible: the external copy
+	// exists and the source is the symlink the move left behind.
+	if err := os.MkdirAll(ext, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ext, "file.txt"), []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(ext, src); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.Mutate(func(r *registry.Registry) error {
+		r.Add(&registry.Entry{ID: "01K5ZQ00000000000000000001", Source: src, ExternalPath: ext, DiskUUID: "V-1", DiskName: "Vol"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pinMoverSeams(t, nil, nil, func(opts mover.UndoOptions) error {
+		opts.WarningFn("external copy " + ext + " changed during the undo; leaving it in place")
+		opts.Outcome.ExternalRetained = true
+		return nil
+	})
+
+	var buf bytes.Buffer
+	if code := runUndo(&buf, []string{"--json"}); code != 0 {
+		t.Fatalf("exit = %d, want 0; output:\n%s", code, buf.String())
+	}
+	var envelope map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &envelope); err != nil {
+		t.Fatalf("not a JSON envelope: %v\n%s", err, buf.String())
+	}
+	if envelope["kept_copy"] != true {
+		t.Errorf("kept_copy = %v, want true", envelope["kept_copy"])
+	}
+	warnings, ok := envelope["warnings"].([]any)
+	if !ok || len(warnings) != 1 || !strings.Contains(warnings[0].(string), "changed during the undo") {
+		t.Errorf("warnings = %v, want the drift warning", envelope["warnings"])
 	}
 }

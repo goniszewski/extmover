@@ -241,6 +241,15 @@ type undoPayload struct {
 	Source      string          `json:"source,omitempty"`
 	Destination string          `json:"destination,omitempty"`
 	Plan        *mover.UndoPlan `json:"plan,omitempty"`
+	// KeptCopy, set on a completed undo, reports whether the external
+	// copy was actually retained (drift detected or removal failed)
+	// rather than deleted — the outcome, not a request echo (undo has
+	// no --keep flag, so a retained copy used to be invisible to
+	// envelope consumers entirely).
+	KeptCopy *bool `json:"kept_copy,omitempty"`
+	// Warnings carries the engine's non-fatal warnings (a retained
+	// external copy, a skipped cleanup) that used to go only to stderr.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 func cmdList(args []string) {
@@ -725,6 +734,8 @@ func runUndo(w io.Writer, args []string) int {
 
 	ctx, stop := interruptContext()
 	defer stop()
+	var warnings []string
+	var outcome mover.OperationOutcome
 	if err := moverUndo(mover.UndoOptions{
 		Context: ctx,
 		Entry:   e,
@@ -742,6 +753,10 @@ func runUndo(w io.Writer, args []string) int {
 				}
 			}
 		},
+		// Engine warnings (a retained external copy, a skipped cleanup)
+		// used to go only to stderr — invisible to envelope consumers.
+		WarningFn: func(s string) { warnings = append(warnings, s) },
+		Outcome:   &outcome,
 	}); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return interrupted(w, "undo", uf.asJSON, err)
@@ -757,12 +772,15 @@ func runUndo(w io.Writer, args []string) int {
 	})
 
 	if uf.asJSON {
+		kept := outcome.ExternalRetained
 		if err := contract.Write(w, "undo", undoPayload{
 			DryRun:      false,
 			Admissible:  true,
 			EntryID:     e.ID,
 			Source:      e.Source,
 			Destination: e.ExternalPath,
+			KeptCopy:    &kept,
+			Warnings:    warnings,
 		}); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			return 1
@@ -1599,12 +1617,15 @@ func parseRestoreArgs(args []string) (restoreFlags, error) {
 // restorePayload is the "restore" command's part of the v1 JSON contract.
 // Additive tolerance applies: new fields may appear without bumping v.
 type restorePayload struct {
-	Admissible   bool   `json:"admissible"`
-	Error        string `json:"error,omitempty"`
-	EntryID      string `json:"entry_id,omitempty"`
-	Source       string `json:"source,omitempty"`
-	ExternalPath string `json:"external_path,omitempty"`
-	KeptCopy     bool   `json:"kept_copy"`
+	Admissible   bool     `json:"admissible"`
+	Error        string   `json:"error,omitempty"`
+	EntryID      string   `json:"entry_id,omitempty"`
+	Source       string   `json:"source,omitempty"`
+	ExternalPath string   `json:"external_path,omitempty"`
+	KeptCopy     bool     `json:"kept_copy"`
+	// Warnings carries the engine's non-fatal warnings (a retained
+	// external copy, a skipped cleanup) that used to go only to stderr.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // runRestore copies the external copy back and untracks the entry, then
@@ -1641,6 +1662,8 @@ func runRestore(w io.Writer, args []string) int {
 	}
 	ctx, stop := interruptContext()
 	defer stop()
+	var warnings []string
+	var outcome mover.OperationOutcome
 	if err := moverRestore(mover.RestoreOptions{
 		Context:  ctx,
 		Entry:    e,
@@ -1660,6 +1683,10 @@ func runRestore(w io.Writer, args []string) int {
 				}
 			}
 		},
+		// Engine warnings (a retained external copy, a skipped cleanup)
+		// used to go only to stderr — invisible to envelope consumers.
+		WarningFn: func(s string) { warnings = append(warnings, s) },
+		Outcome:   &outcome,
 	}); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return interrupted(w, "restore", rf.asJSON, err)
@@ -1688,7 +1715,11 @@ func runRestore(w io.Writer, args []string) int {
 			EntryID:      e.ID,
 			Source:       e.Source,
 			ExternalPath: e.ExternalPath,
-			KeptCopy:     rf.keep,
+			// The outcome, not the request: drift or a failed removal
+			// retains the copy even without --keep, and the envelope
+			// used to echo the flag while the copy silently stayed.
+			KeptCopy:  outcome.ExternalRetained,
+			Warnings: warnings,
 		})
 		return 0
 	}

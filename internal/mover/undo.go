@@ -43,6 +43,13 @@ type UndoOptions struct {
 	Entry            *registry.Entry
 	ProgressFn       func(line string)
 	ProgressCallback func(ProgressEvent)
+	// WarningFn, when non-nil, receives every non-fatal warning (which
+	// also goes to stderr) — a retained external copy, a skipped cleanup.
+	// See RestoreOptions.WarningFn for why this channel exists.
+	WarningFn func(string)
+	// Outcome, when non-nil, is filled in before Undo returns nil with
+	// how the operation actually ended. See RestoreOptions.Outcome.
+	Outcome *OperationOutcome
 }
 
 // seamCommit is the registry transaction undo commits through. Production
@@ -447,7 +454,7 @@ func Undo(opts UndoOptions) error {
 	// The commit persisted. The entry is gone, so its stored manifest is
 	// orphaned — remove it (a failure is only waste, never data loss).
 	if rmErr := removeStoredManifest(e.ID); rmErr != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not remove the orphaned manifest of entry %s: %v\n", e.ID, rmErr)
+		warnBoth(opts.WarningFn, "could not remove the orphaned manifest of entry %s: %v", e.ID, rmErr)
 	}
 
 	// Sync the swap's directory entries before
@@ -463,18 +470,26 @@ func Undo(opts UndoOptions) error {
 	// process's lock, so re-verify once more before deleting. A mismatch
 	// keeps the external copy (leftover waste, never data loss) and says
 	// where both copies live.
+	markRetained := func() {
+		if opts.Outcome != nil {
+			opts.Outcome.ExternalRetained = true
+		}
+	}
 	if now, err := buildManifest(e.ExternalPath); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not re-verify external copy %s before removal; leaving it in place: %v\n", e.ExternalPath, err)
+		warnBoth(opts.WarningFn, "could not re-verify external copy %s before removal; leaving it in place: %v", e.ExternalPath, err)
+		markRetained()
 	} else if diffs := compareManifests(extManifest, now); len(diffs) > 0 {
-		fmt.Fprintf(os.Stderr, "warning: external copy %s changed during the undo; leaving it in place (restored copy is at %s): %s\n", e.ExternalPath, e.Source, strings.Join(diffs, "; "))
+		warnBoth(opts.WarningFn, "external copy %s changed during the undo; leaving it in place (restored copy is at %s): %s", e.ExternalPath, e.Source, strings.Join(diffs, "; "))
+		markRetained()
 	} else if err := os.RemoveAll(e.ExternalPath); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not remove external copy %s: %v\n", e.ExternalPath, err)
+		warnBoth(opts.WarningFn, "could not remove external copy %s: %v", e.ExternalPath, err)
+		markRetained()
 	}
 
 	cleanup()
 	keepMarker = true
 	if err := syncManifestDir(filepath.Dir(marker)); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: undo completed but syncing the cleanup failed: %v\n", err)
+		warnBoth(opts.WarningFn, "undo completed but syncing the cleanup failed: %v", err)
 	}
 	progress.emit(ProgressEvent{
 		Phase:      PhaseCompleted,

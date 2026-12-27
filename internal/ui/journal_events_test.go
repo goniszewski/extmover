@@ -404,3 +404,57 @@ func TestTUIRestoreReloadFailureDropsEntryFromView(t *testing.T) {
 		t.Fatalf("journal has %d records, want 1", len(recs))
 	}
 }
+
+// TestTUIRestoreSurfacesEngineWarningsAndOutcome pins the TUI side of the
+// structured warning channel (fresh-review finding: engine warnings went
+// only to stderr, invisible under the alt screen, and the completion
+// message echoed the requested keep flag rather than the outcome).
+// Warnings now render as progress lines and keptCopy reflects what the
+// engine actually did.
+func TestTUIRestoreSurfacesEngineWarningsAndOutcome(t *testing.T) {
+	inTempHome(t)
+	entry := &registry.Entry{
+		ID: "E-warn", Source: "/Users/demo/item", ExternalPath: "/Volumes/ext/item",
+		DiskUUID: "V-1", DiskName: "ext",
+	}
+	m := newRestoreModel(entry)
+	m.step = restoreStepProgress
+
+	prev := restoreOp
+	restoreOp = func(opts mover.RestoreOptions) error {
+		opts.WarningFn("external copy retained at /Volumes/ext/item per --keep; no longer managed")
+		opts.Outcome.ExternalRetained = true
+		return nil
+	}
+	t.Cleanup(func() { restoreOp = prev })
+
+	var complete *restoreCompleteMsg
+	for cmd := m.startRestore(); cmd != nil; {
+		msg := cmd()
+		if msg == nil {
+			break
+		}
+		if c, ok := msg.(restoreCompleteMsg); ok {
+			complete = &c
+			break
+		}
+		var next tea.Cmd
+		m, next = m.update(msg)
+		cmd = next
+	}
+	if complete == nil {
+		t.Fatal("no restoreCompleteMsg produced")
+	}
+	if !complete.keptCopy {
+		t.Error("keptCopy = false, want the engine's outcome (true)")
+	}
+	found := false
+	for _, l := range m.logs {
+		if strings.Contains(l, "retained") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("logs = %v, want the engine warning rendered as a progress line", m.logs)
+	}
+}

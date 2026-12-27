@@ -77,6 +77,42 @@ type RestoreOptions struct {
 	// then means the entry is already gone and callers only reload
 	// their view.
 	Untrack bool
+	// WarningFn, when non-nil, receives every non-fatal warning (which
+	// also goes to stderr): a retained external copy, a skipped cleanup,
+	// a divergence detected with KeepCopy. These used to bypass
+	// ProgressFn entirely and go straight to os.Stderr — invisible under
+	// the TUI alt screen, discarded by the macOS app, and absent from
+	// JSON envelopes (fresh-review finding). The CLI captures them into
+	// the envelope's warnings array; the TUI renders them as progress
+	// lines.
+	WarningFn func(string)
+	// Outcome, when non-nil, is filled in before Restore returns nil with
+	// how the operation actually ended, so callers report the outcome
+	// instead of echoing the request (fresh-review finding: the restore
+	// envelope's kept_copy echoed the --keep flag while drift or a failed
+	// removal had silently retained the copy).
+	Outcome *OperationOutcome
+}
+
+// OperationOutcome reports how a restore or undo actually ended beyond
+// success or failure.
+type OperationOutcome struct {
+	// ExternalRetained is true when the external copy still exists at the
+	// recorded path after the operation — requested (KeepCopy) or kept
+	// because re-verification or removal failed.
+	ExternalRetained bool
+}
+
+// warnBoth emits a non-fatal warning on both channels: stderr (the human
+// channel, where these warnings have always gone) and the options'
+// WarningFn when set (the structured channel), so a retained copy or a
+// skipped cleanup is never invisible to machine consumers.
+func warnBoth(fn func(string), format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	fmt.Fprintf(os.Stderr, "warning: %s\n", msg)
+	if fn != nil {
+		fn(msg)
+	}
 }
 
 // ctxOrBackground returns opts.Context, or context.Background() when nil,
@@ -741,13 +777,21 @@ func Restore(opts RestoreOptions) error {
 	// rename so the window is as narrow as possible. Edits made through
 	// the managed symlink while the copy or the sync ran land in the
 	// external tree; deleting that tree would destroy edits the promoted
-	// copy does not contain. The refusal is clean: symlink, external copy
-	// and registry untouched, only the staging copy discarded. (With
-	// KeepCopy the external tree is not deleted, so the re-verify is
-	// skipped.)
-	if !opts.KeepCopy {
-		if err := verifyExternalUnchanged("restore", e.ExternalPath, extManifest); err != nil {
+	// copy does not contain, so without KeepCopy a mismatch refuses
+	// cleanly (symlink, external copy and registry untouched, only the
+	// staging copy discarded). With KeepCopy nothing is deleted, so a
+	// mismatch is not destructive — but the promoted copy and the
+	// retained copy then diverge, and that used to pass silently
+	// (fresh-review finding): warn instead, so the user knows the two
+	// copies differ.
+	if err := verifyExternalUnchanged("restore", e.ExternalPath, extManifest); err != nil {
+		if !opts.KeepCopy {
 			return err
+		}
+		if errors.Is(err, ErrExternalChangedMidOperation) {
+			warnBoth(opts.WarningFn, "external copy %s changed during the restore; the restored copy at %s reflects the verified baseline while the retained copy holds the newer edits — inspect both before deleting anything: %v", e.ExternalPath, src, err)
+		} else {
+			warnBoth(opts.WarningFn, "could not re-verify external copy %s before the swap; continuing because --keep retains it: %v", e.ExternalPath, err)
 		}
 	}
 
@@ -807,7 +851,15 @@ func Restore(opts RestoreOptions) error {
 		// so dead baselines do not accumulate — a failure here is only
 		// waste, never data loss, so warn rather than fail the restore.
 		if rmErr := removeStoredManifest(e.ID); rmErr != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not remove the orphaned manifest of entry %s: %v\n", e.ID, rmErr)
+			warnBoth(opts.WarningFn, "could not remove the orphaned manifest of entry %s: %v", e.ID, rmErr)
+		}
+	}
+
+	// markRetained records that the external copy was kept, for the
+	// caller's outcome report.
+	markRetained := func() {
+		if opts.Outcome != nil {
+			opts.Outcome.ExternalRetained = true
 		}
 	}
 
@@ -820,26 +872,29 @@ func Restore(opts RestoreOptions) error {
 		// (leftover waste, never data loss) and says where both copies
 		// live.
 		if now, err := buildManifest(e.ExternalPath); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not re-verify external copy %s before removal; leaving it in place: %v\n", e.ExternalPath, err)
+			warnBoth(opts.WarningFn, "could not re-verify external copy %s before removal; leaving it in place: %v", e.ExternalPath, err)
+			markRetained()
 		} else if diffs := compareManifests(extManifest, now); len(diffs) > 0 {
-			fmt.Fprintf(os.Stderr, "warning: external copy %s changed during the restore; leaving it in place (restored copy is at %s): %s\n", e.ExternalPath, src, strings.Join(diffs, "; "))
+			warnBoth(opts.WarningFn, "external copy %s changed during the restore; leaving it in place (restored copy is at %s): %s", e.ExternalPath, src, strings.Join(diffs, "; "))
+			markRetained()
 		} else if err := os.RemoveAll(e.ExternalPath); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not remove external copy %s: %v\n", e.ExternalPath, err)
+			warnBoth(opts.WarningFn, "could not remove external copy %s: %v", e.ExternalPath, err)
+			markRetained()
 		}
-	} else if opts.Untrack {
-		// KeepCopy with Untrack: the entry is gone, so the retained
-		// external copy is no longer managed by anything — say so
-		// loudly instead of letting it look like tracked data. (The
-		// copy itself was verified against the baseline before the
-		// swap; what is skipped with KeepCopy is only the deletion-time
-		// re-verify, which guards a deletion that does not happen.)
-		fmt.Fprintf(os.Stderr, "warning: external copy retained at %s per --keep; the entry is now untracked, so this copy is no longer managed — inspect it before deleting anything\n", e.ExternalPath)
+	} else {
+		markRetained()
+		if opts.Untrack {
+			// KeepCopy with Untrack: the entry is gone, so the retained
+			// external copy is no longer managed by anything — say so
+			// loudly instead of letting it look like tracked data.
+			warnBoth(opts.WarningFn, "external copy retained at %s per --keep; the entry is now untracked, so this copy is no longer managed — inspect it before deleting anything", e.ExternalPath)
+		}
 	}
 
 	cleanup()
 	keepMarker = true
 	if err := syncManifestDir(filepath.Dir(marker)); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: restore completed but syncing the cleanup failed: %v\n", err)
+		warnBoth(opts.WarningFn, "restore completed but syncing the cleanup failed: %v", err)
 	}
 	progress.emit(ProgressEvent{
 		Phase:      PhaseCompleted,
