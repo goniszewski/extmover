@@ -358,11 +358,16 @@ struct WriteResultDialog: View {
                 if report.keptCopy {
                     resultRow("External copy", "kept at \(report.externalPath ?? "—")")
                 }
+                warningLabels(report.warnings)
             case let .repair(report):
                 resultRow("Repaired", report.source ?? "—")
                 resultRow("Now points to", report.externalPath ?? "—")
             case let .undo(report):
                 resultRow("Undone", report.source ?? "—")
+                if report.keptCopy {
+                    resultRow("External copy", "kept at \(report.destination ?? "—")")
+                }
+                warningLabels(report.warnings)
             }
         }
     }
@@ -400,6 +405,18 @@ struct WriteResultDialog: View {
             Text(value)
                 .font(.system(.body, design: .monospaced))
                 .textSelection(.enabled)
+        }
+    }
+
+    /// Engine warnings carried by a completed write's envelope (a retained
+    /// external copy, a skipped cleanup) — rendered like the move
+    /// reclaim warning. A ForEach rather than a for loop: ViewBuilder
+    /// switch cases cannot contain control-flow statements.
+    @ViewBuilder
+    private func warningLabels(_ warnings: [String]) -> some View {
+        ForEach(Array(warnings.enumerated()), id: \.offset) { _, warning in
+            Label(warning, systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(DesignSystem.warning).font(.caption)
         }
     }
 
@@ -441,6 +458,17 @@ struct WriteOperationButtons: View {
             }
 
             Button {
+                // Refresh before the sheet reads state.status: the dialog
+                // names the entry the CLI's undo will reverse, and the
+                // snapshot may predate a move completed elsewhere (another
+                // CLI session). The sheet observes AppState, so it updates
+                // live when the refresh lands. The residual window between
+                // the refresh and the confirm click remains — the CLI's
+                // undo re-validates Latest() inside its commit transaction
+                // and refuses rather than reverse a stale entry, but it
+                // cannot know which entry the dialog named; pinning the
+                // expected entry id end to end is the thorough follow-up.
+                Task { await state.refresh() }
                 showUndoConfirmation = true
             } label: {
                 Label("Undo", systemImage: "arrow.uturn.left.circle")

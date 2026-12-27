@@ -601,3 +601,84 @@ private extension ContractDecodeTests {
     }
     """
 }
+
+/// Write-contract decoding for the outcome/warning fields the CLI added
+/// (fresh-review findings F5 and F21): retained-copy outcomes and engine
+/// warnings must reach the app instead of dying on the CLI's stderr, and
+/// an interrupted write's envelope must decode as a clean failure rather
+/// than a decoding error.
+final class WriteOutcomeContractTests: XCTestCase {
+    private func envelope(_ cmd: String, _ fields: String) -> Data {
+        Data("""
+        {
+          "v": 1,
+          "cmd": "\(cmd)",
+          "generated_at": "2026-12-27T12:00:00Z"
+          \(fields)
+        }
+        """.utf8)
+    }
+
+    func testRestoreReportDecodesWarningsAndOutcomeKeptCopy() throws {
+        let data = envelope("restore", """
+          ,
+          "admissible": true,
+          "entry_id": "E1",
+          "source": "/Users/demo/item",
+          "external_path": "/Volumes/ext/item",
+          "kept_copy": true,
+          "warnings": ["external copy retained at /Volumes/ext/item per --keep; the entry is now untracked"]
+        """)
+        let report = try Contract.decodeRestore(data)
+        XCTAssertTrue(report.succeeded)
+        XCTAssertTrue(report.keptCopy, "kept_copy is the outcome, not the --keep request")
+        XCTAssertEqual(report.warnings.count, 1)
+        XCTAssertTrue(report.warnings[0].contains("retained"))
+    }
+
+    func testRestoreReportWithoutWarningsDecodesEmpty() throws {
+        // Additive tolerance: envelopes from before the warnings field
+        // must still decode.
+        let data = envelope("restore", """
+          ,
+          "admissible": true,
+          "kept_copy": false
+        """)
+        let report = try Contract.decodeRestore(data)
+        XCTAssertTrue(report.succeeded)
+        XCTAssertFalse(report.keptCopy)
+        XCTAssertEqual(report.warnings, [])
+    }
+
+    func testUndoReportDecodesKeptCopyAndWarnings() throws {
+        let data = envelope("undo", """
+          ,
+          "dry_run": false,
+          "admissible": true,
+          "source": "/Users/demo/item",
+          "destination": "/Volumes/ext/item",
+          "kept_copy": true,
+          "warnings": ["external copy /Volumes/ext/item changed during the undo; leaving it in place"]
+        """)
+        let report = try Contract.decodeUndo(data)
+        XCTAssertTrue(report.succeeded)
+        XCTAssertTrue(report.keptCopy)
+        XCTAssertEqual(report.warnings.count, 1)
+    }
+
+    func testInterruptedEnvelopeDecodesAsCleanFailure() throws {
+        // The CLI's interrupted() envelope carries admissible: false so
+        // the strict decoders decode it; without that member decoding
+        // threw and the app reported a confusing "no envelope" error
+        // (fresh-review finding F21).
+        let data = envelope("move", """
+          ,
+          "error": "interrupted: context canceled",
+          "admissible": false
+        """)
+        let report = try Contract.decodeMove(data)
+        XCTAssertFalse(report.succeeded)
+        XCTAssertEqual(report.error, "interrupted: context canceled")
+        XCTAssertFalse(report.admissible)
+    }
+}
