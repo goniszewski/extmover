@@ -172,3 +172,108 @@ final class EjectRunnerTests: XCTestCase {
                        "refusal happens before any child is spawned")
     }
 }
+
+/// Pins the write-termination policy over an owned stub CLI: writes run
+/// with NO deadline (a legitimate large move takes minutes; the old 30 s
+/// default SIGTERM-killed nearly every real write mid-copy, and the CLI
+/// did not handle SIGTERM at all), and cancellation delivers SIGINT
+/// first — the signal the CLI routes into its graceful safe-boundary
+/// stop — with a longer grace before SIGKILL. Same inline-stub pattern
+/// as the eject tests above; the stub touches nothing but its own pipes
+/// and the marker file named via its environment.
+@MainActor
+final class WriteTerminationTests: XCTestCase {
+    private var tempDir: URL!
+    private var stubURL: URL!
+    private var markerURL: URL!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("extmover-write-termination-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        stubURL = tempDir.appendingPathComponent("cli-stub.sh")
+        markerURL = tempDir.appendingPathComponent("marker.log")
+        addTeardownBlock { [tempDir] in
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+    }
+
+    private func writeStub(_ body: String) throws {
+        try ("#!/bin/sh\n" + body + "\n")
+            .write(to: stubURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755],
+                                              ofItemAtPath: stubURL.path)
+    }
+
+    private func runner() -> DiagnosticRunner {
+        DiagnosticRunner(
+            executableURL: stubURL,
+            environment: ["PATH": "/usr/bin:/bin",
+                          "EXTMOVER_TEST_MARKER": markerURL.path])
+    }
+
+    private func markerContents() -> String {
+        (try? String(contentsOf: markerURL, encoding: .utf8)) ?? ""
+    }
+
+    private func waitForMarker(_ text: String, seconds: TimeInterval = 5) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if markerContents().contains(text) { return true }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return false
+    }
+
+    /// A write must not inherit the runner's read timeout: with the
+    /// default at 0.3 s, a stub that sleeps 1 s then exits 0 completes
+    /// successfully — under the old behavior it was TERMed at 0.3 s.
+    func testWriteIgnoresRunnerReadTimeout() async throws {
+        try writeStub("""
+            echo started >> "$EXTMOVER_TEST_MARKER"
+            sleep 1
+            echo done >> "$EXTMOVER_TEST_MARKER"
+            exit 0
+            """)
+        var runner = runner()
+        runner.timeout = 0.3
+
+        let result = await runner.run(WriteCommand.undo)
+        guard case let .captured(capture) = result else {
+            return XCTFail("write result = \(result), want .captured")
+        }
+        XCTAssertEqual(capture.exitStatus, 0)
+        XCTAssertTrue(markerContents().contains("done"),
+                      "stub was killed before finishing — the write inherited the read timeout")
+    }
+
+    /// Cancelling a write delivers SIGINT first (the signal the CLI
+    /// routes into its graceful safe-boundary stop), not SIGTERM.
+    func testWriteCancellationDeliversSIGINTFirst() async throws {
+        try writeStub("""
+            trap 'echo INT >> "$EXTMOVER_TEST_MARKER"; exit 130' INT
+            trap 'echo TERM >> "$EXTMOVER_TEST_MARKER"; exit 143' TERM
+            echo started >> "$EXTMOVER_TEST_MARKER"
+            sleep 5
+            echo slept >> "$EXTMOVER_TEST_MARKER"
+            exit 0
+            """)
+        let runner = runner()
+
+        let task = Task { await runner.run(WriteCommand.undo) }
+        let started = await waitForMarker("started")
+        XCTAssertTrue(started, "stub never started")
+        task.cancel()
+        let result = await task.value
+
+        guard case .unavailable(.cancelled) = result else {
+            return XCTFail("cancelled write result = \(result), want .unavailable(.cancelled)")
+        }
+        let gotINT = await waitForMarker("INT")
+        XCTAssertTrue(gotINT, "stub never received SIGINT: \(markerContents())")
+        XCTAssertFalse(markerContents().contains("TERM"),
+                       "stub received SIGTERM before SIGINT: \(markerContents())")
+        XCTAssertFalse(markerContents().contains("slept"), "stub ran to completion despite cancel")
+    }
+}

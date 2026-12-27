@@ -417,9 +417,16 @@ struct DiagnosticRunner {
     var outputLimitBytes = 8 * 1024 * 1024
     /// Documented finite deadline for the whole invocation.
     var timeout: TimeInterval = 30
-    /// Grace after SIGTERM before escalating to SIGKILL of the same
-    /// owned process.
+    /// Grace after the initial termination signal before escalating to
+    /// SIGKILL of the same owned process. Writes override this with
+    /// `writeTerminationGrace` — a graceful stop can spend seconds
+    /// cleaning a large staging copy.
     var termGrace: TimeInterval = 1
+    /// Grace after SIGINT before escalating for write commands. The CLI
+    /// stops at the next safe phase boundary and removes its staging
+    /// copy, which takes seconds on large trees; a 1 s grace would
+    /// SIGKILL mid-cleanup and strand residue.
+    var writeTerminationGrace: TimeInterval = 30
     /// Optional callback for structured progress events parsed from
     /// NDJSON lines on the child's stderr (when `--progress-json` is
     /// passed). Called from the pipe readability handler's queue;
@@ -443,13 +450,17 @@ struct DiagnosticRunner {
                            timeout: command.timeoutOverride, progressHandler: onProgress)
     }
 
-    /// Runs a write (mutating) command through the same bounded machinery
-    /// as diagnostics: same timeout, output caps, cancellation, and
-    /// owned-child termination. The allowlist is enforced by
-    /// `WriteCommand`'s case set.
+    /// Runs a write (mutating) command through the same bounded
+    /// machinery as diagnostics: same output caps and cancellation, but
+    /// NO deadline — a legitimate move of a large tree takes minutes,
+    /// and a deadline kill mid-write is strictly worse than a wedged
+    /// child the user can cancel (Cancel delivers SIGINT, which the CLI
+    /// handles as a graceful safe-boundary stop). The allowlist is
+    /// enforced by `WriteCommand`'s case set.
     func run(_ command: WriteCommand) async -> DiagnosticResult {
         await runArguments(command.arguments, refusedArgument: command.refusedArgument,
-                           timeout: nil)
+                           timeout: .infinity, initialSignal: SIGINT,
+                           terminationGrace: writeTerminationGrace)
     }
 
     /// Runs an arbitrary owned child through the same bounded machinery:
@@ -474,6 +485,8 @@ struct DiagnosticRunner {
                               refusedArgument: String?,
                               timeout: TimeInterval?,
                               executableOverride: URL? = nil,
+                              initialSignal: Int32 = SIGTERM,
+                              terminationGrace: TimeInterval? = nil,
                               progressHandler: ((ProgressEvent) -> Void)? = nil) async -> DiagnosticResult {
         if let refused = refusedArgument {
             return .unavailable(.refusedSource(source: refused))
@@ -489,7 +502,8 @@ struct DiagnosticRunner {
         let effectiveTimeout = timeout ?? self.timeout
         let worker = Task.detached(priority: .utility) {
             await self.perform(arguments: arguments, state: state, onProgress: progressCallback,
-                               timeout: effectiveTimeout, executableOverride: executableOverride)
+                               timeout: effectiveTimeout, executableOverride: executableOverride,
+                               initialSignal: initialSignal, terminationGrace: terminationGrace)
         }
         return await withTaskCancellationHandler {
             await worker.value
@@ -502,7 +516,9 @@ struct DiagnosticRunner {
                          state: AtomicFlag,
                          onProgress: ((ProgressEvent) -> Void)?,
                          timeout: TimeInterval,
-                         executableOverride: URL? = nil) async -> DiagnosticResult {
+                         executableOverride: URL? = nil,
+                         initialSignal: Int32 = SIGTERM,
+                         terminationGrace: TimeInterval? = nil) async -> DiagnosticResult {
         if state.isSet { return .unavailable(.cancelled) }
         let effectiveExecutable = executableOverride ?? executableURL
         let process = Process()
@@ -524,7 +540,8 @@ struct DiagnosticRunner {
         if state.isSet {
             // Cancelled while spawning: the child already exists, so it
             // is terminated and reaped like any other owned child.
-            await terminateOwnedChild(process, exited: exited, status: status)
+            await terminateOwnedChild(process, exited: exited, status: status,
+                                      initialSignal: initialSignal, grace: terminationGrace)
             closeReaders(stdoutPipe, stderrPipe)
             return .unavailable(.cancelled)
         }
@@ -586,7 +603,9 @@ struct DiagnosticRunner {
             _ = Self.reapOnce(pid: process.processIdentifier, process: process,
                               status: status, exited: exited, nonblocking: false)
         }
-        let deadline = Date().addingTimeInterval(timeout)
+        // A non-finite timeout (writes) means no deadline: the user
+        // cancels explicitly, and cancellation terminates the child.
+        let deadline = timeout.isFinite ? Date().addingTimeInterval(timeout) : Date.distantFuture
         var failure: DiagnosticUnavailable?
         while failure == nil {
             if state.isSet {
@@ -598,7 +617,8 @@ struct DiagnosticRunner {
             }
             if failure != nil {
                 if !exited.isSet {
-                    await terminateOwnedChild(process, exited: exited, status: status)
+                    await terminateOwnedChild(process, exited: exited, status: status,
+                                              initialSignal: initialSignal, grace: terminationGrace)
                 }
             } else if exited.isSet && stdoutEOF.isSet && stderrEOF.isSet {
                 // Exit alone does not prove all bytes reached the bounded sinks.
@@ -630,24 +650,28 @@ struct DiagnosticRunner {
         stderrPipe.fileHandleForReading.closeFile()
     }
 
-    /// TERM the exact child this operation created; during the grace
-    /// window the reap is polled, and if the child is still owned past
-    /// the grace, KILL the same process and reap it with a hard bound.
-    /// Only this pid is ever signalled — no rediscovery by name, no
-    /// process groups, nothing unrelated. The pid cannot be recycled
-    /// while we signal: it stays a child of this process until one of
-    /// our own reapers collects it. A dedicated thread keeps the 10 ms
-    /// polls alive even when the calling task was cancelled (cancellation
-    /// is one of the callers).
+    /// Signal the exact child this operation created with `initialSignal`
+    /// (SIGTERM by default; SIGINT for CLI children, whose safe-boundary
+    /// stop it triggers), poll the reap during the grace window, and if
+    /// the child is still owned past the grace, KILL the same process and
+    /// reap it with a hard bound. Only this pid is ever signalled — no
+    /// rediscovery by name, no process groups, nothing unrelated. The pid
+    /// cannot be recycled while we signal: it stays a child of this
+    /// process until one of our own reapers collects it. A dedicated
+    /// thread keeps the 10 ms polls alive even when the calling task was
+    /// cancelled (cancellation is one of the callers).
     private func terminateOwnedChild(_ process: Process,
                                      exited: AtomicFlag,
-                                     status: OwnedExitStatus) async {
+                                     status: OwnedExitStatus,
+                                     initialSignal: Int32 = SIGTERM,
+                                     grace: TimeInterval? = nil) async {
         let pid = process.processIdentifier
         guard pid > 0 else { return }
+        let graceInterval = grace ?? self.termGrace
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             Thread.detachNewThread {
-                kill(pid, SIGTERM)
-                let graceEnd = Date().addingTimeInterval(self.termGrace)
+                kill(pid, initialSignal)
+                let graceEnd = Date().addingTimeInterval(graceInterval)
                 while Date() < graceEnd {
                     if Self.reapOnce(pid: pid, process: process, status: status,
                                      exited: exited, nonblocking: true) {
