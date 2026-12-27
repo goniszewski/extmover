@@ -73,3 +73,44 @@ func TestRepairPlanHealthyEnvelopeHasNoError(t *testing.T) {
 		t.Errorf("healthy envelope unexpectedly carries an error member:\n%s", buf.String())
 	}
 }
+
+// TestRepairPlanFailureTextModeSaysUnavailable pins the text-mode twin of
+// TestRepairPlanFailureEnvelopeCarriesError (fresh-review finding): with an
+// unreadable registry, repair --plan in text mode used to print "the
+// registry has no tracked entries" — presenting a broken read model as a
+// healthy empty registry — while only the JSON envelope carried the error.
+func TestRepairPlanFailureTextModeSaysUnavailable(t *testing.T) {
+	inTempHome(t)
+	if err := os.MkdirAll(registry.Dir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(registry.Path(), []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if code := runRepair(&buf, []string{"--plan"}); code != 1 {
+		t.Fatalf("exit = %d, want 1; output:\n%s", code, buf.String())
+	}
+	out := buf.String()
+	if strings.Contains(out, "no tracked entries") {
+		t.Errorf("text mode presented the unreadable registry as an empty one:\n%s", out)
+	}
+	if !strings.Contains(out, "unavailable") || !strings.Contains(out, "registry") {
+		t.Errorf("text mode did not name the unreadable state:\n%s", out)
+	}
+}
+
+// TestRepairPlanHealthyTextModeUnaffected is the negative control: a
+// healthy empty registry still prints the normal empty-plan line, exit 0.
+func TestRepairPlanHealthyTextModeUnaffected(t *testing.T) {
+	inTempHome(t)
+
+	var buf bytes.Buffer
+	if code := runRepair(&buf, []string{"--plan"}); code != 0 {
+		t.Fatalf("exit = %d, want 0; output:\n%s", code, buf.String())
+	}
+	if !strings.Contains(buf.String(), "no tracked entries") {
+		t.Errorf("healthy empty registry no longer prints the empty-plan line:\n%s", buf.String())
+	}
+}

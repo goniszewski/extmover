@@ -1753,8 +1753,12 @@ func runRepair(w io.Writer, args []string) int {
 // entry (or one filtered source) the repair-center state, the offered
 // actions with exact paths and byte counts, residue of interrupted
 // operations, and the entry's most recent journal event. It writes nothing:
-// the registry, journal, manifests and tracked trees are only ever read,
-// and like status it is a read model that exits 0.
+// the registry, journal, manifests and tracked trees are only ever read.
+// It exits 0 when the read model is complete and 1 when any part of the
+// state could not be read — in that case the plan is incomplete and both
+// output modes say so (JSON via the error member, text via an explicit
+// unavailability notice) rather than presenting an empty plan as a
+// healthy empty registry.
 func runRepairPlan(w io.Writer, rf repairFlags) int {
 	vols, _ := listExternal()
 	pending, warnings := mover.InspectPendingMoves(vols)
@@ -1813,7 +1817,18 @@ func runRepairPlan(w io.Writer, rf repairFlags) int {
 			return 1
 		}
 	} else {
-		writeRepairPlanText(w, plan)
+		if invalidState {
+			// Text mode must not present an empty plan as "the registry
+			// has no tracked entries" when the registry or history could
+			// not be read — that is a lie to the human exactly where the
+			// JSON envelope already carries the error member.
+			fmt.Fprintln(w, "Repair plan unavailable — some state could not be read:")
+			for _, stateErr := range stateErrs {
+				fmt.Fprintf(w, "  ! %s\n", stateErr)
+			}
+		} else {
+			writeRepairPlanText(w, plan)
+		}
 		for _, p := range pending {
 			fmt.Fprintf(w, "Pending move %s (inspect only; do not delete either copy):\n", p.ID)
 			fmt.Fprintf(w, "  source: %q\n  original: %q (%s)\n  destination: %q (%s)\n  staging: %q\n",
