@@ -1044,16 +1044,32 @@ func dittoFile(ctx context.Context, src, dst string) error {
 }
 
 // attributeCopyError attributes a failed copy subprocess to the
-// cancellation when the context was cancelled: exec.CommandContext kills
-// the child on cancel, but Wait returns a bare "signal: killed"
-// *ExitError that does NOT wrap ctx.Err() (verified empirically on
-// go1.27), so without this the CLI would report a confusing generic
-// error with exit 1 instead of an honest interruption with exit 130.
+// cancellation ONLY when the subprocess was actually killed by it:
+// exec.CommandContext kills the child on cancel, but Wait returns a bare
+// "signal: killed" *ExitError that does NOT wrap ctx.Err() (verified
+// empirically on go1.27), so without this the CLI would report a confusing
+// generic error with exit 1 instead of an honest interruption with exit 130.
+//
+// A copy that fails on its own — ENOSPC, EIO, a disconnect mid-rsync —
+// exits with a status code, and that real cause must survive even when the
+// context happens to be cancelled at the same moment: masking it as
+// "context canceled" hides disk-full conditions from the user and
+// misattributes the failure in profile apply's cancel accounting.
 // A nil error passes through untouched — a copy that completed despite
 // the cancel is caught by the caller's post-copy ctx check.
 func attributeCopyError(ctx context.Context, err error) error {
-	if err != nil && ctx.Err() != nil {
+	if err == nil || ctx.Err() == nil {
+		return err
+	}
+	if errors.Is(err, ctx.Err()) {
 		return fmt.Errorf("copy interrupted: %w", ctx.Err())
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			// Killed by exec.CommandContext's cancel watcher.
+			return fmt.Errorf("copy interrupted: %w", ctx.Err())
+		}
 	}
 	return err
 }

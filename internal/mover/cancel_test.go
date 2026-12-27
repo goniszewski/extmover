@@ -3,7 +3,9 @@ package mover
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -594,18 +596,57 @@ func TestCopySubprocessCancelAttributesCancellation(t *testing.T) {
 	})
 }
 
-// TestAttributeCopyError pins the wrapper's three cases directly: a
-// failed subprocess under a cancelled context is attributed to the
-// cancellation (errors.Is holds), a failure with a live context passes
-// through untouched, and a nil error passes through (a copy that
-// completed despite the cancel is caught by the caller's post-copy
-// check, not here).
+// TestAttributeCopyError pins the wrapper's cases directly, using REAL
+// subprocesses so the ExitError shapes are genuine rather than fabricated:
+// a subprocess killed by the cancel watcher is attributed to the
+// cancellation (errors.Is holds); a subprocess that failed on its own with
+// an exit status keeps its real cause even under a cancelled context (the
+// fresh-review finding: ENOSPC/EIO must not be masked as "context
+// canceled"); a plain error is not provably a kill and passes through; a
+// failure with a live context passes through untouched; and a nil error
+// passes through (a copy that completed despite the cancel is caught by
+// the caller's post-copy check, not here).
 func TestAttributeCopyError(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := attributeCopyError(ctx, errors.New("signal: killed")); !errors.Is(err, context.Canceled) {
-		t.Errorf("cancelled ctx: error = %v, want errors.Is(context.Canceled)", err)
+
+	// Killed by the context: sh kills itself with SIGKILL, the shape
+	// exec.CommandContext's cancel watcher produces.
+	killed := exec.Command("sh", "-c", "kill -KILL $$").Run()
+	var killedExit *exec.ExitError
+	if !errors.As(killed, &killedExit) {
+		t.Fatalf("killed subprocess error = %v (%T), want *exec.ExitError", killed, killed)
 	}
+	if err := attributeCopyError(ctx, killed); !errors.Is(err, context.Canceled) {
+		t.Errorf("killed subprocess under cancelled ctx: error = %v, want errors.Is(context.Canceled)", err)
+	}
+
+	// Failed on its own with an exit status (the ENOSPC/EIO shape): the
+	// real cause must survive a coincidentally cancelled context.
+	failed := exec.Command("sh", "-c", "exit 3").Run()
+	var failedExit *exec.ExitError
+	if !errors.As(failed, &failedExit) {
+		t.Fatalf("failing subprocess error = %v (%T), want *exec.ExitError", failed, failed)
+	}
+	if err := attributeCopyError(ctx, failed); err != failed {
+		t.Errorf("exit-status failure under cancelled ctx: error = %v, want the original %v untouched (real copy failures must not be masked as cancellation)", err, failed)
+	}
+	if errors.Is(attributeCopyError(ctx, failed), context.Canceled) {
+		t.Errorf("exit-status failure under cancelled ctx was masked as context.Canceled")
+	}
+
+	// An error that already wraps the context error is attributed.
+	wrapped := fmt.Errorf("wait: %w", context.Canceled)
+	if err := attributeCopyError(ctx, wrapped); !errors.Is(err, context.Canceled) {
+		t.Errorf("ctx-wrapping error: error = %v, want errors.Is(context.Canceled)", err)
+	}
+
+	// A plain error is not provably a kill: pass through.
+	plain := errors.New("signal: killed")
+	if err := attributeCopyError(ctx, plain); err != plain {
+		t.Errorf("plain error under cancelled ctx: error = %v, want the original untouched", err)
+	}
+
 	if err := attributeCopyError(context.Background(), errors.New("disk full")); err == nil || err.Error() != "disk full" {
 		t.Errorf("live ctx: error = %v, want the original error untouched", err)
 	}
