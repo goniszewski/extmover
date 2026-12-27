@@ -56,6 +56,30 @@ file_sha256() {
   shasum -a 256 "$1" | awk '{print $1}'
 }
 
+# check_asset_name VERSION TARBALL FORMULA -> fails unless the tarball's
+# file name equals the asset name the formula URL will request for that
+# version. Without this, a tarball named differently from the URL asset
+# (e.g. extmover-1.2.3-... vs extmover-v1.2.3-...) updates the formula
+# greenly while every brew install 404s (fresh-review finding F20). The
+# expected name is derived from the formula's own url line with #{version}
+# interpolated, so the check follows the formula rather than duplicating
+# its naming pattern.
+check_asset_name() {
+  ver=$1; tarball=$2; formula=$3
+  url_line=$(grep -E '^[[:space:]]*url "' "$formula" | head -1)
+  [ -n "$url_line" ] || fail "no url line found in $formula"
+  case "$url_line" in
+    *'#{version}'*) ;;
+    *) fail "url line in $formula does not interpolate #{version}; cannot verify the asset name" ;;
+  esac
+  expected_url=$(echo "$url_line" | sed "s/#{version}/$ver/g")
+  expected_asset=${expected_url##*/}
+  expected_asset=${expected_asset%\"}
+  actual_asset=$(basename "$tarball")
+  [ "$actual_asset" = "$expected_asset" ] \
+    || fail "tarball name '$actual_asset' does not match the formula URL asset '$expected_asset' — brew install would 404; rename the tarball or fix the url line"
+}
+
 formula_version() { sed -n 's/^  version "\(.*\)"$/\1/p' "$1"; }
 formula_sha256()  { sed -n 's/^    sha256 "\(.*\)"$/\1/p' "$1"; }
 
@@ -67,6 +91,7 @@ cmd_update() {
 
   sha=$(file_sha256 "$tarball")
   echo "$sha" | grep -Eq -e '^[0-9a-f]{64}$' || fail "unexpected sha256 output: $sha"
+  check_asset_name "$ver" "$tarball" "$formula"
 
   tmp="$formula.tmp.$$"
   trap 'rm -f "$tmp"' 0 1 2 3 15
@@ -101,6 +126,7 @@ cmd_check() {
   [ -f "$formula" ] || fail "formula not found: $formula"
 
   sha=$(file_sha256 "$tarball")
+  check_asset_name "$ver" "$tarball" "$formula"
   fv=$(formula_version "$formula")
   fs=$(formula_sha256 "$formula")
   [ "$fv" = "$ver" ] || fail "formula version '$fv' != expected '$ver'"

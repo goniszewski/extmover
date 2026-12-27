@@ -114,3 +114,27 @@ maintainer):
    `make formula-check` lints it.
 4. Commit, tag, and push deliberately; upload the artifacts to the
    GitHub release by hand.
+
+---
+
+## Status update — 2026-12-27 (artifact naming and recipe hardening)
+
+Fresh-review follow-up; amends the release flow above without rewriting
+history:
+
+- Release tarballs are named `extmover-<version>-darwin-universal.tar.gz`
+  with the version NORMALIZED (no leading "v"), matching the formula
+  URL's asset name; the git tag keeps the "v" prefix. Step 3 above is
+  now `make formula VERSION=vX.Y.Z`, which runs `formula.sh update` and
+  then `formula.sh check` against `dist/extmover-X.Y.Z-darwin-universal.tar.gz`.
+- `scripts/formula.sh update` and `check` refuse a tarball whose file
+  name does not match the formula URL's asset name (interpolated from
+  the formula's own url line) — a mismatched name is a brew-install 404
+  that previously passed every check greenly.
+- `macos/Makefile` `assemble`/`dmg` recipes run under `set -e`: chained
+  with bare `;`, only the last command's status mattered, so a failed
+  cp/codesign could still print "SIGNATURE OK" and exit 0.
+- `clean-dist` announces when it removes a previously built DMG.
+- The minos deployment-target checks normalize "14" vs "14.0" before
+  comparing, so legitimate MACOS_MIN_VERSION overrides no longer
+  misfire.

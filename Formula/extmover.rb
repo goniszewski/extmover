@@ -18,7 +18,11 @@ class Extmover < Formula
   version "0.1.0"
 
   on_macos do
-    url "https://github.com/goniszewski/extmover/releases/download/v#{version}/extmover-v#{version}-darwin-universal.tar.gz"
+    # The tag keeps the "v" prefix; the asset name does not — it matches
+    # the tarball `make dist` produces (extmover-<version>-...), where the
+    # version is normalized without the leading "v". scripts/formula.sh
+    # refuses a tarball whose name does not match this URL's asset name.
+    url "https://github.com/goniszewski/extmover/releases/download/v#{version}/extmover-#{version}-darwin-universal.tar.gz"
     sha256 "fe595b79ef353c7a0daf5a8a2a52656a5d9fa93f6aa20f957945db195a9177ee"
   end
 

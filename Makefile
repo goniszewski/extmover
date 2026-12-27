@@ -31,6 +31,15 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 LDFLAGS := -X main.cliVersion=$(VERSION) -X main.buildCommit=$(COMMIT)
 
+# Release artifact names carry the version WITHOUT a leading "v" (the formula
+# URL's asset name interpolates the normalized version the same way), while
+# the git tag keeps the "v" prefix. Without this, `make dist VERSION=1.2.3`
+# produced extmover-1.2.3-... while the formula URL asked for
+# extmover-v1.2.3-... and every brew install 404ed (fresh-review finding
+# F20); scripts/formula.sh now also refuses a tarball whose name does not
+# match the formula URL's asset name.
+TARBALL_VERSION := $(patsubst v%,%,$(VERSION))
+
 .PHONY: build install test clean service-install \
         build-universal dist checksums release \
         formula formula-check \
@@ -48,8 +57,9 @@ ifeq ($(UNAME_S),Darwin)
 	   exit 1;; \
 	esac; \
 	minos=$$(otool -l $(BIN) | awk '/minos/{print $$2; exit}'); \
-	if [ "$$minos" != "$(MACOS_MIN_VERSION)" ]; then \
-		echo "ERROR: built binary has minos $$minos, expected $(MACOS_MIN_VERSION) — the deployment-target pin did not take effect." >&2; \
+	norm() { case "$$1" in *.*) echo "$$1" ;; *) echo "$$1.0" ;; esac; }; \
+	if [ "$$(norm "$$minos")" != "$$(norm "$(MACOS_MIN_VERSION)")" ]; then \
+		echo "ERROR: built binary has minos $$minos, expected $(MACOS_MIN_VERSION) — the deployment-target pin did not take effect (or the toolchain clamped it to its own floor)." >&2; \
 		exit 1; \
 	fi; \
 	echo "FSEvents: enabled (min macOS $$minos)"
@@ -100,8 +110,9 @@ build-universal:
 		   exit 1;; \
 		esac; \
 		minos=$$(otool -l $(DIST_DIR)/extmover-$$arch | awk '/minos/{print $$2; exit}'); \
-		if [ "$$minos" != "$(MACOS_MIN_VERSION)" ]; then \
-			echo "ERROR: $$arch slice has minos $$minos, expected $(MACOS_MIN_VERSION) — the deployment-target pin did not take effect." >&2; \
+		norm() { case "$$1" in *.*) echo "$$1" ;; *) echo "$$1.0" ;; esac; }; \
+		if [ "$$(norm "$$minos")" != "$$(norm "$(MACOS_MIN_VERSION)")" ]; then \
+			echo "ERROR: $$arch slice has minos $$minos, expected $(MACOS_MIN_VERSION) — the deployment-target pin did not take effect (or the toolchain clamped it to its own floor)." >&2; \
 			exit 1; \
 		fi; \
 		echo "$$arch slice: FSEvents enabled, min macOS $$minos"; \
@@ -147,13 +158,20 @@ checksums:
 # Remove previous release artifacts so `make dist` starts from an empty
 # dist/. dist/ is gitignored (see .gitignore), so removing the whole
 # directory is safe; without this, stale artifacts from previous
-# releases get checksummed and match the release glob.
+# releases get checksummed and match the release glob. A previously
+# built DMG is removed too — said out loud, not silently, because it is
+# the expensive artifact to rebuild (make -C macos dmg).
 clean-dist:
+	@if ls $(DIST_DIR)/*.dmg >/dev/null 2>&1; then \
+		echo "NOTE: clean-dist removes the previous DMG(s) in $(DIST_DIR)/ — rebuild with 'make -C macos dmg' if still needed" >&2; \
+	fi
 	rm -rf $(DIST_DIR)
 
-# Full release: universal binary + checksums + archive.
+# Full release: universal binary + checksums + archive. The tarball name
+# carries the normalized version (no leading "v") so it matches the
+# formula URL's asset name.
 dist: clean-dist build-universal
-	cd $(DIST_DIR) && tar -czf extmover-$(VERSION)-darwin-universal.tar.gz extmover
+	cd $(DIST_DIR) && tar -czf extmover-$(TARBALL_VERSION)-darwin-universal.tar.gz extmover
 	$(MAKE) checksums
 	@echo ""
 	@echo "Release artifacts in $(DIST_DIR)/:"
@@ -163,17 +181,21 @@ dist: clean-dist build-universal
 release: dist
 	@echo ""
 	@echo "Next: run 'make formula VERSION=vX.Y.Z' to write the real SHA-256"
-	@echo "into Formula/extmover.rb, then commit, tag (git tag vX.Y.Z), push,"
+	@echo "into Formula/extmover.rb (it also verifies the tarball name matches"
+	@echo "the formula URL), then commit, tag (git tag vX.Y.Z), push,"
 	@echo "and upload the dist/ artifacts to the GitHub release by hand."
 	@echo "Releases are cut locally — no hosted workflow builds or publishes them."
 
-# Update Formula/extmover.rb from the release tarball in dist/.
+# Update Formula/extmover.rb from the release tarball in dist/, then verify
+# the formula matches the tarball (version, sha256, and asset name — a
+# mismatched asset name is a brew-install 404 waiting to happen).
 # VERSION must be a clean tag, e.g. `make formula VERSION=v1.2.3`.
 # Run by the maintainer at release time: this local update is the
 # authoritative one (no hosted workflow writes the formula anymore) —
 # commit the result together with the release.
 formula:
-	@./scripts/formula.sh update $(VERSION) $(DIST_DIR)/extmover-$(VERSION)-darwin-universal.tar.gz
+	@./scripts/formula.sh update $(VERSION) $(DIST_DIR)/extmover-$(TARBALL_VERSION)-darwin-universal.tar.gz
+	@./scripts/formula.sh check $(VERSION) $(DIST_DIR)/extmover-$(TARBALL_VERSION)-darwin-universal.tar.gz
 
 # Guard: fail if the formula contains a placeholder stub or malformed
 # version/sha256 fields. Runs in CI on pull requests (the sole hosted

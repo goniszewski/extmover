@@ -50,8 +50,9 @@ cli:
 	   exit 1;; \
 	esac
 	@minos=$$(otool -l $(CLI) | awk '/minos/{print $$2; exit}'); \
-	if [ "$$minos" != "$(MACOS_MIN_VERSION)" ]; then \
-		echo "ERROR: bundled CLI has minos $$minos, expected $(MACOS_MIN_VERSION) — the deployment-target pin did not take effect." >&2; \
+	norm() { case "$$1" in *.*) echo "$$1" ;; *) echo "$$1.0" ;; esac; }; \
+	if [ "$$(norm "$$minos")" != "$$(norm "$(MACOS_MIN_VERSION)")" ]; then \
+		echo "ERROR: bundled CLI has minos $$minos, expected $(MACOS_MIN_VERSION) — the deployment-target pin did not take effect (or the toolchain clamped it to its own floor)." >&2; \
 		exit 1; \
 	fi; \
 	echo "bundled CLI: FSEvents enabled, min macOS $$minos"
@@ -65,8 +66,12 @@ build: cli
 # executables in Contents/MacOS hit a codesign quirk (bundle-rooted
 # resolution stamps them with the app's identifier and an invalid plist
 # slot), so the CLI ships as a signed resource instead.
+# The recipe runs under `set -e`: chained with bare `;`, only the last
+# command's status mattered, so a failed cp/codesign could still print
+# "SIGNATURE OK" and exit 0 (fresh-review finding F20).
 assemble:
-	@STAGE=$$(mktemp -d); \
+	@set -e; \
+	STAGE=$$(mktemp -d); \
 	trap 'rm -rf "$$STAGE"' EXIT; \
 	cp -f $(CLI) "$$STAGE/extmover"; \
 	codesign --force --sign - "$$STAGE/extmover"; \
@@ -92,11 +97,12 @@ all: test build
 dmg:
 	$(MAKE) build CONFIG=Release
 	@mkdir -p $(DIST_DIR)
-	@STAGE=$$(mktemp -d); \
+	@set -e; \
+	STAGE=$$(mktemp -d); \
+	trap 'rm -rf "$$STAGE"' EXIT; \
 	cp -R "$(DERIVED)/Build/Products/Release/Extmover.app" "$$STAGE/Extmover.app"; \
 	ln -s /Applications "$$STAGE/Applications"; \
 	hdiutil create -volname "Extmover $(VERSION)" -srcfolder "$$STAGE" -ov -format UDZO "$(DMG)"; \
-	rm -rf "$$STAGE"; \
 	codesign --force --sign - "$(DMG)"; \
 	codesign --verify "$(DMG)" && echo "DMG SIGNATURE OK: $(DMG)"; \
 	hdiutil verify "$(DMG)"
