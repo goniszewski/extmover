@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -21,8 +22,17 @@ import (
 // must surface as a failure, never as a pass.
 var ErrNoStoredManifest = errors.New("no stored manifest for this entry")
 
-// manifestVersion is the stored manifest file format version.
-const manifestVersion = 1
+// manifestVersion is the stored manifest file format version. Version 2
+// records the setuid/setgid/sticky bits alongside the permission bits
+// (fc19611); version 1 manifests predate that recording. The loader
+// accepts both — see loadStoredManifest for the compatibility semantics.
+const manifestVersion = 2
+
+// manifestVersionSpecialBits is the first version whose manifests record
+// the special mode bits; comparisons against older stored manifests mask
+// those bits on the live side so pre-existing entries do not show
+// permanent drift (fresh-review finding F17).
+const manifestVersionSpecialBits = 2
 
 // maxStoredManifestBytesDefault caps how large a stored manifest file may
 // be. Only extmover writes these files, and manifests of real trees stay
@@ -304,10 +314,32 @@ func loadStoredManifest(entryID string) (StoredManifest, error) {
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return StoredManifest{}, fmt.Errorf("%w: %s", ErrManifestTrailingData, path)
 	}
-	if stored.Version != manifestVersion {
+	if stored.Version != 1 && stored.Version != manifestVersion {
 		return StoredManifest{}, fmt.Errorf("manifest %s has unsupported version %d", path, stored.Version)
 	}
+	// Compatibility normalization (fresh-review finding F17): fc19611
+	// began recording the special mode bits without bumping the format
+	// version, so a version-1 file may either predate that recording
+	// (bits absent — compare with the bits masked on the live side, the
+	// semantics it was written with) or come from the short unreleased
+	// window that recorded them in a version-1 file. Evidence decides:
+	// a version-1 manifest whose entries carry special bits was written
+	// by the new recorder and keeps full semantics.
+	if stored.Version == 1 && manifestHasSpecialBits(stored.Entries) {
+		stored.Version = manifestVersionSpecialBits
+	}
 	return stored, nil
+}
+
+// manifestHasSpecialBits reports whether any entry's recorded mode carries
+// the setuid/setgid/sticky bits.
+func manifestHasSpecialBits(m map[string]manifestEntry) bool {
+	for _, e := range m {
+		if e.Mode&(fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky) != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // checkRemountContent verifies, read-only, that the content at newPath
@@ -334,7 +366,7 @@ func checkRemountContent(e *registry.Entry, newPath string) (*StoredManifest, er
 	if err != nil {
 		return nil, fmt.Errorf("repair refused: cannot read the remounted copy at %s: %w", newPath, err)
 	}
-	changed, missing, unexpected, _ := compareManifestDetailed(stored.Entries, now)
+	changed, missing, unexpected, _ := compareManifestDetailed(stored, now)
 	if len(changed) > 0 || len(missing) > 0 || len(unexpected) > 0 {
 		return nil, fmt.Errorf("repair refused: content at the remounted path %s does not match the stored manifest (%d changed, %d missing, %d unexpected); refusing to relink to unverified bytes — inspect both copies, then re-baseline with verify --baseline if the remounted copy is the one to keep", newPath, len(changed), len(missing), len(unexpected))
 	}
@@ -444,7 +476,7 @@ func VerifyEntry(e *registry.Entry) (VerifyResult, error) {
 		ManifestPath: ManifestPath(e.ID),
 		ManifestAt:   &created,
 	}
-	res.Changed, res.Missing, res.Unexpected, res.FilesMatched = compareManifestDetailed(stored.Entries, got)
+	res.Changed, res.Missing, res.Unexpected, res.FilesMatched = compareManifestDetailed(stored, got)
 	res.OK = len(res.Changed) == 0 && len(res.Missing) == 0 && len(res.Unexpected) == 0
 	return res, nil
 }
@@ -544,7 +576,7 @@ func CheckExternalDrift(e *registry.Entry) (drifted bool, summary string, err er
 	if err != nil {
 		return false, "", fmt.Errorf("manifest external copy: %w", err)
 	}
-	changed, missing, unexpected, _ := compareManifestDetailed(stored.Entries, got)
+	changed, missing, unexpected, _ := compareManifestDetailed(stored, got)
 	if len(changed) == 0 && len(missing) == 0 && len(unexpected) == 0 {
 		return false, "", nil
 	}
@@ -580,7 +612,7 @@ func checkStoredManifest(e *registry.Entry, got map[string]manifestEntry) error 
 	if err != nil {
 		return err
 	}
-	changed, missing, unexpected, _ := compareManifestDetailed(stored.Entries, got)
+	changed, missing, unexpected, _ := compareManifestDetailed(stored, got)
 	if len(changed) == 0 && len(missing) == 0 && len(unexpected) == 0 {
 		return nil
 	}
@@ -634,12 +666,25 @@ func storedManifestGate(op string, e *registry.Entry, got map[string]manifestEnt
 	return err
 }
 
-// compareManifestDetailed classifies the differences between the recorded
-// manifest (want) and the current copy (got). Every list is sorted by path
-// for stable reporting. Changed reuses the fidelity comparison's per-entry
+// compareManifestDetailed classifies the differences between the stored
+// manifest and the current copy (got). Every list is sorted by path for
+// stable reporting. Changed reuses the fidelity comparison's per-entry
 // reasoning, so verify and the move-time fidelity check can never disagree
 // about what "changed" means.
-func compareManifestDetailed(want, got map[string]manifestEntry) (changed []VerifyDiff, missing, unexpected []string, matchedFiles int) {
+//
+// Compatibility (fresh-review finding F17): a stored manifest older than
+// manifestVersionSpecialBits predates special-bit recording, so the live
+// side is compared with those bits masked — the semantics the old manifest
+// was written with. Entries baselined before fc19611 therefore keep
+// comparing equal instead of showing permanent drift; re-baselining with
+// verify --baseline upgrades them to full special-bit detection. The
+// blind spot this keeps (a special bit gained on an old-baseline entry is
+// invisible until re-baseline) is exactly the pre-fc19611 behaviour.
+func compareManifestDetailed(stored StoredManifest, got map[string]manifestEntry) (changed []VerifyDiff, missing, unexpected []string, matchedFiles int) {
+	want := stored.Entries
+	if stored.Version < manifestVersionSpecialBits {
+		got = maskSpecialBits(got)
+	}
 	for p, w := range want {
 		g, ok := got[p]
 		if !ok {
@@ -663,4 +708,16 @@ func compareManifestDetailed(want, got map[string]manifestEntry) (changed []Veri
 	sort.Strings(missing)
 	sort.Strings(unexpected)
 	return changed, missing, unexpected, matchedFiles
+}
+
+// maskSpecialBits returns a copy of m with the setuid/setgid/sticky bits
+// cleared from every recorded mode — the comparison semantics manifests
+// predating manifestVersionSpecialBits were written with.
+func maskSpecialBits(m map[string]manifestEntry) map[string]manifestEntry {
+	out := make(map[string]manifestEntry, len(m))
+	for p, e := range m {
+		e.Mode &^= fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
+		out[p] = e
+	}
+	return out
 }
