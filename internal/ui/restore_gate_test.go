@@ -9,13 +9,16 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"extmover/internal/registry"
+	"extmover/internal/status"
 )
 
 // The TUI must gate the restore key on the entry's live RestoreSafe
-// classification — the same flag the CLI refuses on — so a refused entry
-// gets a footer explanation instead of a confirm screen, a progress run,
-// and a late footer error. docs/cli-reference.md states the TUI disables
-// Restore for exactly the entries the CLI would refuse.
+// classification, so an entry the engine would refuse on any
+// cheaply-knowable precondition gets a footer explanation instead of a
+// confirm screen, a progress run, and a late footer error. Content drift
+// against the stored manifest is only knowable by hashing, so the engine
+// re-validates it at runtime and that refusal surfaces in the progress
+// run.
 
 // restoreGateFixture builds one registered entry under a temp HOME whose
 // source symlink is retargeted at a foreign path while the recorded
@@ -181,5 +184,18 @@ func TestTUIRestoreKeyStartsForSafeEntry(t *testing.T) {
 	a.Update(start)
 	if a.screen != screenRestore {
 		t.Fatalf("screen = %v, want the restore screen", a.screen)
+	}
+}
+
+// TestRestoreRefusalReasonSurfacesReadModelReason pins that refusal
+// causes the shared classifier computed itself (operation-marker residue,
+// volume-root external path — not derivable from the other Entry fields)
+// reach the footer verbatim instead of being re-derived and drifting
+// from the engine.
+func TestRestoreRefusalReasonSurfacesReadModelReason(t *testing.T) {
+	const reason = "restore disabled: operation marker residue at /x.restore-tmp — inspect it before restoring"
+	m := status.Entry{Source: "/x", RestoreRefusal: reason}
+	if got := restoreRefusalReason(m); got != reason {
+		t.Errorf("restoreRefusalReason = %q, want the read model's reason verbatim %q", got, reason)
 	}
 }

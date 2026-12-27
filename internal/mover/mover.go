@@ -483,6 +483,12 @@ func lapseRecheck(src, dst string) []PlanCheck {
 // mount-point classification.
 var isMountPointPath = isMountPoint
 
+// IsVolumeRootPath reports whether path is the root of a mounted volume.
+// Exported so read models (internal/status) can gate destructive
+// operations on the same classification the engine refuses on, instead of
+// re-deriving it and drifting apart.
+func IsVolumeRootPath(path string) bool { return isMountPointPath(path) }
+
 // isMountPoint reports whether path is the root of a mounted volume: either
 // its device differs from its parent directory's device, or the cleaned
 // path is syntactically a /Volumes/<name> root — the syntactic branch also

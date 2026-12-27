@@ -113,8 +113,14 @@ func (m *listModel) setEntries(reg *registry.Registry, vols []disks.Volume) {
 // restoreRefusalReason explains, in one footer line, why the live
 // classification refuses restore for an entry — the same refusal
 // mover.Restore would raise at runtime, surfaced when the key is pressed
-// instead of after a confirm screen and a progress run.
+// instead of after a confirm screen and a progress run. Reasons the read
+// model itself computed (operation-marker residue, volume-root external
+// path) are surfaced verbatim; the rest are derived here from the same
+// fields the classification used.
 func restoreRefusalReason(m status.Entry) string {
+	if m.RestoreRefusal != "" {
+		return m.RestoreRefusal
+	}
 	if m.MoveRecovery != nil {
 		return "restore disabled: " + m.MoveRecovery.Label()
 	}
@@ -289,11 +295,14 @@ func (m listModel) update(msg tea.Msg) (listModel, tea.Cmd) {
 		case key.Matches(msg, keys.Help):
 			return m, switchTo(screenHelp)
 		case key.Matches(msg, keys.Restore):
-			// Gate restore on the row's live RestoreSafe classification —
-			// the same flag the CLI's restore refuses on — so a refused
-			// entry never reaches a confirm screen and a progress run.
-			// mover.Restore re-checks at runtime regardless; this gate is
-			// the honest UX the docs describe.
+			// Gate restore on the row's live RestoreSafe classification so
+			// an entry the engine would refuse on any cheaply-knowable
+			// precondition — link identity, reachability, operation-marker
+			// residue, volume-root external path — never reaches a confirm
+			// screen and a progress run. Content drift against the stored
+			// manifest is only knowable by hashing the external tree, so
+			// the engine re-validates it at runtime after the copy; that
+			// refusal surfaces honestly in the progress run.
 			if row := m.selectedRow(); row != nil && row.entry != nil {
 				if !row.restoreSafe {
 					why := row.restoreRefusal
