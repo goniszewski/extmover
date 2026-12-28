@@ -17,7 +17,7 @@ Extmover relocates what eats your internal drive — caches, build artifacts, me
 
 ## Screenshots
 
-The screenshots use synthetic demo data (fictional user `demo`, disk "Samsung T7").
+The app screenshots use synthetic demo data (fictional user `demo`, disk "Samsung T7"); the TUI captures below ran against a disposable demo home and a disk image named "Samsung T7".
 
 | Home — what you could reclaim | Links — everything you've moved |
 | --- | --- |
@@ -26,6 +26,20 @@ The screenshots use synthetic demo data (fictional user `demo`, disk "Samsung T7
 | Space — interactive treemap | First-run tutorial |
 | --- | --- |
 | ![Space analyzer: treemap survey of a caches folder](docs/assets/space.png) | ![Tutorial window explaining the move-and-link loop, with a show-on-startup toggle](docs/assets/tutorial.png) |
+
+### CLI / TUI
+
+`extmover` with no arguments opens the terminal UI — same registry, same truth as the app:
+
+| Main list — every tracked entry with its live status | Move confirm gate — nothing moves without an explicit yes |
+| --- | --- |
+| ![TUI main list: tracked entries with disk, size, age and OK / BAD LINK status](docs/assets/tui-list.png) | ![TUI move confirm: exact source and destination, disk, and warnings before anything is written](docs/assets/tui-confirm.png) |
+
+Demo — a folder moved end-to-end (path → disk → confirm → hash-verified copy → symlink left behind):
+
+![TUI demo: moving a folder to an external disk](docs/assets/tui-demo.gif)
+
+[Full-quality video (mp4)](docs/assets/tui-demo.mp4)
 
 ## Quick start
 
@@ -153,7 +167,7 @@ make test          # Go tests
 make -C macos all  # embed CLI, run Swift tests, build the app
 ```
 
-CI runs locally first — run lint, tests, and build before pushing (see [AGENTS.md](AGENTS.md)). Architecture decisions live in [docs/adr/](docs/adr/). README screenshots regenerate from the synthetic fixtures in [docs/assets/fixtures/](docs/assets/fixtures/): home/space/tutorial via the app's DEBUG capture mode (see `macos/App/DebugCapture.swift`), links as a native window capture (AppKit-backed pickers don't render off-screen).
+CI runs locally first — run lint, tests, and build before pushing (see [AGENTS.md](AGENTS.md)). Architecture decisions live in [docs/adr/](docs/adr/). README screenshots regenerate from the synthetic fixtures in [docs/assets/fixtures/](docs/assets/fixtures/): home/space/tutorial via the app's DEBUG capture mode (see `macos/App/DebugCapture.swift`), links as a native window capture (AppKit-backed pickers don't render off-screen). The TUI stills and demo video are captured from a disposable demo home: the TUI runs in tmux inside a Terminal window, frames are grabbed with `screencapture -l` (immune to window occlusion) and assembled with ffmpeg.
 
 ## License
 
