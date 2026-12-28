@@ -18,6 +18,9 @@ func testRegistry(entries ...*registry.Entry) func() (*registry.Registry, error)
 }
 
 func TestScanOnceHealthyEntry(t *testing.T) {
+	// Pin HOME: a healthy entry now reaches the stored-manifest drift
+	// check, which must never read the real registry dir.
+	t.Setenv("HOME", t.TempDir())
 	dir := t.TempDir()
 	extDir := filepath.Join(dir, "external")
 	srcDir := filepath.Join(dir, "source")
@@ -184,6 +187,9 @@ func TestScanOnceExternalMissing(t *testing.T) {
 }
 
 func TestScanOnceMultipleEntries(t *testing.T) {
+	// Pin HOME: entry 1 is healthy and reaches the stored-manifest
+	// drift check, which must never read the real registry dir.
+	t.Setenv("HOME", t.TempDir())
 	dir := t.TempDir()
 
 	// Entry 1: healthy.

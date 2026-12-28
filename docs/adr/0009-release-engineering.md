@@ -80,3 +80,61 @@ are structured to accommodate signing when available:
 - Homebrew installation is available (after tap publication).
 - Uninstall is safe by default — data is never at risk.
 - CI/CD can invoke `make dist` for automated releases.
+
+---
+
+## Status update — 2026-12-26: releases are cut locally, CI is local-only
+
+Amendment to the Decision and Consequences sections above; the original
+record is unchanged.
+
+**Decision (maintainer, 2026-12-26):** hosted CI is limited to a single
+fast formula lint on pull requests (`.github/workflows/ci.yml`). The
+hosted test/build jobs and the release job were removed — the release
+job could never trigger anyway (the workflow had no `tags` filter, so
+its `if: startsWith(github.ref, 'refs/tags/v')` was unreachable).
+
+Superseded parts of this ADR:
+
+- "CI/CD can invoke `make dist` for automated releases" (Consequences) —
+  no hosted workflow builds or publishes releases anymore.
+- The ADR-0015 reference in the Homebrew formula section ("the CI release
+  workflow now writes the real SHA-256 … and commits it to main") — see
+  the status update appended to ADR-0015: the maintainer now runs
+  `scripts/formula.sh update` locally at release time.
+
+Current release flow (all local, then pushed deliberately by the
+maintainer):
+
+1. `make dist VERSION=vX.Y.Z` — universal binary, tarball, `SHA256SUMS`
+   (starts from an empty `dist/`).
+2. `make -C macos dmg` — ad-hoc-signed DMG (optional app artifact).
+3. `scripts/formula.sh update vX.Y.Z dist/extmover-vX.Y.Z-darwin-universal.tar.gz`
+   — writes the real version/SHA-256 into `Formula/extmover.rb`;
+   `make formula-check` lints it.
+4. Commit, tag, and push deliberately; upload the artifacts to the
+   GitHub release by hand.
+
+---
+
+## Status update — 2026-12-27 (artifact naming and recipe hardening)
+
+Fresh-review follow-up; amends the release flow above without rewriting
+history:
+
+- Release tarballs are named `extmover-<version>-darwin-universal.tar.gz`
+  with the version NORMALIZED (no leading "v"), matching the formula
+  URL's asset name; the git tag keeps the "v" prefix. Step 3 above is
+  now `make formula VERSION=vX.Y.Z`, which runs `formula.sh update` and
+  then `formula.sh check` against `dist/extmover-X.Y.Z-darwin-universal.tar.gz`.
+- `scripts/formula.sh update` and `check` refuse a tarball whose file
+  name does not match the formula URL's asset name (interpolated from
+  the formula's own url line) — a mismatched name is a brew-install 404
+  that previously passed every check greenly.
+- `macos/Makefile` `assemble`/`dmg` recipes run under `set -e`: chained
+  with bare `;`, only the last command's status mattered, so a failed
+  cp/codesign could still print "SIGNATURE OK" and exit 0.
+- `clean-dist` announces when it removes a previously built DMG.
+- The minos deployment-target checks normalize "14" vs "14.0" before
+  comparing, so legitimate MACOS_MIN_VERSION overrides no longer
+  misfire.

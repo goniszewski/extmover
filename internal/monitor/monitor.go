@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"extmover/internal/mover"
 	"extmover/internal/registry"
 )
 
@@ -44,7 +45,14 @@ const (
 	// offline or data deleted).
 	ConflictExternalMissing ConflictType = "external-missing"
 	// ConflictExternalDrift means the external copy's content differs from
-	// the stored manifest (data changed on the external drive).
+	// the stored move-time manifest. The difference is real but its cause
+	// is not knowable from here: edits made THROUGH the managed symlink
+	// (the link exists precisely so apps keep working through the original
+	// path, and every such write lands in the external tree) are
+	// indistinguishable from changes made directly on the volume, so this
+	// conflict fires on ordinary use as well as on tampering. The detail
+	// and resolution plan say exactly that instead of claiming the data
+	// changed "behind the user's back" (fresh-review finding F6).
 	ConflictExternalDrift ConflictType = "external-drift"
 )
 
@@ -73,7 +81,10 @@ type Monitor struct {
 // Option configures a Monitor.
 type Option func(*Monitor)
 
-// WithInterval sets the polling interval. Default: 30 seconds.
+// WithInterval sets the polling interval. Default: 30 seconds. The
+// interval must be positive: time.NewTicker panics otherwise, so the CLI
+// refuses non-positive values at its construction chokepoint
+// (newMonitorForBackend) before a Monitor is ever built.
 func WithInterval(d time.Duration) Option {
 	return func(m *Monitor) { m.interval = d }
 }
@@ -255,6 +266,49 @@ func checkEntry(e *registry.Entry, now time.Time) *Conflict {
 		}
 	}
 
+	// Symlink and external copy are otherwise healthy: compare the
+	// external copy's current content against the entry's stored
+	// manifest. A difference is external-drift — but note what that does
+	// and does not mean: the managed symlink exists so applications keep
+	// working through the original path, and every write through it lands
+	// in the external tree, so ordinary use diverges from the move-time
+	// baseline exactly like a change made directly on the volume would.
+	// The two are indistinguishable from here, so the conflict reports
+	// the observable fact (content differs from the baseline) and the
+	// resolution plan says so, rather than claiming the data changed
+	// behind the user's back (fresh-review finding F6).
+	//
+	// Any error means the comparison could not be performed (no stored
+	// manifest, foreign or corrupt manifest, unreadable copy). That is
+	// not drift, and the monitor stays silent rather than mislabeling an
+	// unperformed comparison: extmover verify surfaces those conditions
+	// when the user inspects the entry, and restore/undo refuse on them,
+	// so no destructive operation proceeds on an unassessable baseline.
+	// Emitting a conflict here would also cry wolf on every imported or
+	// pre-manifest entry, which has no baseline to drift from.
+	//
+	// Cost: the check hashes the whole external tree on every scan of
+	// every healthy entry (SHA-256 per file), like extmover verify does
+	// on demand. A size/mtime pre-filter was rejected — a same-size
+	// content change with a preserved mtime is exactly the silent drift
+	// this check exists to catch. The monitor is opt-in, the interval is
+	// user-configurable, and the FSEvents backend rescans only on
+	// events, so the cost is proportionate to the guarantee.
+	drifted, summary, err := mover.CheckExternalDrift(e)
+	if err != nil {
+		return nil
+	}
+	if drifted {
+		return &Conflict{
+			Entry:         e,
+			Type:          ConflictExternalDrift,
+			SourceState:   "symlink -> " + expected,
+			ExternalState: "present, content differs from stored manifest",
+			Detail:        summary,
+			DetectedAt:    now,
+		}
+	}
+
 	return nil // healthy
 }
 
@@ -324,10 +378,19 @@ func PlanResolution(c Conflict) ResolutionPlan {
 		plan.PreservesBoth = false // external data is already gone
 
 	case ConflictExternalDrift:
+		// Manual-only: there is no safe one-command resolution, so
+		// Command stays empty and auto-resolve never applies (the CLI
+		// only auto-resolves symlink-missing). A human must judge
+		// whether the new external content is intentional before any
+		// re-baseline; both sides are preserved either way. The steps
+		// say plainly that through-symlink edits — normal use — are the
+		// common cause, because the monitor cannot tell them apart from
+		// changes made directly on the volume (fresh-review finding F6).
 		plan.Steps = []string{
-			"1. Verify the external copy: extmover verify <source>",
-			"2. If changes are intentional, re-baseline: extmover verify <source> --baseline",
-			"3. If changes are unexpected, investigate before proceeding",
+			"Note: edits made through the managed symlink land in the external tree and show up here — that is ordinary use, not necessarily tampering; the monitor cannot tell the two apart",
+			fmt.Sprintf("1. Inspect the drift: extmover verify %s", c.Entry.Source),
+			fmt.Sprintf("2. If the changes are intentional (including your own through-link edits), re-baseline: extmover verify %s --baseline", c.Entry.Source),
+			"3. If the changes are unexpected, investigate before proceeding — do not delete either side",
 		}
 	}
 	return plan

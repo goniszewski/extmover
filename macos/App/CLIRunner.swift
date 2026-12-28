@@ -10,7 +10,29 @@ import Foundation
 protocol CLIRunning {
     /// Runs the CLI with the given arguments and returns stdout.
     /// Throws `ContractError` on a missing binary or nonzero exit.
+    /// Synchronous and unbounded: production callers must use
+    /// `runBounded` instead so a slow or wedged child can never block
+    /// the calling actor.
     func run(_ args: [String]) throws -> Data
+
+    /// Bounded asynchronous read path (handshake, refresh, presets):
+    /// the child runs off the calling actor under a finite deadline,
+    /// and a wedged child is terminated (TERM, then KILL) and reaped
+    /// rather than blocking the caller forever. Returns stdout on
+    /// exit 0; failures carry `ContractError` (nonzero exit, missing
+    /// or non-executable binary, deadline).
+    func runBounded(_ args: [String]) async -> Result<Data, Error>
+}
+
+extension CLIRunning {
+    /// Default for instant fake/fixture runners: detach the synchronous
+    /// run so the calling actor stays responsive even against a
+    /// deliberately slow fake. Child-spawning runners override this
+    /// with the bounded implementation (ProcessCLIRunner does), which
+    /// adds the finite deadline and owned-child termination.
+    func runBounded(_ args: [String]) async -> Result<Data, Error> {
+        await Task.detached(priority: .utility) { Result { try self.run(args) } }.value
+    }
 }
 
 /// Spawns a real extmover binary and captures its stdout.
@@ -20,6 +42,11 @@ struct ProcessCLIRunner: CLIRunning {
     /// directory in tests; production leaves it inherited so the CLI finds
     /// the user's real registry.
     var environment: [String: String]?
+    /// Deadline for one bounded read-only child. Matches
+    /// DiagnosticRunner's default: a spinning disk or network volume must
+    /// surface an error within half a minute, never wedge the caller
+    /// forever. Injectable so tests can use a short deadline.
+    var readTimeout: TimeInterval = 30
 
     static func bundled() -> ProcessCLIRunner? {
         // The CLI is embedded (signed ad-hoc) at
@@ -52,7 +79,7 @@ struct ProcessCLIRunner: CLIRunning {
         do {
             try process.run()
         } catch {
-            throw ContractError.binaryNotFound(path: executableURL.path)
+            throw Self.spawnError(error, path: executableURL.path)
         }
         // Drain BOTH pipes concurrently. Reading stdout to EOF before
         // touching stderr deadlocks against any child that emits more than
@@ -84,6 +111,80 @@ struct ProcessCLIRunner: CLIRunning {
                                           stderr: String(decoding: captured.stderr, as: UTF8.self))
         }
         return captured.stdout
+    }
+
+    /// Maps a spawn failure honestly: only a genuinely missing binary is
+    /// `binaryNotFound`; permission-denied, exec-format and every other
+    /// exec failure are reported as what they are, with the system's own
+    /// reason — never mislabeled "not found".
+    ///
+    /// Foundation does not deliver these failures uniformly (on current
+    /// macOS a missing file and a non-executable file both surface as
+    /// `NSCocoaErrorDomain` code 4, while an exec-format error surfaces
+    /// as POSIX `ENOEXEC`), so the mapping consults the filesystem
+    /// itself: existence decides "not found", the executable bit decides
+    /// "permission denied", and anything else carries the system's
+    /// reason verbatim.
+    private static func spawnError(_ error: Error, path: String) -> ContractError {
+        let nsError = error as NSError
+        if nsError.domain == NSPOSIXErrorDomain, Int32(nsError.code) == ENOENT {
+            return .binaryNotFound(path: path)
+        }
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: path) else {
+            return .binaryNotFound(path: path)
+        }
+        guard fileManager.isExecutableFile(atPath: path) else {
+            return .cliNotExecutable(path: path,
+                                     reason: "permission denied (file is not executable)")
+        }
+        return .cliNotExecutable(path: path, reason: nsError.localizedDescription)
+    }
+
+    /// The bounded read path: the same child, spawned through
+    /// DiagnosticRunner's owned-child machinery — off the calling actor,
+    /// both pipes drained concurrently under the byte cap, a finite
+    /// deadline, and TERM-then-KILL of exactly the owned child on
+    /// timeout or cancellation. Exit 0 returns stdout; a nonzero exit
+    /// keeps the CLI's stderr verbatim, exactly like the synchronous
+    /// path.
+    func runBounded(_ args: [String]) async -> Result<Data, Error> {
+        let bounded = DiagnosticRunner(executableURL: executableURL, environment: environment)
+        let result = await bounded.runOwned(executableURL: executableURL,
+                                            arguments: args,
+                                            timeout: readTimeout)
+        switch result {
+        case let .captured(capture):
+            guard capture.exitStatus == 0 else {
+                return .failure(ContractError.cliFailed(
+                    exitCode: Int(capture.exitStatus),
+                    stderr: String(decoding: capture.stderr, as: UTF8.self)))
+            }
+            return .success(capture.stdout)
+        case let .unavailable(failure):
+            return .failure(mapReadFailure(failure))
+        }
+    }
+
+    /// Maps the bounded machinery's explicit non-answers onto the
+    /// contract's error vocabulary, honestly: a missing binary is
+    /// `binaryNotFound`, a non-executable one `cliNotExecutable`, the
+    /// deadline `cliTimedOut`.
+    private func mapReadFailure(_ failure: DiagnosticUnavailable) -> ContractError {
+        switch failure {
+        case let .launchFailed(path, reason):
+            return FileManager.default.fileExists(atPath: path)
+                ? .cliNotExecutable(path: path, reason: reason)
+                : .binaryNotFound(path: path)
+        case .timedOut:
+            return .cliTimedOut(path: executableURL.path, after: readTimeout)
+        case let .outputOverflow(limit):
+            return .malformed("the CLI's answer exceeded the \(limit)-byte output cap")
+        case .cancelled:
+            return .malformed("the read-only call was cancelled before an answer arrived")
+        case let .refusedSource(source):
+            return .malformed("refused argument: \(source)")
+        }
     }
 }
 
@@ -316,14 +417,24 @@ struct DiagnosticRunner {
     var outputLimitBytes = 8 * 1024 * 1024
     /// Documented finite deadline for the whole invocation.
     var timeout: TimeInterval = 30
-    /// Grace after SIGTERM before escalating to SIGKILL of the same
-    /// owned process.
+    /// Grace after the initial termination signal before escalating to
+    /// SIGKILL of the same owned process. Writes override this with
+    /// `writeTerminationGrace` — a graceful stop can spend seconds
+    /// cleaning a large staging copy.
     var termGrace: TimeInterval = 1
+    /// Grace after SIGINT before escalating for write commands. The CLI
+    /// stops at the next safe phase boundary and removes its staging
+    /// copy, which takes seconds on large trees; a 1 s grace would
+    /// SIGKILL mid-cleanup and strand residue.
+    var writeTerminationGrace: TimeInterval = 30
     /// Optional callback for structured progress events parsed from
     /// NDJSON lines on the child's stderr (when `--progress-json` is
     /// passed). Called from the pipe readability handler's queue;
     /// consumers must dispatch to their own actor if needed.
     var onProgress: ((ProgressEvent) -> Void)?
+    /// The diskutil binary the eject seam runs. Injectable so tests can
+    /// substitute a stub; production uses the system diskutil.
+    var diskutilExecutableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
 
     func run(_ command: DiagnosticCommand) async -> DiagnosticResult {
         await runArguments(command.arguments, refusedArgument: command.refusedSource,
@@ -339,13 +450,28 @@ struct DiagnosticRunner {
                            timeout: command.timeoutOverride, progressHandler: onProgress)
     }
 
-    /// Runs a write (mutating) command through the same bounded machinery
-    /// as diagnostics: same timeout, output caps, cancellation, and
-    /// owned-child termination. The allowlist is enforced by
-    /// `WriteCommand`'s case set.
+    /// Runs a write (mutating) command through the same bounded
+    /// machinery as diagnostics: same output caps and cancellation, but
+    /// NO deadline — a legitimate move of a large tree takes minutes,
+    /// and a deadline kill mid-write is strictly worse than a wedged
+    /// child the user can cancel (Cancel delivers SIGINT, which the CLI
+    /// handles as a graceful safe-boundary stop). The allowlist is
+    /// enforced by `WriteCommand`'s case set.
     func run(_ command: WriteCommand) async -> DiagnosticResult {
         await runArguments(command.arguments, refusedArgument: command.refusedArgument,
-                           timeout: nil)
+                           timeout: .infinity, initialSignal: SIGINT,
+                           terminationGrace: writeTerminationGrace)
+    }
+
+    /// Runs an arbitrary owned child through the same bounded machinery:
+    /// concurrent capped pipe drains, a finite deadline, and TERM-then-KILL
+    /// of exactly the owned child on cancellation or timeout. Used for
+    /// `diskutil eject`, which is not an extmover CLI command and so
+    /// cannot be expressed as a `DiagnosticCommand` or `WriteCommand`.
+    func runOwned(executableURL: URL, arguments: [String],
+                  timeout: TimeInterval? = nil) async -> DiagnosticResult {
+        await runArguments(arguments, refusedArgument: nil, timeout: timeout,
+                           executableOverride: executableURL)
     }
 
     /// Shared entry point for both diagnostic and write commands. All
@@ -353,9 +479,14 @@ struct DiagnosticRunner {
     /// in the command enums; this method only handles process lifecycle.
     /// `timeout` overrides the runner's own deadline when a command
     /// declares a longer leash (nil keeps the runner default).
+    /// `executableOverride` runs a different owned binary (the eject
+    /// seam's diskutil) through the identical machinery.
     private func runArguments(_ arguments: [String],
                               refusedArgument: String?,
                               timeout: TimeInterval?,
+                              executableOverride: URL? = nil,
+                              initialSignal: Int32 = SIGTERM,
+                              terminationGrace: TimeInterval? = nil,
                               progressHandler: ((ProgressEvent) -> Void)? = nil) async -> DiagnosticResult {
         if let refused = refusedArgument {
             return .unavailable(.refusedSource(source: refused))
@@ -371,7 +502,8 @@ struct DiagnosticRunner {
         let effectiveTimeout = timeout ?? self.timeout
         let worker = Task.detached(priority: .utility) {
             await self.perform(arguments: arguments, state: state, onProgress: progressCallback,
-                               timeout: effectiveTimeout)
+                               timeout: effectiveTimeout, executableOverride: executableOverride,
+                               initialSignal: initialSignal, terminationGrace: terminationGrace)
         }
         return await withTaskCancellationHandler {
             await worker.value
@@ -383,10 +515,14 @@ struct DiagnosticRunner {
     private func perform(arguments: [String],
                          state: AtomicFlag,
                          onProgress: ((ProgressEvent) -> Void)?,
-                         timeout: TimeInterval) async -> DiagnosticResult {
+                         timeout: TimeInterval,
+                         executableOverride: URL? = nil,
+                         initialSignal: Int32 = SIGTERM,
+                         terminationGrace: TimeInterval? = nil) async -> DiagnosticResult {
         if state.isSet { return .unavailable(.cancelled) }
+        let effectiveExecutable = executableOverride ?? executableURL
         let process = Process()
-        process.executableURL = executableURL
+        process.executableURL = effectiveExecutable
         process.arguments = arguments
         if let environment { process.environment = environment }
         let stdoutPipe = Pipe()
@@ -396,7 +532,7 @@ struct DiagnosticRunner {
         do {
             try process.run()
         } catch {
-            return .unavailable(.launchFailed(path: executableURL.path,
+            return .unavailable(.launchFailed(path: effectiveExecutable.path,
                                               reason: String(describing: error)))
         }
         let exited = AtomicFlag()
@@ -404,7 +540,8 @@ struct DiagnosticRunner {
         if state.isSet {
             // Cancelled while spawning: the child already exists, so it
             // is terminated and reaped like any other owned child.
-            await terminateOwnedChild(process, exited: exited, status: status)
+            await terminateOwnedChild(process, exited: exited, status: status,
+                                      initialSignal: initialSignal, grace: terminationGrace)
             closeReaders(stdoutPipe, stderrPipe)
             return .unavailable(.cancelled)
         }
@@ -466,7 +603,9 @@ struct DiagnosticRunner {
             _ = Self.reapOnce(pid: process.processIdentifier, process: process,
                               status: status, exited: exited, nonblocking: false)
         }
-        let deadline = Date().addingTimeInterval(timeout)
+        // A non-finite timeout (writes) means no deadline: the user
+        // cancels explicitly, and cancellation terminates the child.
+        let deadline = timeout.isFinite ? Date().addingTimeInterval(timeout) : Date.distantFuture
         var failure: DiagnosticUnavailable?
         while failure == nil {
             if state.isSet {
@@ -478,7 +617,8 @@ struct DiagnosticRunner {
             }
             if failure != nil {
                 if !exited.isSet {
-                    await terminateOwnedChild(process, exited: exited, status: status)
+                    await terminateOwnedChild(process, exited: exited, status: status,
+                                              initialSignal: initialSignal, grace: terminationGrace)
                 }
             } else if exited.isSet && stdoutEOF.isSet && stderrEOF.isSet {
                 // Exit alone does not prove all bytes reached the bounded sinks.
@@ -510,24 +650,28 @@ struct DiagnosticRunner {
         stderrPipe.fileHandleForReading.closeFile()
     }
 
-    /// TERM the exact child this operation created; during the grace
-    /// window the reap is polled, and if the child is still owned past
-    /// the grace, KILL the same process and reap it with a hard bound.
-    /// Only this pid is ever signalled — no rediscovery by name, no
-    /// process groups, nothing unrelated. The pid cannot be recycled
-    /// while we signal: it stays a child of this process until one of
-    /// our own reapers collects it. A dedicated thread keeps the 10 ms
-    /// polls alive even when the calling task was cancelled (cancellation
-    /// is one of the callers).
+    /// Signal the exact child this operation created with `initialSignal`
+    /// (SIGTERM by default; SIGINT for CLI children, whose safe-boundary
+    /// stop it triggers), poll the reap during the grace window, and if
+    /// the child is still owned past the grace, KILL the same process and
+    /// reap it with a hard bound. Only this pid is ever signalled — no
+    /// rediscovery by name, no process groups, nothing unrelated. The pid
+    /// cannot be recycled while we signal: it stays a child of this
+    /// process until one of our own reapers collects it. A dedicated
+    /// thread keeps the 10 ms polls alive even when the calling task was
+    /// cancelled (cancellation is one of the callers).
     private func terminateOwnedChild(_ process: Process,
                                      exited: AtomicFlag,
-                                     status: OwnedExitStatus) async {
+                                     status: OwnedExitStatus,
+                                     initialSignal: Int32 = SIGTERM,
+                                     grace: TimeInterval? = nil) async {
         let pid = process.processIdentifier
         guard pid > 0 else { return }
+        let graceInterval = grace ?? self.termGrace
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             Thread.detachNewThread {
-                kill(pid, SIGTERM)
-                let graceEnd = Date().addingTimeInterval(self.termGrace)
+                kill(pid, initialSignal)
+                let graceEnd = Date().addingTimeInterval(graceInterval)
                 while Date() < graceEnd {
                     if Self.reapOnce(pid: pid, process: process, status: status,
                                      exited: exited, nonblocking: true) {

@@ -223,7 +223,7 @@ final class LifecycleTests: XCTestCase {
             "disks": .success(Fixtures.data("disks_v1")),
         ])
         let app = AppState(runner: runner, debounceInterval: 0.4)
-        app.startIfNeeded()
+        await app.startIfNeeded()
         let before = app.refreshCount
 
         let watcher = MountWatcher { app.requestRefresh() }
@@ -255,7 +255,7 @@ final class LifecycleTests: XCTestCase {
             "status": .success(Fixtures.data("status_five_states")),
             "disks": .success(Fixtures.data("disks_v1")),
         ])
-        let app = AppState.started(runner: runner, debounce: 0.4)
+        let app = await AppState.started(runner: runner, debounce: 0.4)
         XCTAssertTrue(app.needsAttention, "the fixture status must report broken links for this control")
 
         let delegate = AppDelegate()

@@ -3,13 +3,23 @@
 # the same tree and embedded at <bundle>/Contents/Resources/cli/extmover.
 
 GO ?= go
-# This host's default module cache is corrupted for bubbles@v0.20.0; the
-# override is the documented workaround (see repo memory / README).
-GOMODCACHE ?= /tmp/extmover-shift-gomodcache
+# No GOMODCACHE override: the default module cache is used so the build
+# works on any machine (a host-specific cache path broke `make -C macos`
+# everywhere else).
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 LDFLAGS := -X main.cliVersion=$(VERSION) -X main.buildCommit=$(COMMIT)
+
+# Deployment target for the bundled CLI, pinned to the app's
+# MACOSX_DEPLOYMENT_TARGET (13.0, see project.pbxproj) and Go's own
+# darwin floor. Without the pin the cgo-built CLI inherits the Xcode SDK
+# default (Xcode 27.3: macOS 27.0) — the app would launch on macOS 13–26
+# but its CLI child would refuse to exec. CGO_ENABLED=1 is explicit so
+# the build can never silently fall back to the non-cgo FSEvents stub.
+# Mirrors the root Makefile (commit 748a4e5); overridable.
+MACOS_MIN_VERSION ?= 13.0
+CGO_ENV := CGO_ENABLED=1 CGO_CFLAGS="-mmacosx-version-min=$(MACOS_MIN_VERSION)" CGO_LDFLAGS="-mmacosx-version-min=$(MACOS_MIN_VERSION)"
 
 XCODEBUILD ?= xcodebuild
 PROJECT := Extmover.xcodeproj
@@ -25,10 +35,27 @@ DMG := $(DIST_DIR)/Extmover-$(VERSION).dmg
 
 .PHONY: cli build test all assemble dmg
 
-# Builds the Go CLI for bundling (arm64; universal is a follow-up).
+# Builds the Go CLI for bundling (arm64, matching the app's own
+# architectures; universal app+CLI is a follow-up). Verified fail-closed:
+# the build refuses if the CLI would ship without FSEvents or with an
+# unpinned deployment target.
 cli:
-	@(cd .. && GOMODCACHE=$(GOMODCACHE) $(GO) build -ldflags '$(LDFLAGS)' -o macos/$(CLI) ./cmd/extmover)
+	@(cd .. && $(CGO_ENV) $(GO) build -ldflags '$(LDFLAGS)' -o macos/$(CLI) ./cmd/extmover)
 	@file $(CLI)
+	@files=$$(cd .. && $(CGO_ENV) $(GO) list -f '{{.GoFiles}}' ./internal/fsevents); \
+	case "$$files" in \
+	*fsevents_darwin.go*) ;; \
+	*) echo "ERROR: bundled CLI would ship WITHOUT FSEvents (stub selected: $$files)." >&2; \
+	   echo "FSEvents needs a cgo-enabled darwin build; install the Xcode command line tools." >&2; \
+	   exit 1;; \
+	esac
+	@minos=$$(otool -l $(CLI) | awk '/minos/{print $$2; exit}'); \
+	norm() { case "$$1" in *.*) echo "$$1" ;; *) echo "$$1.0" ;; esac; }; \
+	if [ "$$(norm "$$minos")" != "$$(norm "$(MACOS_MIN_VERSION)")" ]; then \
+		echo "ERROR: bundled CLI has minos $$minos, expected $(MACOS_MIN_VERSION) — the deployment-target pin did not take effect (or the toolchain clamped it to its own floor)." >&2; \
+		exit 1; \
+	fi; \
+	echo "bundled CLI: FSEvents enabled, min macOS $$minos"
 
 build: cli
 	$(XCODEBUILD) -project $(PROJECT) -scheme Extmover -configuration $(CONFIG) -derivedDataPath $(DERIVED) build
@@ -39,8 +66,13 @@ build: cli
 # executables in Contents/MacOS hit a codesign quirk (bundle-rooted
 # resolution stamps them with the app's identifier and an invalid plist
 # slot), so the CLI ships as a signed resource instead.
+# The recipe runs under `set -e`: chained with bare `;`, only the last
+# command's status mattered, so a failed cp/codesign could still print
+# "SIGNATURE OK" and exit 0 (fresh-review finding F20).
 assemble:
-	@STAGE=$$(mktemp -d); \
+	@set -e; \
+	STAGE=$$(mktemp -d); \
+	trap 'rm -rf "$$STAGE"' EXIT; \
 	cp -f $(CLI) "$$STAGE/extmover"; \
 	codesign --force --sign - "$$STAGE/extmover"; \
 	mkdir -p "$(APP)/Contents/Resources/cli"; \
@@ -65,11 +97,12 @@ all: test build
 dmg:
 	$(MAKE) build CONFIG=Release
 	@mkdir -p $(DIST_DIR)
-	@STAGE=$$(mktemp -d); \
+	@set -e; \
+	STAGE=$$(mktemp -d); \
+	trap 'rm -rf "$$STAGE"' EXIT; \
 	cp -R "$(DERIVED)/Build/Products/Release/Extmover.app" "$$STAGE/Extmover.app"; \
 	ln -s /Applications "$$STAGE/Applications"; \
 	hdiutil create -volname "Extmover $(VERSION)" -srcfolder "$$STAGE" -ov -format UDZO "$(DMG)"; \
-	rm -rf "$$STAGE"; \
 	codesign --force --sign - "$(DMG)"; \
 	codesign --verify "$(DMG)" && echo "DMG SIGNATURE OK: $(DMG)"; \
 	hdiutil verify "$(DMG)"

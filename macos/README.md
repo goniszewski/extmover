@@ -33,7 +33,7 @@ child process, never by this app.
 ## Build and run
 
 ```sh
-make -C macos all          # builds CLI (GOMODCACHE override), runs tests, builds app
+make -C macos all          # builds CLI, runs tests, builds app
 open macos/build/DerivedData/Build/Products/Debug/Extmover.app
 ```
 
@@ -43,8 +43,9 @@ open macos/build/DerivedData/Build/Products/Debug/Extmover.app
 - The Go CLI is embedded after `xcodebuild` by the `assemble` step in
   `macos/Makefile` (ad-hoc-signed at `<bundle>/Contents/Resources/cli/extmover`,
   then the bundle is re-sealed); `make -C macos build` is the entry point.
-- This host's default Go module cache is corrupted; `GOMODCACHE`
-  defaults to the documented workaround override in `macos/Makefile`.
+- The CLI build uses the default Go module cache — no `GOMODCACHE`
+  override (a host-specific workaround was removed; it broke the build
+  on every other machine).
 
 ## Distribution (self-signed DMG)
 

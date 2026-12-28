@@ -64,8 +64,10 @@ struct MoveReport: Equatable {
 // MARK: - Restore
 
 /// The `restore` payload. `keptCopy` records whether the external copy
-/// was retained (`--keep`); the entry is removed from the registry either
-/// way.
+/// was retained — the outcome, not the `--keep` request: drift or a
+/// failed removal retains the copy even without the flag. `warnings`
+/// carries the engine's non-fatal warnings (a retained copy, a skipped
+/// cleanup) that also go to the CLI's stderr.
 struct RestoreReport: Equatable {
     var admissible: Bool
     var error: String?
@@ -73,6 +75,7 @@ struct RestoreReport: Equatable {
     var source: String?
     var externalPath: String?
     var keptCopy: Bool
+    var warnings: [String]
 
     var succeeded: Bool {
         admissible && error == nil
@@ -105,7 +108,10 @@ struct RepairApplyReport: Equatable {
 
 /// The `undo` payload. `dryRun` distinguishes a plan preview from an
 /// executed undo; the write seam always sends `--apply`, so a decoded
-/// `dryRun: true` is the wrong shape.
+/// `dryRun: true` is the wrong shape. `keptCopy` (present on completed
+/// undos only) reports whether the external copy was actually retained —
+/// drift or a failed removal — rather than deleted, and `warnings`
+/// carries the engine's non-fatal warnings.
 struct UndoReport: Equatable {
     var dryRun: Bool
     var admissible: Bool
@@ -113,6 +119,8 @@ struct UndoReport: Equatable {
     var entryID: String?
     var source: String?
     var destination: String?
+    var keptCopy: Bool
+    var warnings: [String]
 
     var succeeded: Bool {
         admissible && error == nil && !dryRun
@@ -152,6 +160,7 @@ extension RestoreReport: Decodable {
         case source
         case externalPath = "external_path"
         case keptCopy = "kept_copy"
+        case warnings
     }
 
     init(from decoder: Decoder) throws {
@@ -162,6 +171,7 @@ extension RestoreReport: Decodable {
         source = try c.decodeIfPresent(String.self, forKey: .source)
         externalPath = try c.decodeIfPresent(String.self, forKey: .externalPath)
         keptCopy = try c.decodeIfPresent(Bool.self, forKey: .keptCopy) ?? false
+        warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
     }
 }
 
@@ -194,6 +204,8 @@ extension UndoReport: Decodable {
         case entryID = "entry_id"
         case source
         case destination
+        case keptCopy = "kept_copy"
+        case warnings
     }
 
     init(from decoder: Decoder) throws {
@@ -204,5 +216,7 @@ extension UndoReport: Decodable {
         entryID = try c.decodeIfPresent(String.self, forKey: .entryID)
         source = try c.decodeIfPresent(String.self, forKey: .source)
         destination = try c.decodeIfPresent(String.self, forKey: .destination)
+        keptCopy = try c.decodeIfPresent(Bool.self, forKey: .keptCopy) ?? false
+        warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
     }
 }

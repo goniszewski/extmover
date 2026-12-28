@@ -256,7 +256,7 @@ enum DiagnosticTestPump {
 final class ManagerDiagnosticsTests: XCTestCase {
     private let pinnedNow = Date(timeIntervalSince1970: 10_000)
 
-    private func appWith(diagnostics: FakeDiagnosticRunner) -> AppState {
+    private func appWith(diagnostics: FakeDiagnosticRunner) async -> AppState {
         let app = AppState(
             runner: FakeCLIRunner(responses: [
                 "version": .success(Fixtures.data("version_v1")),
@@ -265,7 +265,7 @@ final class ManagerDiagnosticsTests: XCTestCase {
             ]),
             now: { [pinnedNow] in pinnedNow },
             diagnosticRunner: diagnostics)
-        app.startIfNeeded()
+        await app.startIfNeeded()
         return app
     }
 
@@ -279,9 +279,9 @@ final class ManagerDiagnosticsTests: XCTestCase {
 
     // MARK: Truthful labels over the golden fixtures
 
-    func testGoldenFixtureOutcomesRenderTruthfulFacts() throws {
+    func testGoldenFixtureOutcomesRenderTruthfulFacts() async throws {
         let match = try Contract.decodeVerify(Fixtures.data("verify-match"))
-        let matchFacts = VerifyFacts(entry: photosEntry(in: appWith(diagnostics: FakeDiagnosticRunner())),
+        let matchFacts = await VerifyFacts(entry: photosEntry(in: appWith(diagnostics: FakeDiagnosticRunner())),
                                      diagnosis: VerifyDiagnosis(entryID: TestEnvelopes.photosID,
                                                                 source: TestEnvelopes.photosSource,
                                                                 report: match, checkedAt: pinnedNow))
@@ -296,7 +296,7 @@ final class ManagerDiagnosticsTests: XCTestCase {
         XCTAssertNil(matchFacts.guidance)
 
         let drift = try Contract.decodeVerify(Fixtures.data("verify-differences"))
-        let driftFacts = VerifyFacts(entry: photosEntry(in: appWith(diagnostics: FakeDiagnosticRunner())),
+        let driftFacts = await VerifyFacts(entry: photosEntry(in: appWith(diagnostics: FakeDiagnosticRunner())),
                                      diagnosis: VerifyDiagnosis(entryID: TestEnvelopes.photosID,
                                                                 source: TestEnvelopes.photosSource,
                                                                 report: drift, checkedAt: pinnedNow))
@@ -308,7 +308,7 @@ final class ManagerDiagnosticsTests: XCTestCase {
         XCTAssertNil(driftFacts.guidance)
 
         let unverifiable = try Contract.decodeVerify(Fixtures.data("verify-unverifiable"))
-        let unverifiableFacts = VerifyFacts(entry: photosEntry(in: appWith(diagnostics: FakeDiagnosticRunner())),
+        let unverifiableFacts = await VerifyFacts(entry: photosEntry(in: appWith(diagnostics: FakeDiagnosticRunner())),
                                             diagnosis: VerifyDiagnosis(entryID: TestEnvelopes.photosID,
                                                                        source: TestEnvelopes.photosSource,
                                                                        report: unverifiable, checkedAt: pinnedNow))
@@ -319,8 +319,8 @@ final class ManagerDiagnosticsTests: XCTestCase {
                       "the only baseline guidance is the CLI command, not an in-app control")
     }
 
-    func testRunnerFailuresRenderExplicitHeadlines() {
-        let app = appWith(diagnostics: FakeDiagnosticRunner())
+    func testRunnerFailuresRenderExplicitHeadlines() async {
+        let app = await appWith(diagnostics: FakeDiagnosticRunner())
         for (failure, expected) in [
             (DiagnosticFailure.unavailable(.timedOut), "Verification timed out"),
             (DiagnosticFailure.unavailable(.cancelled), "Cancelled"),
@@ -380,8 +380,8 @@ final class ManagerDiagnosticsTests: XCTestCase {
 
     // MARK: Snapshot-sourced context
 
-    func testOfflineEntryContextComesFromSnapshotOnly() {
-        let app = appWith(diagnostics: FakeDiagnosticRunner())
+    func testOfflineEntryContextComesFromSnapshotOnly() async {
+        let app = await appWith(diagnostics: FakeDiagnosticRunner())
         let offline = offlineEntry(in: app)
         XCTAssertFalse(offline.diskMounted)
         let facts = VerifyFacts(entry: offline)
@@ -405,7 +405,7 @@ final class ManagerDiagnosticsTests: XCTestCase {
         let diagnostics = FakeDiagnosticRunner(
             verify: .captured(.json(TestEnvelopes.verifyJSON(ok: true, verifiable: true, filesMatched: 3))),
             history: .captured(.json(TestEnvelopes.historyJSON(records: []))))
-        let app = appWith(diagnostics: diagnostics)
+        let app = await appWith(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
 
         app.selectEntry(entry)
@@ -449,9 +449,9 @@ final class ManagerDiagnosticsTests: XCTestCase {
     // MARK: Repair plan presentation (read-only preview)
 
     private func planFacts(_ json: String,
-                           entryID: String = TestEnvelopes.photosID) throws -> RepairPlanFacts {
+                           entryID: String = TestEnvelopes.photosID) async throws -> RepairPlanFacts {
         let report = try Contract.decodeRepairPlan(Data(json.utf8))
-        let app = appWith(diagnostics: FakeDiagnosticRunner())
+        let app = await appWith(diagnostics: FakeDiagnosticRunner())
         let entry = app.status!.entries.first { $0.id == entryID }!
         return RepairPlanFacts(entry: entry,
                                diagnosis: RepairPlanDiagnosis(entryID: entryID,
@@ -464,7 +464,7 @@ final class ManagerDiagnosticsTests: XCTestCase {
     /// CLI-guidance text exists only where the decoded plan actually offers
     /// recreate-link in a state this app understands, and an unknown state
     /// from a newer CLI is named verbatim instead of translated.
-    func testRepairPlanFactsRenderEveryStateTruthfully() throws {
+    func testRepairPlanFactsRenderEveryStateTruthfully() async throws {
         // A healthy entry is offered no recreate-link at all (the CLI lists
         // only restore-source when restore-safe, reveal and forget-entry).
         let healthyActions: String =
@@ -473,14 +473,14 @@ final class ManagerDiagnosticsTests: XCTestCase {
              {"action":"reveal","available":true,"paths":["\(TestEnvelopes.photosSource)","/Volumes/extmover-fixture/extmover/Photos"]},
              {"action":"forget-entry","available":false,"reason":"unavailable in this build: extmover has no forget verb","paths":["\(TestEnvelopes.photosSource)"]}]
             """
-        let healthy = try planFacts(TestEnvelopes.repairPlanJSON(
+        let healthy = await try planFacts(TestEnvelopes.repairPlanJSON(
             state: "healthy", status: "ok", actions: healthyActions))
         XCTAssertEqual(healthy.headline, "Healthy")
         XCTAssertEqual(healthy.tint, DesignSystem.success)
         XCTAssertNil(healthy.guidance, "a healthy entry is never offered a repair")
         XCTAssertFalse(healthy.primaryLines.contains { $0.contains("recreate-link") })
 
-        let offline = try planFacts(TestEnvelopes.repairPlanJSON(
+        let offline = await try planFacts(TestEnvelopes.repairPlanJSON(
             state: "offline", status: "offline", actions: TestEnvelopes.recreateLinkUnavailable),
             entryID: TestEnvelopes.archiveID)
         XCTAssertEqual(offline.headline, "Offline")
@@ -488,7 +488,7 @@ final class ManagerDiagnosticsTests: XCTestCase {
         XCTAssertTrue(offline.secondaryLines.contains { $0.contains("not mounted") },
                       "the snapshot's offline-disk context still rides along")
 
-        let relink = try planFacts(TestEnvelopes.repairPlanJSON(
+        let relink = await try planFacts(TestEnvelopes.repairPlanJSON(
             state: "link-broken", status: "broken_symlink"))
         XCTAssertEqual(relink.headline, "Link broken")
         XCTAssertEqual(relink.tint, DesignSystem.warning)
@@ -501,21 +501,21 @@ final class ManagerDiagnosticsTests: XCTestCase {
         XCTAssertEqual(relink.guidance, "extmover repair \(TestEnvelopes.photosSource)",
                        "the apply path stays CLI-only: shown as text, never a control")
 
-        let missing = try planFacts(TestEnvelopes.repairPlanJSON(
+        let missing = await try planFacts(TestEnvelopes.repairPlanJSON(
             state: "destination-missing", status: "broken_external",
             actions: TestEnvelopes.recreateLinkUnavailable))
         XCTAssertEqual(missing.headline, "Destination missing")
         XCTAssertTrue(missing.primaryLines.contains { $0.contains("recreate-link unavailable:") })
         XCTAssertNil(missing.guidance, "an unavailable relink never earns CLI guidance")
 
-        let ambiguous = try planFacts(TestEnvelopes.repairPlanJSON(
+        let ambiguous = await try planFacts(TestEnvelopes.repairPlanJSON(
             state: "ambiguous", status: "broken_both", actions: TestEnvelopes.recreateLinkUnavailable))
         XCTAssertEqual(ambiguous.headline, "Ambiguous")
         XCTAssertNil(ambiguous.guidance)
         XCTAssertNil(ambiguous.primaryLines.first { $0.hasPrefix("recreate-link · ") },
                      "an ambiguous state proposes nothing automatically")
 
-        let unknown = try planFacts(TestEnvelopes.repairPlanJSON(state: "newer-source", status: "ok"))
+        let unknown = await try planFacts(TestEnvelopes.repairPlanJSON(state: "newer-source", status: "ok"))
         XCTAssertTrue(unknown.headline.contains("newer-source"),
                       "an unrecognized state from a newer CLI is named verbatim")
         XCTAssertNil(unknown.guidance, "an unknown state never translates into a repair recommendation")
@@ -540,8 +540,8 @@ final class ManagerDiagnosticsTests: XCTestCase {
 
     /// Residue, the last journal event and warnings render with the CLI's
     /// exact paths, sizes and texts.
-    func testRepairPlanFactsRenderResidueHistoryAndWarnings() throws {
-        let facts = try planFacts(TestEnvelopes.repairPlanFull)
+    func testRepairPlanFactsRenderResidueHistoryAndWarnings() async throws {
+        let facts = await try planFacts(TestEnvelopes.repairPlanFull)
         XCTAssertTrue(facts.primaryLines.contains {
             $0.contains("residue repair-tmp · \(TestEnvelopes.photosSource).repair-tmp (18 bytes)")
         }, "\(facts.primaryLines)")
@@ -553,8 +553,8 @@ final class ManagerDiagnosticsTests: XCTestCase {
 
     /// Refusals and runner failures are explicit non-answers; none of them
     /// can be mistaken for a plan.
-    func testRepairPlanRefusedAndFailureFactsAreExplicit() {
-        let app = appWith(diagnostics: FakeDiagnosticRunner())
+    func testRepairPlanRefusedAndFailureFactsAreExplicit() async {
+        let app = await appWith(diagnostics: FakeDiagnosticRunner())
         let entry = photosEntry(in: app)
         let refused = RepairPlanFacts(entry: entry, refused: "the plan names a different entry",
                                       checkedAt: pinnedNow)
@@ -580,13 +580,13 @@ final class ManagerDiagnosticsTests: XCTestCase {
 
     /// A plan with many residue items stays bounded: past the cap the rest
     /// collapses into one truthful count, exactly like verify drift.
-    func testRepairPlanPrimaryDetailIsBounded() throws {
+    func testRepairPlanPrimaryDetailIsBounded() async throws {
         let residueItems = (0..<12).map { index in
             "{\"kind\":\"repair-tmp\",\"path\":\"\(TestEnvelopes.photosSource).\(index).repair-tmp\",\"bytes\":\(index)}"
         }
         let json = TestEnvelopes.repairPlanJSON(state: "link-broken", status: "broken_symlink",
                                                 residue: "[\(residueItems.joined(separator: ","))]")
-        let facts = try planFacts(json)
+        let facts = await try planFacts(json)
         XCTAssertEqual(facts.primaryLines.count, VerifyFacts.lineLimit + 1)
         XCTAssertTrue(facts.primaryLines.last?.contains("more detail lines not shown") ?? false)
     }
@@ -643,15 +643,29 @@ final class ManagerDiagnosticsTests: XCTestCase {
         return elements
     }
 
-    /// Pumps the run loop until the condition holds or the deadline passes
-    /// (the fake answers land on the main actor, which the run loop drains).
-    private func pump(until condition: () -> Bool, seconds: TimeInterval = 5) -> Bool {
+    /// Pumps until the condition holds or the deadline passes. DELIBERATE
+    /// UPDATE: yields to the main actor instead of spinning RunLoop.main —
+    /// these test methods are async now, so the test method itself occupies
+    /// the main actor and a RunLoop spin would starve the fake answers the
+    /// condition waits for (they land on the main actor).
+    private func pump(until condition: () -> Bool, seconds: TimeInterval = 5) async -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline {
             if condition() { return true }
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 2_000_000)
         }
         return condition()
+    }
+
+    /// Asserts the pumped condition, hoisting the await out of XCTAssert's
+    /// autoclosure (which cannot be async).
+    @discardableResult
+    private func expectPump(_ condition: () -> Bool, _ message: String = "",
+                            seconds: TimeInterval = 5) async -> Bool {
+        let settled = await pump(until: condition, seconds: seconds)
+        XCTAssertTrue(settled, message)
+        return settled
     }
 
     /// The selected entry's earned plan renders inside the small manager
@@ -660,19 +674,19 @@ final class ManagerDiagnosticsTests: XCTestCase {
     /// tree. The preview button is keyboard-reachable through accessibility,
     /// and pressing it runs exactly the whitelisted
     /// `repair --plan <source> --json` argv.
-    func testSelectedPlanRendersInSmallWindowWithKeyboardAndNoApplyControls() throws {
+    func testSelectedPlanRendersInSmallWindowWithKeyboardAndNoApplyControls() async throws {
         let diagnostics = FakeDiagnosticRunner(
             history: .captured(.json(TestEnvelopes.emptyHistory)),
             plan: .captured(.json(TestEnvelopes.repairPlanJSON(
                 state: "link-broken", status: "broken_symlink"))))
-        let app = appWith(diagnostics: diagnostics)
+        let app = await appWith(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
         app.selectEntry(entry)
         app.runRepairPlan(for: entry)
         // The history read and the plan preview are independent async
         // tasks; wait for BOTH so the call log is complete before any
         // assertion about it below.
-        XCTAssertTrue(pump {
+        await expectPump( {
             if case .completed = app.diagnostics[entry.id]?.plan,
                case .loaded = app.diagnostics[entry.id]?.history { return true }
             return false
@@ -714,7 +728,7 @@ final class ManagerDiagnosticsTests: XCTestCase {
             "the preview button is missing from: \(elements.map(\.label))")
         XCTAssertTrue(preview.node.responds(to: press), "the preview must be keyboard-reachable")
         preview.node.perform(press)
-        XCTAssertTrue(pump { diagnostics.recordedCalls.count == 3 },
+        await expectPump( { diagnostics.recordedCalls.count == 3 },
                       "the AX press must run the preview: \(diagnostics.recordedCalls.map { $0.arguments })")
         // The history read and the plan preview are independent async
         // tasks, so their relative order is not a product guarantee. What
@@ -735,17 +749,17 @@ final class ManagerDiagnosticsTests: XCTestCase {
     }
 
     /// Empty and failure plan states render honestly in the small window.
-    func testPlanIdleAndFailureStatesRenderInSmallWindow() throws {
+    func testPlanIdleAndFailureStatesRenderInSmallWindow() async throws {
         let diagnostics = FakeDiagnosticRunner(
             history: .captured(.json(TestEnvelopes.emptyHistory)),
             plan: .unavailable(.timedOut))
-        let app = appWith(diagnostics: diagnostics)
+        let app = await appWith(diagnostics: diagnostics)
         let entry = photosEntry(in: app)
         app.selectEntry(entry)
         // Wait for the history read to land before spawning the plan, so
         // the exact call-order assertion below is deterministic rather
         // than dependent on async task scheduling.
-        XCTAssertTrue(pump { if case .loaded = app.diagnostics[entry.id]?.history { return true }; return false },
+        await expectPump( { if case .loaded = app.diagnostics[entry.id]?.history { return true }; return false },
                       "the canned history never landed")
 
         let (window, hosting) = try smallManagerWindow(app)
@@ -755,7 +769,7 @@ final class ManagerDiagnosticsTests: XCTestCase {
                       "the idle state is its own state: \(elements.map(\.label))")
 
         app.runRepairPlan(for: entry)
-        XCTAssertTrue(pump { if case .failed = app.diagnostics[entry.id]?.plan { return true }; return false },
+        await expectPump( { if case .failed = app.diagnostics[entry.id]?.plan { return true }; return false },
                       "the timed-out run never settled")
         elements = try smallManagerElements(hosting)
         XCTAssertTrue(elements.contains { $0.label.contains("Repair plan timed out") },

@@ -1,6 +1,7 @@
 package mover
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -17,6 +18,10 @@ const MoveBackupSuffix = ".pre-symlink-backup"
 
 // Keep a seam for an injected registry write/flush failure.
 var moveRegister = registry.MutateAfterSave
+
+// Seam for the pre-publish registry-growth projection, so tests can
+// drive the refusal without building a 64 MiB registry.
+var checkRegisterSize = registry.CheckRegisterSize
 
 // The link seam lets the subprocess test stop after the original rename.
 var installMoveLink = os.Symlink
@@ -38,7 +43,27 @@ func removeEmptyMoveMarker(path string, expected fs.FileInfo) {
 	}
 }
 
-func checkMoveNodes(src, dst string, srcInfo fs.FileInfo, marker string, markerInfo fs.FileInfo, stage string, stageInfo fs.FileInfo, uuid string) error {
+// restoreParkedLink puts a parked symlink back at src after a failed
+// promotion, refusing to overwrite a foreign node that appeared at the
+// source in the meantime — the rollback must not destroy what it was
+// trying to protect. Callers report the retained locations on failure.
+func restoreParkedLink(parked, src string) error {
+	if _, err := os.Lstat(src); err == nil {
+		return fmt.Errorf("source path %s is occupied by a foreign node; parked link retained at %q", src, parked)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat source during rollback: %w", err)
+	}
+	return os.Rename(parked, src)
+}
+
+// checkMoveNodes re-validates that the source, recovery marker, and
+// staging directory are still the same nodes the move started with. The
+// destination-volume check is deliberately NOT part of this function:
+// Move checks the volume separately so it can distinguish "volume gone"
+// (keep the pending record as the recovery handle — the staging copy may
+// still be on the disk when it remounts) from "node substituted" (clean
+// refusal — retire the record and remove the persisted manifest).
+func checkMoveNodes(src, marker, stage string, srcInfo, markerInfo, stageInfo fs.FileInfo) error {
 	for _, path := range []struct {
 		name string
 		info fs.FileInfo
@@ -47,7 +72,7 @@ func checkMoveNodes(src, dst string, srcInfo fs.FileInfo, marker string, markerI
 			return err
 		}
 	}
-	return sameDestinationVolumePath(dst, uuid)
+	return nil
 }
 
 // sameDestinationVolumePath is a package-level seam so tests can inject

@@ -31,6 +31,7 @@ package status
 // build has no forget verb.
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -69,6 +70,7 @@ const (
 	ResidueMoveBackup        = "move-backup"         // interrupted move or deferred reclaim
 	ResidueRepairTmp         = "repair-tmp"          // leftover <source>.repair-tmp
 	ResidueRestoreTmp        = "restore-tmp"         // leftover <source>.restore-tmp
+	ResidueUndoTmp           = "undo-tmp"            // leftover <source>.undo-tmp
 	ResidueStaleRegistryLink = "registry-stale-link" // interrupted-repair crash window
 )
 
@@ -316,10 +318,21 @@ func residue(e *registry.Entry, m Entry) []RepairResidue {
 		{ResidueRepairTmp, mover.RepairTmpSuffix,
 			"left by an interrupted repair; the next repair removes it before relinking"},
 		{ResidueRestoreTmp, mover.RestoreTmpSuffix,
-			"left by an interrupted restore; the tracked symlink at the source is untouched"},
+			"staging directory left by an interrupted restore; the partial copy and possibly the parked previous symlink are inside — inspect before removing anything"},
+		{ResidueUndoTmp, mover.UndoTmpSuffix,
+			"staging directory left by an interrupted undo; the partial copy and possibly the parked previous symlink are inside — inspect before removing anything"},
 	} {
 		path := e.Source + tmp.suffix
 		if _, err := os.Lstat(path); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				// Unreadable residue must not become invisible: report
+				// it with the error instead of silently skipping it.
+				out = append(out, RepairResidue{
+					Kind: tmp.kind,
+					Path: path,
+					Note: "present but unreadable: " + err.Error(),
+				})
+			}
 			continue
 		}
 		out = append(out, RepairResidue{

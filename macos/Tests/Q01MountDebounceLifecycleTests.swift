@@ -220,7 +220,7 @@ final class Q01MountDebounceLifecycleTests: XCTestCase {
     /// Burst of refresh requests collapses into exactly one refresh, and
     /// nothing else arrives during a quiet window afterwards.
     func testBurstOfRefreshRequestsCoalescesToOneRefresh() async throws {
-        let app = Self.readyApp()
+        let app = await Self.readyApp()
         let before = app.refreshCount
 
         for _ in 0..<5 { app.requestRefresh() }
@@ -235,15 +235,15 @@ final class Q01MountDebounceLifecycleTests: XCTestCase {
     /// window) and the handshake restarts cleanly, after which a new request
     /// refreshes again.
     func testHandshakeRetryCancelsPendingRefreshAndRecovers() async throws {
-        let app = Self.readyApp()
+        let app = await Self.readyApp()
         let before = app.refreshCount
 
         app.requestRefresh()
-        app.retryHandshake()
+        await app.retryHandshake()
         XCTAssertEqual(app.phase, .ready, "the retry handshake completes against the fake CLI")
         let afterRetry = app.refreshCount
         XCTAssertEqual(afterRetry, before + 1,
-                       "the retry handshake's own synchronous refresh is the only one that ran")
+                       "the retry handshake's own awaited refresh is the only one that ran")
         try await Self.assertCountStays(app, at: afterRetry, for: 0.3,
                                         "the pending refresh cancelled by retryHandshake must never fire")
 
@@ -256,7 +256,7 @@ final class Q01MountDebounceLifecycleTests: XCTestCase {
     /// burst of five synthetic mount notifications coalesces into exactly
     /// one AppState refresh, with no tail refreshes afterwards.
     func testWatcherBurstCoalescesIntoOneAppStateRefresh() async throws {
-        let app = Self.readyApp()
+        let app = await Self.readyApp()
         let before = app.refreshCount
         let center = NotificationCenter()
         let watcher = MountWatcher(center: center) { app.requestRefresh() }
@@ -273,14 +273,14 @@ final class Q01MountDebounceLifecycleTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private static func readyApp() -> AppState {
+    private static func readyApp() async -> AppState {
         let runner = FakeCLIRunner(responses: [
             "version": .success(Fixtures.data("version_v1")),
             "status": .success(Fixtures.data("status_five_states")),
             "disks": .success(Fixtures.data("disks_v1")),
         ])
         let app = AppState(runner: runner, debounceInterval: 0.05)
-        app.startIfNeeded()
+        await app.startIfNeeded()
         return app
     }
 

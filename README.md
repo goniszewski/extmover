@@ -17,7 +17,7 @@ Extmover relocates what eats your internal drive — caches, build artifacts, me
 
 ## Screenshots
 
-The screenshots use synthetic demo data (fictional user `demo`, disk "Samsung T7").
+The app screenshots use synthetic demo data (fictional user `demo`, disk "Samsung T7"); the TUI captures below ran against a disposable demo home and a disk image named "Samsung T7".
 
 | Home — what you could reclaim | Links — everything you've moved |
 | --- | --- |
@@ -27,15 +27,32 @@ The screenshots use synthetic demo data (fictional user `demo`, disk "Samsung T7
 | --- | --- |
 | ![Space analyzer: treemap survey of a caches folder](docs/assets/space.png) | ![Tutorial window explaining the move-and-link loop, with a show-on-startup toggle](docs/assets/tutorial.png) |
 
+### CLI / TUI
+
+`extmover` with no arguments opens the terminal UI — same registry, same truth as the app:
+
+| Main list — every tracked entry with its live status | Move confirm gate — nothing moves without an explicit yes |
+| --- | --- |
+| ![TUI main list: tracked entries with disk, size, age and OK / BAD LINK status](docs/assets/tui-list.png) | ![TUI move confirm: exact source and destination, disk, and warnings before anything is written](docs/assets/tui-confirm.png) |
+
+Demo — a folder moved end-to-end (path → disk → confirm → hash-verified copy → symlink left behind):
+
+![TUI demo: moving a folder to an external disk](docs/assets/tui-demo.gif)
+
+[Full-quality video (mp4)](docs/assets/tui-demo.mp4)
+
 ## Quick start
+
+Requires macOS 13 (Ventura) or later — the floor Go itself supports; release
+binaries pin their deployment target to it explicitly.
 
 ### One-line install
 
 ```sh
-curl -fsSL https://github.com/goniszewski/extmover/releases/latest/download/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/goniszewski/extmover/main/install.sh | sh
 ```
 
-Downloads the release CLI, **verifies its SHA-256 against the release's `SHA256SUMS` before installing anything**, and installs to `~/bin` (override with `INSTALL_DIR=/some/dir`; pin a version with `VERSION=v0.1.0`). A checksum mismatch refuses the install. Then `extmover` launches the TUI. The script is versioned in this repo ([install.sh](install.sh)) so it can be audited before piping it to `sh`; the trust root is the HTTPS connection to GitHub, same as any `curl | sh` installer.
+Downloads the release CLI, **verifies its SHA-256 against the release's `SHA256SUMS` before installing anything**, and installs to `~/bin` (override with `INSTALL_DIR=/some/dir`; pin a version with `VERSION=v0.1.0`). A checksum mismatch refuses the install. Then `extmover` launches the TUI. The script is served from this repo's `main` branch ([install.sh](install.sh)) so it can be audited before piping it to `sh`; the trust root is the HTTPS connection to GitHub, same as any `curl | sh` installer. Note: the script itself is not a release asset — releases are cut locally by the maintainer and their assets uploaded by hand, so the binary download requires a published release.
 
 ### Manual download
 
@@ -50,7 +67,7 @@ install -m 755 extmover ~/bin/extmover
 extmover                                          # launches the TUI
 ```
 
-**App**: the native macOS app (menu-bar popover + Manager window: Home dashboard with reclaim suggestions and Quick move, Links browser, Transfer, Space treemap). Download `Extmover-<version>.dmg` from the same release, open it, and drag Extmover to Applications. It is ad-hoc signed (no Apple Developer account): a downloaded copy prompts once — **right-click → Open** accepts it. Tip: downloading all release assets into one folder lets plain `shasum -a 256 -c SHA256SUMS` verify everything at once.
+**App**: the native macOS app (menu-bar popover + Manager window: Home dashboard with reclaim suggestions and Quick move, Links browser, Transfer, Space treemap). The DMG is a **local build**, not an automatically published release asset: run `make -C macos dmg` → `dist/Extmover-<version>.dmg`, open it, and drag Extmover to Applications. It is ad-hoc signed (no Apple Developer account): a downloaded copy prompts once — **right-click → Open** accepts it. Tip: downloading all release assets into one folder lets plain `shasum -a 256 -c SHA256SUMS` verify everything at once.
 
 Optional Finder integration (right-click any folder → *Move to External*):
 
@@ -136,6 +153,12 @@ Full command reference, JSON output contract, and read-model semantics: **[docs/
 - Hash-verified copies: SHA-256 manifests (hardware-accelerated on Apple Silicon) check content, size, mode, symlink targets, and xattrs before and after every copy
 - The macOS app never writes the registry — only the CLI child process does, and only after explicit confirmation
 
+### Known limitations (accepted risks, data-safe)
+
+- A crash in the narrow window after a restore/undo untracks the entry but before the external copy is deleted leaves the external copy and its operation marker on disk with no registry entry pointing at them, so `repair --plan` (which works from registry entries) cannot see them. Nothing is lost — the restored copy at the source is complete and verified — but the orphaned external copy needs manual removal. Entry-independent residue scanning would close this; it is not implemented.
+- Operation markers are derived from the registry's recorded source path. A hand-edited registry with a non-canonical source path (symlinks, `..` segments) can desynchronize marker paths from the real location; hand-editing the registry is outside the supported contract.
+- Once an operation's first atomic rename runs, cancellation is deliberately not honored until the operation completes — a cancel cannot strand a half-published state. Ctrl-C during that (short) window waits for the operation to finish.
+
 ## Development
 
 ```sh
@@ -144,7 +167,7 @@ make test          # Go tests
 make -C macos all  # embed CLI, run Swift tests, build the app
 ```
 
-CI runs locally first — run lint, tests, and build before pushing (see [AGENTS.md](AGENTS.md)). Architecture decisions live in [docs/adr/](docs/adr/). README screenshots regenerate from the synthetic fixtures in [docs/assets/fixtures/](docs/assets/fixtures/): home/space/tutorial via the app's DEBUG capture mode (see `macos/App/DebugCapture.swift`), links as a native window capture (AppKit-backed pickers don't render off-screen).
+CI runs locally first — run lint, tests, and build before pushing (see [AGENTS.md](AGENTS.md)). Architecture decisions live in [docs/adr/](docs/adr/). README screenshots regenerate from the synthetic fixtures in [docs/assets/fixtures/](docs/assets/fixtures/): home/space/tutorial via the app's DEBUG capture mode (see `macos/App/DebugCapture.swift`), links as a native window capture (AppKit-backed pickers don't render off-screen). The TUI stills and demo video are captured from a disposable demo home: the TUI runs in tmux inside a Terminal window, frames are grabbed with `screencapture -l` (immune to window occlusion) and assembled with ffmpeg.
 
 ## License
 

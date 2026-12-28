@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"extmover/internal/disks"
+	"extmover/internal/journal"
 	"extmover/internal/profiles"
 	"extmover/internal/registry"
 )
@@ -221,5 +222,53 @@ func TestRunProfileApplyParallelEndToEnd(t *testing.T) {
 	}
 	if len(reg.Entries) != 2 {
 		t.Fatalf("registry has %d entries, want 2", len(reg.Entries))
+	}
+}
+
+// TestRunProfileApplyJournalsCompletedMoves pins that profile apply
+// journals each completed move — previously the entry point journaled
+// nothing at all, violating the one-record-per-completed-operation
+// contract the other entry points honor.
+func TestRunProfileApplyJournalsCompletedMoves(t *testing.T) {
+	inTempHome(t)
+	root := t.TempDir()
+	volMount := filepath.Join(root, "Vol")
+	if err := os.MkdirAll(volMount, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pinVolumes(t, []disks.Volume{{UUID: "V-1", Name: "Vol", MountPoint: volMount}})
+
+	var srcs []string
+	for _, name := range []string{"alpha", "beta"} {
+		src := filepath.Join(root, name)
+		if err := os.MkdirAll(src, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(src, "file.txt"), []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		srcs = append(srcs, src)
+	}
+	profilePath := writeTestProfile(t, root, srcs...)
+
+	var buf bytes.Buffer
+	if code := runProfileApply(&buf, []string{profilePath}); code != 0 {
+		t.Fatalf("runProfileApply exit = %d; output:\n%s", code, buf.String())
+	}
+	recs := loadJournal(t)
+	if len(recs) != 2 {
+		t.Fatalf("journal has %d records, want 2 (one per completed move): %+v", len(recs), recs)
+	}
+	seen := map[string]bool{}
+	for _, r := range recs {
+		if r.Event != journal.Move {
+			t.Errorf("record event = %q, want move", r.Event)
+		}
+		seen[r.Source] = true
+	}
+	for _, src := range srcs {
+		if !seen[src] {
+			t.Errorf("no journal record for moved source %s", src)
+		}
 	}
 }

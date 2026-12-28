@@ -28,14 +28,18 @@ final class Q03RefreshMountCoalescingBoundaryTests: XCTestCase {
     // MARK: - Burst during a slow refresh
 
     /// Five notifications delivered on the main queue while a refresh is
-    /// still in flight (the slow child blocks the main thread, exactly as a
-    /// real CLI child does) queue behind it and coalesce into exactly one
-    /// further refresh — one extra status+disks round, never five.
+    /// still in flight coalesce into exactly one further refresh — one
+    /// extra status+disks round, never five. DELIBERATE UPDATE: the slow
+    /// child no longer blocks the main thread (read-only children run off
+    /// the main actor under the bounded read path), so the burst arrives
+    /// mid-refresh on a responsive main queue; the serial refresh chain
+    /// queues exactly one trailing round behind the in-flight one instead
+    /// of dropping it or spawning a concurrent child.
     func testBurstQueuedBehindSlowRefreshCoalescesIntoOneRefresh() async throws {
         let center = NotificationCenter()
         let runner = Q03SlowStatusRunner(responses: Self.readyResponses())
         let app = AppState(runner: runner, debounceInterval: 0.1)
-        app.startIfNeeded()
+        await app.startIfNeeded()
         let before = app.refreshCount
         // The handshake's read round: version, then the status+disks
         // refresh, then the one-shot presets guidance load (added with the
@@ -49,8 +53,9 @@ final class Q03RefreshMountCoalescingBoundaryTests: XCTestCase {
         let watcher = MountWatcher(center: center) { app.requestRefresh() }
         defer { withExtendedLifetime(watcher) {} }
 
-        // The slow child: while run(["status"]) holds the main thread, a
-        // background burst is delivered onto the main queue behind it.
+        // The slow child: run(["status"]) sleeps on a detached worker
+        // while a background burst is delivered onto the responsive main
+        // queue mid-refresh.
         runner.onStatus = {
             let burst = center
             Thread.detachNewThread {
@@ -82,7 +87,7 @@ final class Q03RefreshMountCoalescingBoundaryTests: XCTestCase {
     func testMountThenUnmountPairYieldsExactlyOneRefreshRound() async throws {
         let center = NotificationCenter()
         let runner = Self.readyRunner()
-        let app = AppState.started(runner: runner, debounce: 0.3)
+        let app = await AppState.started(runner: runner, debounce: 0.3)
         let before = app.refreshCount
         let callsBefore = runner.calls.count
 
@@ -113,7 +118,7 @@ final class Q03RefreshMountCoalescingBoundaryTests: XCTestCase {
     /// a window apart still produce exactly one refresh, after the last one.
     func testEventInsidePendingWindowRestartsItWithoutSecondRefresh() async throws {
         let runner = Self.readyRunner()
-        let app = AppState.started(runner: runner, debounce: 0.3)
+        let app = await AppState.started(runner: runner, debounce: 0.3)
         let before = app.refreshCount
 
         app.requestRefresh()
@@ -134,7 +139,7 @@ final class Q03RefreshMountCoalescingBoundaryTests: XCTestCase {
     func testStopMidPendingCompletesOneBoundedRefreshAndSilencesLaterEvents() async throws {
         let center = NotificationCenter()
         let runner = Self.readyRunner()
-        let app = AppState.started(runner: runner, debounce: 0.3)
+        let app = await AppState.started(runner: runner, debounce: 0.3)
         let before = app.refreshCount
         let callsBefore = runner.calls.count
 
@@ -162,7 +167,7 @@ final class Q03RefreshMountCoalescingBoundaryTests: XCTestCase {
     func testEventsAfterStopNeverRefreshOrSpawn() async throws {
         let center = NotificationCenter()
         let runner = Self.readyRunner()
-        let app = AppState.started(runner: runner, debounce: 0.1)
+        let app = await AppState.started(runner: runner, debounce: 0.1)
         let before = app.refreshCount
         let callsBefore = runner.calls.count
 
@@ -186,7 +191,7 @@ final class Q03RefreshMountCoalescingBoundaryTests: XCTestCase {
     /// hammer a broken CLI. Recovering the handshake reopens the surface.
     func testFailedChildMidSessionKeepsLastGoodAndMountBurstStaysInert() async throws {
         let runner = Self.readyRunner()
-        let app = AppState.started(runner: runner, debounce: 0.1)
+        let app = await AppState.started(runner: runner, debounce: 0.1)
         XCTAssertEqual(app.refreshCount, 1, "precondition: one good refresh")
         let lastGoodStatus = app.status
         let lastGoodDisks = app.disks
@@ -217,7 +222,7 @@ final class Q03RefreshMountCoalescingBoundaryTests: XCTestCase {
 
         // Recovery reopens the surface; events refresh again.
         runner.responses["status"] = .success(Fixtures.data("status_five_states"))
-        app.retryHandshake()
+        await app.retryHandshake()
         XCTAssertEqual(app.phase, .ready)
         let recovered = app.refreshCount
         app.requestRefresh()
@@ -233,7 +238,7 @@ final class Q03RefreshMountCoalescingBoundaryTests: XCTestCase {
     func testUnownedVolumePayloadNeverReachesTheChild() async throws {
         let center = NotificationCenter()
         let runner = Self.readyRunner()
-        let app = AppState.started(runner: runner, debounce: 0.1)
+        let app = await AppState.started(runner: runner, debounce: 0.1)
         let before = app.refreshCount
         let callsBefore = runner.calls.count
 
@@ -311,20 +316,30 @@ final class Q03RefreshMountCoalescingBoundaryTests: XCTestCase {
 }
 
 /// Owned runner for the slow-child interleaving: canned responses, a call
-/// log, and a one-shot hook that runs on the caller's thread inside the
-/// "status" child — the deterministic stand-in for deliveries that queue
-/// while the main thread is busy in a real child wait.
-final class Q03SlowStatusRunner: CLIRunning {
+/// log, and a one-shot hook that runs inside the "status" child — the
+/// deterministic stand-in for a slow real child. DELIBERATE UPDATE: the
+/// default runBounded detaches, so the hook now runs on a worker thread
+/// while the main actor stays responsive; the call log is locked because
+/// appends happen off the main actor.
+final class Q03SlowStatusRunner: CLIRunning, @unchecked Sendable {
     let responses: [String: Result<Data, Error>]
-    private(set) var calls: [[String]] = []
+    private let lock = NSLock()
+    private var recordedCalls: [[String]] = []
     var onStatus: (() -> Void)?
+
+    var calls: [[String]] {
+        lock.lock(); defer { lock.unlock() }
+        return recordedCalls
+    }
 
     init(responses: [String: Result<Data, Error>]) {
         self.responses = responses
     }
 
     func run(_ args: [String]) throws -> Data {
-        calls.append(args)
+        lock.lock()
+        recordedCalls.append(args)
+        lock.unlock()
         if args.first == "status", let hook = onStatus {
             onStatus = nil
             hook()

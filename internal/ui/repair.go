@@ -106,6 +106,8 @@ func (m repairModel) update(msg tea.Msg) (repairModel, tea.Cmd) {
 			return m, nil
 		}
 	}
+	// In repairStepProgress every key is ignored here; the App's busy
+	// guard refuses them all until the completion message arrives.
 	return m, nil
 }
 
@@ -123,6 +125,18 @@ func (m repairModel) view() string {
 	if budget < 20 {
 		budget = 20
 	}
+
+	if m.step == repairStepProgress {
+		// The relink is running: show a busy indication, not the read-only
+		// preview — the preview's "nothing written yet" title and its
+		// "enter to relink" hint are false while the relink is in flight.
+		var b strings.Builder
+		b.WriteString(styleTitle.Render("Repair — relinking") + "\n\n")
+		b.WriteString("  ⏳ Relinking " + truncateTail(m.entry.Source, budget) + "…\n")
+		b.WriteString("\n  " + styleHelp.Render("wait for the relink to finish — keys are refused until it completes"))
+		return b.String()
+	}
+
 	p := m.plan
 
 	var b strings.Builder

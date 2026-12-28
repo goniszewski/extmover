@@ -47,7 +47,9 @@ func confirmView(reg *registry.Registry, vol *disks.Volume, plan *mover.Plan) st
 // volume.
 func TestMoveConfirmWarnsOnProjectedLowSpace(t *testing.T) {
 	reg, vol := moveConfirmFixture()
-	smallMove := &mover.Plan{LogicalBytes: 300 << 20} // leaves ~100 MiB — below 1 GiB
+	// A real PlanMove result always carries Admissible; the synthetic plan
+	// must say so too, now that the confirm view branches on it.
+	smallMove := &mover.Plan{LogicalBytes: 300 << 20, Admissible: true} // leaves ~100 MiB — below 1 GiB
 
 	view := confirmView(reg, vol, smallMove)
 	if !strings.Contains(view, "low space") || !strings.Contains(view, "after this move") {

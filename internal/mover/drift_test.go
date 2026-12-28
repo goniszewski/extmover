@@ -190,7 +190,7 @@ func TestUndoRefusesManifestDrift(t *testing.T) {
 	if diffs := compareManifests(externalBefore, externalNow); len(diffs) > 0 {
 		t.Fatalf("external copy modified by refused undo: %v", diffs)
 	}
-	requireNotExist(t, fx.root+undoTempSuffix, "undo staging copy")
+	requireNotExist(t, fx.root+UndoTmpSuffix, "undo staging copy")
 	regAfter, err := os.ReadFile(regPath)
 	if err != nil {
 		t.Fatal(err)

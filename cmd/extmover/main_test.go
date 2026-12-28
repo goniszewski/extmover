@@ -668,7 +668,11 @@ func TestStatusHumanOutput(t *testing.T) {
 		t.Fatalf("runStatus exit = %d", code)
 	}
 	out := buf.String()
-	if !strings.HasPrefix(out, "STATUS") || !strings.Contains(out, "broken_both") ||
+	// Text mode prints the shared labels (BROKEN for broken_both), the
+	// same words list and doctor print — not the raw classifier strings
+	// (fresh-review finding F21).
+	if !strings.HasPrefix(out, "STATUS") || !strings.Contains(out, "BROKEN") ||
+		strings.Contains(out, "broken_both") ||
 		!strings.Contains(out, "/Users/demo/Projects/BigLib") {
 		t.Fatalf("human status output changed:\n%q", out)
 	}
@@ -781,13 +785,18 @@ func TestMoveDryRunJSONValidPlan(t *testing.T) {
 	if p.Plan == nil || p.Plan.LogicalBytes != 19 || p.Plan.FileCount != 3 || p.Plan.DirCount != 2 || p.Plan.SymlinkCount != 1 {
 		t.Fatalf("plan totals = %+v", p.Plan)
 	}
-	if len(p.Plan.Checks) != 7 {
-		t.Fatalf("checks = %d, want 7", len(p.Plan.Checks))
+	if len(p.Plan.Checks) != 8 {
+		t.Fatalf("checks = %d, want 8", len(p.Plan.Checks))
 	}
+	names := map[string]bool{}
 	for _, c := range p.Plan.Checks {
+		names[c.Name] = true
 		if !c.OK {
 			t.Errorf("check %s failed: %s", c.Name, c.Detail)
 		}
+	}
+	if !names["source_no_special_files"] {
+		t.Error("plan checks missing source_no_special_files")
 	}
 
 	for label, beforeSnap := range before {

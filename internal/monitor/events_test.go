@@ -91,6 +91,10 @@ func TestEventLoopDetectsSymlinkReplacement(t *testing.T) {
 	if runtime.GOOS != "darwin" || !fsevents.Available() {
 		t.Skip("FSEvents backend requires macOS with cgo")
 	}
+	// Pin HOME: the entry starts healthy, so the initial scan reaches
+	// the stored-manifest drift check, which must never read the real
+	// registry dir.
+	t.Setenv("HOME", t.TempDir())
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

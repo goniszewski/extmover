@@ -31,7 +31,7 @@ struct SettingsView: View {
                 CLIPathSection(health: CLIPathHealth.evaluate(override: cliPathOverride),
                                phase: app.phase,
                                useBundledCLI: { cliPathOverride = "" })
-                Text("The app runs only read-only commands (version, status, disks). The bundled CLI writes the registry — never this app.")
+                Text("The app never writes the registry directly. Read-only commands (version, status, disks, verify, history) run freely; mutating operations (move, restore, repair, undo) run only through the bundled CLI, one at a time, after your explicit confirmation. Eject runs the system diskutil through the same bounded, cancellable child machinery — also only after confirmation, and refused while another operation is in flight.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

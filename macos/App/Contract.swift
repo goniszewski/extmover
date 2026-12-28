@@ -8,8 +8,9 @@ enum Contract {
     static let supportedVersion = 1
 
     /// Validates the envelope before any payload decode: fails closed on an
-    /// unsupported `v` (naming both versions) and on an unexpected `cmd`.
-    /// Unknown fields are simply not looked at here — tolerance by default.
+    /// unsupported `v` (naming both versions), on a missing or non-string
+    /// `cmd`, and on an unexpected `cmd`. Unknown fields are simply not
+    /// looked at here — tolerance by default.
     static func checkEnvelope(_ data: Data, expectedCmd: String) throws {
         let obj: Any
         do {
@@ -29,7 +30,13 @@ enum Contract {
         guard v == supportedVersion else {
             throw ContractError.versionMismatch(expected: supportedVersion, received: v)
         }
-        if let cmd = dict["cmd"] as? String, cmd != expectedCmd {
+        guard let rawCmd = dict["cmd"] else {
+            throw ContractError.missingField("cmd")
+        }
+        guard let cmd = rawCmd as? String else {
+            throw ContractError.malformed("field \"cmd\" must be a string")
+        }
+        guard cmd == expectedCmd else {
             throw ContractError.malformed("expected cmd \"\(expectedCmd)\", received \"\(cmd)\"")
         }
     }
@@ -58,6 +65,15 @@ enum ContractError: Error, Equatable, CustomStringConvertible, LocalizedError {
     case malformed(String)
     case cliFailed(exitCode: Int, stderr: String)
     case binaryNotFound(path: String)
+    /// The bundled CLI exists but the exec failed (permission denied, bad
+    /// executable format, resource exhaustion) — distinct from
+    /// `binaryNotFound` so a permission problem is never misreported as a
+    /// missing binary.
+    case cliNotExecutable(path: String, reason: String)
+    /// The bounded read path's deadline passed; the owned child was
+    /// terminated (TERM, then KILL after the grace window) and reaped
+    /// rather than blocking the caller forever.
+    case cliTimedOut(path: String, after: TimeInterval)
 
     /// NSError bridging surfaces `description`, not the generic message.
     var errorDescription: String? { description }
@@ -74,6 +90,10 @@ enum ContractError: Error, Equatable, CustomStringConvertible, LocalizedError {
             return "extmover CLI exited with status \(code)\(stderr.isEmpty ? "" : ": \(stderr)")"
         case let .binaryNotFound(path):
             return "Bundled extmover CLI not found at \(path)."
+        case let .cliNotExecutable(path, reason):
+            return "Bundled extmover CLI at \(path) could not be started: \(reason)."
+        case let .cliTimedOut(path, after):
+            return "Bundled extmover CLI at \(path) did not answer within \(after) s; the child was terminated."
         }
     }
 }
@@ -138,6 +158,29 @@ struct StatusReport: Equatable {
     var entries: [StatusEntry]
     var summary: StatusSummary
     var generatedAt: Date
+}
+
+extension StatusReport {
+    /// The entry the CLI's `undo` will reverse: the registry's `Latest()` —
+    /// the greatest `movedAt`, with ties broken by the lexicographically
+    /// greatest `id` (ULIDs encode their creation time, so the greater ID
+    /// is the later-issued entry). Registry append order is NOT move
+    /// order, so this is computed from the entry fields, never
+    /// `entries.first`.
+    var latestEntry: StatusEntry? {
+        var latest: StatusEntry?
+        for entry in entries {
+            guard let current = latest else {
+                latest = entry
+                continue
+            }
+            if entry.movedAt > current.movedAt ||
+                (entry.movedAt == current.movedAt && entry.id > current.id) {
+                latest = entry
+            }
+        }
+        return latest
+    }
 }
 
 struct DiskVolume: Equatable, Identifiable {

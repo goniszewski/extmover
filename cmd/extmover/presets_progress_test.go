@@ -105,7 +105,10 @@ func TestPresetsSizesProgressJSONEmitsPerCandidateEvents(t *testing.T) {
 	}
 }
 
-func TestPresetsProgressJSONWithoutSizesEmitsNothing(t *testing.T) {
+func TestPresetsProgressJSONWithoutSizesRefused(t *testing.T) {
+	// No silent no-ops: --progress-json without --sizes used to be
+	// accepted and ignored (no measurement runs, so no events could ever
+	// be emitted). The CLI now refuses the combination loudly.
 	t.Setenv("HOME", presetsHome(t))
 
 	var stdout bytes.Buffer
@@ -113,11 +116,11 @@ func TestPresetsProgressJSONWithoutSizesEmitsNothing(t *testing.T) {
 	stderr := captureStderr(t, func() {
 		code = runPresets(&stdout, []string{"--json", "--detected", "--progress-json"})
 	})
-	if code != 0 {
-		t.Fatalf("runPresets exit = %d, want 0", code)
+	if code != 1 {
+		t.Fatalf("runPresets exit = %d, want 1", code)
 	}
-	if strings.TrimSpace(stderr) != "" {
-		t.Fatalf("no measurement means no progress events, got stderr: %q", stderr)
+	if !strings.Contains(stderr, "requires --sizes") {
+		t.Fatalf("stderr %q does not explain the refusal", stderr)
 	}
 }
 

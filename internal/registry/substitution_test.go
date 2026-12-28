@@ -428,3 +428,38 @@ func TestMutateRefusesDestinationAppearingBeforeRename(t *testing.T) {
 		t.Errorf("%d staging files left behind", n)
 	}
 }
+
+// TestMutateRefusesLockSidecarSymlink pins the lock-sidecar substitution
+// refusal: a pre-planted symlinked registry.json.lock must not redirect
+// the flock onto an arbitrary file — previously the sidecar was opened
+// without O_NOFOLLOW (the journal sidecar got the hardening first).
+func TestMutateRefusesLockSidecarSymlink(t *testing.T) {
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "victim")
+	if err := os.WriteFile(victim, []byte("sentinel\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	regPath := filepath.Join(dir, "registry.json")
+	writeRegFile(t, regPath, freshReg(seedEntry("/original")))
+	before := readFileBytes(t, regPath)
+	if err := os.Symlink(victim, regPath+".lock"); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := mutatePath(regPath, func(r *Registry) error {
+		r.AddIfNew(seedEntry("/attacker"))
+		return nil
+	})
+	if !errors.Is(err, ErrPathSubstituted) {
+		t.Fatalf("err = %v, want a %v", err, ErrPathSubstituted)
+	}
+	if got := readFileBytes(t, victim); got != "sentinel\n" {
+		t.Error("lock symlink target was modified")
+	}
+	if got := readFileBytes(t, regPath); got != before {
+		t.Error("registry modified despite the lock refusal")
+	}
+	mustBeSymlink(t, regPath+".lock", victim)
+}

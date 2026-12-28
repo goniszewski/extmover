@@ -75,7 +75,12 @@ type manifestEntry struct {
 // buildManifest walks root (symlinks are not followed) and records a
 // manifestEntry for every node, keyed by slash-separated path relative to
 // root, with the root itself keyed as ".".
-func buildManifest(root string) (map[string]manifestEntry, error) {
+//
+// It is a package-level variable so tests can wrap it (e.g. to count how
+// many times an operation hashes a tree — the remount repair must hash
+// once, not twice, while holding the registry lock), matching the seam
+// pattern used for copyPath and seamCommit.
+var buildManifest = func(root string) (map[string]manifestEntry, error) {
 	m := make(map[string]manifestEntry)
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -106,7 +111,11 @@ func buildManifest(root string) (map[string]manifestEntry, error) {
 
 func manifestEntryFor(info fs.FileInfo, path string) (manifestEntry, error) {
 	mode := info.Mode()
-	e := manifestEntry{Mode: mode.Perm()}
+	// Perm() masks to 0777; keep the setuid/setgid/sticky bits as well so
+	// a copy that silently drops them — or an external copy that gains
+	// them mid-operation — is caught by every fidelity, drift, and
+	// deletion-guard comparison instead of comparing equal.
+	e := manifestEntry{Mode: mode.Perm() | mode&(fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky)}
 	switch {
 	case mode.IsRegular():
 		e.Kind = "file"
@@ -144,6 +153,25 @@ func manifestEntryFor(info fs.FileInfo, path string) (manifestEntry, error) {
 		e.Kind = "other"
 	}
 	return e, nil
+}
+
+// firstSpecialNode returns the lexicographically first relative path whose
+// manifest kind is "other" — a device, FIFO, or socket that syncMoveTree
+// cannot durably sync — or "" when the tree has none. Restore and Undo use
+// it to refuse such trees before the copy starts instead of failing at the
+// post-copy sync (fresh-review finding F18).
+func firstSpecialNode(m map[string]manifestEntry) string {
+	var bad []string
+	for rel, e := range m {
+		if e.Kind == "other" {
+			bad = append(bad, rel)
+		}
+	}
+	if len(bad) == 0 {
+		return ""
+	}
+	sort.Strings(bad)
+	return bad[0]
 }
 
 func fileSHA256(path string) (string, error) {
@@ -199,12 +227,28 @@ func entryDiffs(p string, w, g manifestEntry) []string {
 		}
 	}
 	if w.Mode != g.Mode {
-		diffs = append(diffs, fmt.Sprintf("%s: permission changed %04o -> %04o", displayPath(p), w.Mode, g.Mode))
+		diffs = append(diffs, fmt.Sprintf("%s: permission changed %s -> %s", displayPath(p), formatMode(w.Mode), formatMode(g.Mode)))
 	}
 	if !xattrsEqual(w.XAttrs, g.XAttrs) {
 		diffs = append(diffs, fmt.Sprintf("%s: extended attributes changed", displayPath(p)))
 	}
 	return diffs
+}
+
+// formatMode renders permission bits plus the special bits for diff
+// messages (the raw fs.FileMode octal would be unreadable for setuid etc).
+func formatMode(m fs.FileMode) string {
+	s := fmt.Sprintf("%04o", m.Perm())
+	if m&fs.ModeSetuid != 0 {
+		s += "+setuid"
+	}
+	if m&fs.ModeSetgid != 0 {
+		s += "+setgid"
+	}
+	if m&fs.ModeSticky != 0 {
+		s += "+sticky"
+	}
+	return s
 }
 
 func xattrsEqual(a, b map[string]string) bool {

@@ -77,17 +77,32 @@ func (m restoreModel) update(msg tea.Msg) (restoreModel, tea.Cmd) {
 // the restoreCompleteMsg.
 func (m *restoreModel) startRestore() tea.Cmd {
 	entry, keep := m.entry, m.keepCopy
+	var outcome mover.OperationOutcome
 	m.listen = streamProgress(func(send func(string)) tea.Msg {
 		err := restoreOp(mover.RestoreOptions{
 			Entry:      entry,
 			KeepCopy:   keep,
 			ProgressFn: send,
+			// Engine warnings (a retained external copy, a divergence
+			// detected with --keep, a skipped cleanup) used to go only
+			// to stderr — invisible under the alt screen. Render them
+			// as progress lines instead.
+			WarningFn: send,
+			Outcome:   &outcome,
+			// Untrack inside the engine's own registry transaction, before
+			// the external copy is deleted, with swap rollback on failure —
+			// the same atomicity the CLI gets. The completion message then
+			// means the entry is already gone; the app only reloads its view.
+			Untrack: true,
 		})
 		return restoreCompleteMsg{
 			entryID:      entry.ID,
 			source:       entry.Source,
 			externalPath: entry.ExternalPath,
-			err:          err,
+			// The outcome, not the request: drift or a failed removal
+			// retains the copy even when keep was off.
+			keptCopy: outcome.ExternalRetained,
+			err:      err,
 		}
 	})
 	return m.listen

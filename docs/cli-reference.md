@@ -29,7 +29,7 @@ Replaces the one-shot `move-and-symlink.zsh` pattern with full tracking: every m
 
 ### Safe Core (P0)
 
-- **Cancellation** — every move, restore, and undo accepts `context.Context`; Ctrl-C kills the copy subprocess mid-operation and cleans up partial copies automatically
+- **Cancellation** — every move, restore, and undo accepts `context.Context`, and the CLI wires SIGINT into it: the first Ctrl-C stops the operation at the next safe phase boundary (before anything is published), kills the copy subprocess, and cleans up partial copies automatically, exiting 130; a second Ctrl-C kills the process outright. (Quitting the TUI mid-operation is still a hard process kill; crash recovery via pending-move records covers it.)
 - **Crash recovery** — pending-move intent records survive process crashes; `extmover repair --plan` inspects interrupted operations read-only
 - **Structured progress** — phase-aware progress events (manifest → copy → verify → publish → register → reclaim) with byte and file counts, available via `ProgressCallback` for CLI, TUI, and future GUI consumers
 - **Filesystem limits warnings** — detects when the destination filesystem (exFAT, FAT32, NTFS) cannot preserve xattrs, resource forks, ACLs, sparse files, or case-sensitive names, and warns before the copy
@@ -39,7 +39,7 @@ Replaces the one-shot `move-and-symlink.zsh` pattern with full tracking: every m
 ### Smart Relocation (P1)
 
 - **App/preset discovery** — `extmover presets` lists 16 known safe-to-relocate locations (Xcode DerivedData, Homebrew cache, npm, Docker, Ollama, Android SDK, etc.) with native-config hints that prefer configuration over symlinks
-- **Declarative profiles** — `extmover profile validate|plan|apply|export|diff` manages versioned JSON profiles with portable volume mappings (UUID/name resolved at apply time); `apply --parallel <n>` runs independent entries concurrently while nested sources always move descendants first
+- **Declarative profiles** — `extmover profile validate|plan|apply|export|diff` manages versioned JSON profiles with portable volume mappings (UUID/name resolved at apply time); `apply --dry-run` prints the plan without moving anything, and `apply --parallel <n>` runs independent entries concurrently while nested sources always move descendants first
 - **Conflict monitoring** — `extmover monitor` detects when apps replace managed symlinks, with resolution plans that preserve both sides; `--watch` detects changes via native FSEvents within milliseconds (falling back to polling where unavailable), and opt-in `--auto-resolve` recreates missing symlinks through the same guarded repair path as `extmover repair` (all other conflict types stay manual)
 - **Backup safety warnings** — every plan warns that a symlink is not a backup; detects Time Machine configuration and external drive exclusions via `tmutil`
 
@@ -129,7 +129,7 @@ extmover
 
 ```bash
 extmover list [--json]                  # list tracked entries
-extmover status [--json]                # live state of every entry (always exits 0)
+extmover status [--json]                # live state of every entry (read model)
 extmover move <src> [--to <disk>] [--dry-run] [--json] [--progress-json]
                                         # plan (--dry-run) or perform a move
 extmover plan <root>... [--to <disk>] [--json]
@@ -155,13 +155,20 @@ extmover presets [--json] [--detected] [--sizes] [--progress-json]
 extmover analyze <path> [--json] [--depth N] [--max-nodes N]
                                         # survey a directory tree's disk
                                         # usage (structured du; read-only)
-extmover profile validate|plan|apply|export|diff <file> [--json] [--parallel <n>]
-                                        # declarative profile operations
-extmover monitor [--json] [--watch] [--backend auto|polling|fsevents] [--auto-resolve]
+extmover profile validate <file> [--json]   # validate a declarative profile
+extmover profile plan <file> [--json]       # resolve a profile (dry-run)
+extmover profile apply <file> [--dry-run] [--json] [--parallel <n>]
+                                        # execute a profile; --dry-run prints
+                                        # the plan without moving anything
+extmover profile export [--name <n>] [--out <file>] [--json]
+                                        # export the registry as a profile
+extmover profile diff <file-a> <file-b>  # compare two profiles (exit 1 on differences)
+extmover monitor [--json] [--watch] [--interval <dur>] [--backend auto|polling|fsevents] [--auto-resolve]
                                         # scan for symlink conflicts; --watch
                                         # detects via FSEvents when available
+                                        # (--interval/--backend require --watch)
 extmover completion bash|zsh|fish       # generate shell completion
-extmover doctor                         # validate all entries (exit 1 on issues)
+extmover doctor [--json]                 # validate all entries (exit 1 on issues)
 extmover version [--json]               # build info and JSON contract version
 extmover service install|uninstall      # manage Finder Quick Action
 ```
@@ -213,9 +220,28 @@ drive its live progress UI; without the flag stderr carries only warnings.
 
 `extmover version` stamps build metadata (`cli_version`, `build_commit`) via Makefile ldflags; binaries built without them truthfully report `dev` / `unknown`.
 
+### Argument and exit-code conventions
+
+- `extmover <command> --help` (or `-h`) prints that command's usage line and
+  exits 0, for every command.
+- Flags may appear before or after positional arguments (`move --to disk src`
+  and `move src --to disk` are equivalent), except where a command documents
+  otherwise.
+- Unknown flags and stray positional arguments are refused with exit 1 and a
+  usage line — no command silently ignores an argument.
+- Flag combinations that would do nothing are refused rather than accepted
+  and ignored: `monitor --interval/--backend` require `--watch`, and
+  `presets --progress-json` requires `--sizes`.
+- Refusals exit 1 in every mode, and JSON failure envelopes carry an `error`
+  member, so exit-code-gating scripts and envelope consumers always agree.
+
+### `monitor`
+
+`monitor` reports four conflict types: `symlink-missing`, `symlink-retargeted`, `external-missing`, and `external-drift` (the external copy's content differs from the manifest persisted at move time). One honesty note on `external-drift`: the managed symlink exists so applications keep working through the original path, and every write through it lands in the external tree — so ordinary use diverges from the move-time baseline exactly like a change made directly on the volume would. The monitor cannot tell the two apart, and the conflict's resolution plan says so instead of claiming the data changed behind your back. Inspect with `extmover verify <src>`; if the current external state is the one to keep (including your own through-link edits), accept it as the new baseline with `extmover verify <src> --baseline`. Entries with no stored manifest (imported or pre-manifest) never report drift — there is no baseline to drift from.
+
 ### `status --json`
 
-`status` prints the shared read model produced by `internal/status` — the same classifier `list`, `doctor`, and the TUI Status column consume. Each entry carries its recorded registry fields (`id`, `source`, `external_path`, `disk_uuid`, `disk_name`, `recorded_size_bytes`, `moved_at`, `imported`) plus the live verification result (`status`, `source_kind`, `read_target`, `disk_mounted`, `disk_mount_point`, `checked_at`), the safe-action flags `repair_safe` and `restore_safe`, and any `warnings`. A `summary` counts entries per status. The command is a read model, not a gate: it always exits 0 (use `doctor` for the exit-code gate).
+`status` prints the shared read model produced by `internal/status` — the same classifier `list`, `doctor`, and the TUI Status column consume. Each entry carries its recorded registry fields (`id`, `source`, `external_path`, `disk_uuid`, `disk_name`, `recorded_size_bytes`, `moved_at`, `imported`) plus the live verification result (`status`, `source_kind`, `read_target`, `disk_mounted`, `disk_mount_point`, `checked_at`), the safe-action flags `repair_safe` and `restore_safe`, the one-line `restore_refusal` reason (set when the live check refuses restore for a cause not derivable from the other fields, such as operation-marker residue or a volume-root external path), and any `warnings`. A `summary` counts entries per status. The command is a read model, not a gate: entry statuses never change its exit code (use `doctor` for the exit-code gate). It exits 1 only when its own inputs fail — an unparseable flag, a stray argument, or an unreadable registry.
 
 Statuses map deterministically to fixture states:
 
@@ -235,11 +261,11 @@ Statuses map deterministically to fixture states:
 | `broken_external` | `BROKEN-EXT` | `NO COPY` |
 | `broken_both` | `BROKEN` | `BROKEN` |
 
-`doctor` is the exit-code gate: it exits 1 when any entry is not `ok` — offline entries count, since their external copy cannot be verified until the disk mounts.
+`doctor` is the exit-code gate: it exits 1 when any entry is not `ok` — offline entries count, since their external copy cannot be verified until the disk mounts. `doctor --json` emits a `doctor` envelope with the same `entries` read model, a `problems` count, and the outcome of the size re-measurement pass (`updated_sizes`, plus `size_update_error` when the registry write failed). Unknown flags and stray arguments are refused with exit 1.
 
 ### `repair --plan` and `repair <src>` (repair center)
 
-`extmover repair --plan [<src>] [--json]` is the repair center's read model. For every tracked entry (or one filtered source) it reports the repair-center state, the bounded actions it offers with exact paths and byte counts, residue of interrupted operations, and the entry's most recent journal event. Like `status`, it is read-only — the registry, history, pending records and tracked trees are never written. If the registry or history is unreadable, it still shows pending moves, but exits non-zero. The `--json` form is a `repair` envelope with `dry_run: true` and an `entries` array; each entry carries `state`, the underlying `status`, the recorded and live paths (`source`, `external_path`, `link_target`), `actions`, `residue`, `last_event` and `warnings`.
+`extmover repair --plan [<src>] [--json]` is the repair center's read model. For every tracked entry (or one filtered source) it reports the repair-center state, the bounded actions it offers with exact paths and byte counts, residue of interrupted operations, and the entry's most recent journal event. Like `status`, it is read-only — the registry, history, pending records and tracked trees are never written. If the registry or history is unreadable, it still shows pending moves, but exits non-zero and the `--json` envelope carries an `error` member naming what could not be read, so a machine consumer cannot mistake an unloadable state for a healthy empty registry. The `--json` form is a `repair` envelope with `dry_run: true` and an `entries` array; each entry carries `state`, the underlying `status`, the recorded and live paths (`source`, `external_path`, `link_target`), `actions`, `residue`, `last_event` and `warnings`.
 
 If a process stops during a verified move, run `extmover repair --plan --json`.
 The optional `pending_moves` array is separate from registered relocations:
@@ -272,7 +298,7 @@ Every entry maps to exactly one repair-center state, derived from the same class
 
 `forget-entry` is listed for every entry and always reported unavailable: this build has no forget verb.
 
-Only offered actions are listed. `recreate-link` is the existing `repair`; `restore-source` is the existing `restore`; `reveal` lists the exact source, link target and external paths. `repair --plan` also reports interrupted-operation residue with exact paths and sizes: a leftover `<source>.repair-tmp` or `<source>.restore-tmp`, and the crash window where a previous repair already swapped the source link to the recomputed external path under the disk's current mount point but the registry still records the old path. For that window the plan offers `recreate-link` as a **registry-only completion**: the link needs no change, and a rerun of `repair <src>` updates only the recorded external path.
+Only offered actions are listed. `recreate-link` is the existing `repair`; `restore-source` is the existing `restore`; `reveal` lists the exact source, link target and external paths. `repair --plan` also reports interrupted-operation residue with exact paths and sizes: a leftover `<source>.repair-tmp`, `<source>.restore-tmp`, `<source>.undo-tmp`, or `<source>.pre-symlink-backup` (residue whose metadata cannot be read is reported with the error rather than hidden), and the crash window where a previous repair already swapped the source link to the recomputed external path under the disk's current mount point but the registry still records the old path. For that window the plan offers `recreate-link` as a **registry-only completion**: the link needs no change, and a rerun of `repair <src>` updates only the recorded external path.
 
 `extmover repair <src>` refuses to act on a stale plan. Immediately before any filesystem change — inside the registry transaction — the entry is re-evaluated with the same classifier, and the repair is refused with a one-line error naming the live state when that state is `healthy`, `offline` or `ambiguous`, or when `repair_safe` is false. A successful repair journals exactly as before.
 
@@ -401,11 +427,15 @@ the sole copy. Content edited through the symlink after the move is exactly
 that drift; it travels home after you accept the current external state
 with `extmover verify <src> --baseline` and run the undo again. Entries
 moved before manifests were kept restore and undo exactly as before, behind
-a single warning.
+a single warning. With an empty registry there is nothing to undo: the command
+says so and exits 1 in both text and JSON mode (the JSON envelope carries an
+`error` member), consistent with every other refusal in the CLI.
 
 `restore` copies the external copy back via `rsync -aH --extended-attributes` (directories) or `ditto` (files), verifies it against a manifest of the external original before removing the symlink, swaps the symlink for the restored copy, and (unless `--keep`) removes the external copy. Before anything is written it also compares the external copy against the manifest persisted at move time and refuses on drift — inspect it with `extmover verify <src>`, or, if the current external state is correct, accept it as the new baseline with `extmover verify <src> --baseline` and restore again. A failed verification leaves the symlink and the external copy untouched.
 
-Restore also refuses — before any write, and again after the copy, immediately before the symlink is removed — when the source is no longer exactly the symlink the move left behind: a link retargeted at a foreign path, a real file swapped in during the copy, or any operation marker (`<source>.pre-symlink-backup`, `<source>.restore-tmp`, `<source>.undo-tmp`) at the entry's paths. Proceeding in those states would destroy the foreign link and delete the recorded external copy it no longer references. A retargeted link is a conflict, not a restore candidate: run `extmover repair <src>` to re-point it at the recorded external path first, then restore. The status read model agrees — such entries report `restore_safe: false`, so the TUI and the app disable Restore for exactly the entries the CLI would refuse.
+Restore also refuses — before any write, and again after the copy, immediately before the symlink is removed — when the source is no longer exactly the symlink the move left behind: a link retargeted at a foreign path, a real file swapped in during the copy, or any operation marker (`<source>.pre-symlink-backup`, `<source>.restore-tmp`, `<source>.undo-tmp`) at the entry's paths. Proceeding in those states would destroy the foreign link and delete the recorded external copy it no longer references. A retargeted link is a conflict, not a restore candidate: run `extmover repair <src>` to re-point it at the recorded external path first, then restore. The status read model agrees on every refusal that is knowable without hashing the external tree — link identity, reachability, operation-marker residue, and a volume-root external path all report `restore_safe: false` (with a `restore_refusal` reason), so the TUI and the app disable Restore for those entries instead of sending the user through a confirm screen into a runtime refusal. Content drift against the stored manifest is only knowable by hashing, so the engine re-validates it at runtime after the copy; that refusal surfaces in the operation's progress output.
+
+**Restore and undo JSON envelopes** report the outcome, not the request: `kept_copy` is true when the external copy actually still exists after the operation — requested via `--keep`, or retained because drift was detected or removal failed — and a `warnings` array carries the engine's non-fatal warnings (a retained copy, a skipped cleanup) that also go to stderr. With `--keep`, a mid-operation edit through the managed symlink no longer passes silently: the re-verify runs and a divergence warning names both copies, since the promoted copy reflects the verified baseline while the retained copy holds the newer edits.
 
 Verification limits: extended attributes are compared on macOS only; xattrs on symlinks, ACLs, BSD file flags, and modification times are not verified; the system-managed attributes `com.apple.provenance` and `com.apple.decmpfs` are excluded from comparison; device/FIFO/socket entries are refused at verification if the copy cannot reproduce them.
 

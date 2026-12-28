@@ -8,7 +8,10 @@ import (
 	"testing"
 
 	"extmover/internal/journal"
+	"extmover/internal/mover"
 	"extmover/internal/registry"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 // The TUI is the default entry point (bare `extmover`), so its lifecycle
@@ -111,11 +114,18 @@ func TestTUIMoveErrorJournalsNothing(t *testing.T) {
 	}
 }
 
+// TestTUIRestoreJournalsWithPathsAfterUntracking pins the completion
+// contract: restoreCompleteMsg means the ENGINE already untracked the entry
+// inside its own registry transaction (RestoreOptions.Untrack, with swap
+// rollback on failure) before deleting the external copy. The app only
+// journals the operation and reloads its view — it never removes entries
+// itself, so a crash can no longer leave the external copy deleted while
+// the entry is still tracked (or vice versa).
 func TestTUIRestoreJournalsWithPathsAfterUntracking(t *testing.T) {
 	inTempHome(t)
 	a := newTestApp()
 
-	// Seed the registry with the entry restore will remove.
+	// Seed the registry with the entry the engine's restore removed.
 	entry := &registry.Entry{
 		ID:           "E-restore",
 		Source:       "/Users/demo/Projects/Lib",
@@ -129,6 +139,14 @@ func TestTUIRestoreJournalsWithPathsAfterUntracking(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Simulate what the engine did before sending the completion message:
+	// the entry is already untracked.
+	if _, err := registry.Mutate(func(r *registry.Registry) error {
+		r.Remove(entry.ID)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	a.Update(restoreCompleteMsg{
 		entryID:      entry.ID,
@@ -136,13 +154,9 @@ func TestTUIRestoreJournalsWithPathsAfterUntracking(t *testing.T) {
 		externalPath: entry.ExternalPath,
 	})
 
-	// The entry is gone from the registry...
-	reg, err := registry.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reg.FindByID(entry.ID) != nil {
-		t.Fatalf("restore did not untrack the entry: %+v", reg.Entries)
+	// The app reloaded its view: the entry is gone from what it shows...
+	if a.reg.FindByID(entry.ID) != nil {
+		t.Fatalf("app view still shows the untracked entry: %+v", a.reg.Entries)
 	}
 	// ...but the journal still carries its full past.
 	recs := loadJournal(t)
@@ -152,6 +166,45 @@ func TestTUIRestoreJournalsWithPathsAfterUntracking(t *testing.T) {
 	r := recs[0]
 	if r.Event != journal.Restore || r.Source != entry.Source || r.ExternalPath != entry.ExternalPath {
 		t.Fatalf("restore record = %+v, want restore/%s/%s", r, entry.Source, entry.ExternalPath)
+	}
+}
+
+// TestTUIStartRestoreUntracksInsideEngine pins that the TUI delegates the
+// untrack to the engine's atomic transaction instead of removing the entry
+// itself after the fact.
+func TestTUIStartRestoreUntracksInsideEngine(t *testing.T) {
+	entry := &registry.Entry{
+		ID:           "E-restore",
+		Source:       "/Users/demo/Projects/Lib",
+		ExternalPath: "/Volumes/ext/extmover/Lib",
+		DiskUUID:     "V-1",
+		DiskName:     "ext",
+	}
+	m := newRestoreModel(entry)
+	m.step = restoreStepProgress
+
+	prev := restoreOp
+	var got mover.RestoreOptions
+	restoreOp = func(opts mover.RestoreOptions) error {
+		got = opts
+		return nil
+	}
+	t.Cleanup(func() { restoreOp = prev })
+
+	for cmd := m.startRestore(); cmd != nil; {
+		msg := cmd()
+		if msg == nil {
+			break
+		}
+		if _, ok := msg.(restoreCompleteMsg); ok {
+			break
+		}
+		var next tea.Cmd
+		m, next = m.update(msg)
+		cmd = next
+	}
+	if !got.Untrack {
+		t.Fatal("startRestore must pass Untrack:true so the engine untracks atomically")
 	}
 }
 
@@ -286,5 +339,122 @@ func TestTUIJournalFailureNeverFailsTheOperation(t *testing.T) {
 	}
 	if reg.FindByID("E-move") == nil {
 		t.Fatalf("move must still register its entry when the journal write fails: %+v", reg.Entries)
+	}
+}
+
+// TestTUIRestoreKeepCopyStatusWarnsUnmanaged pins that a keep-copy
+// restore surfaces the retained, unmanaged external copy in the app
+// status — the engine's stderr warning is invisible under the alt
+// screen, so without this the TUI user is told only "Restored
+// successfully" while an unmanaged copy sits on the external disk.
+func TestTUIRestoreKeepCopyStatusWarnsUnmanaged(t *testing.T) {
+	inTempHome(t)
+	a := newTestApp()
+	a.Update(restoreCompleteMsg{
+		entryID:      "E-keep",
+		source:       "/Users/demo/Projects/Lib",
+		externalPath: "/Volumes/ext/extmover/Lib",
+		keptCopy:     true,
+	})
+	if !strings.Contains(a.status, "no longer managed") {
+		t.Fatalf("status = %q, want the unmanaged-copy warning", a.status)
+	}
+
+	// A plain restore keeps the plain status.
+	a2 := newTestApp()
+	a2.Update(restoreCompleteMsg{entryID: "E-plain", source: "/x", externalPath: "/y"})
+	if a2.status != "Restored successfully" {
+		t.Fatalf("status = %q, want %q", a2.status, "Restored successfully")
+	}
+}
+
+// TestTUIRestoreReloadFailureDropsEntryFromView pins that when the
+// post-restore registry reload fails, the app still drops the restored
+// entry from its in-memory view — the engine already untracked it, so
+// keeping it listed would show a restored entry as still tracked until
+// the next successful reload.
+func TestTUIRestoreReloadFailureDropsEntryFromView(t *testing.T) {
+	inTempHome(t)
+	a := newTestApp()
+	entry := &registry.Entry{
+		ID:           "E-gone",
+		Source:       "/Users/demo/Projects/Lib",
+		ExternalPath: "/Volumes/ext/extmover/Lib",
+		DiskUUID:     "V-1",
+		DiskName:     "ext",
+	}
+	a.reg.AddIfNew(entry)
+
+	a.list.setEntries(a.reg, a.vols)
+	breakRegistry(t)
+
+	a.Update(restoreCompleteMsg{
+		entryID:      entry.ID,
+		source:       entry.Source,
+		externalPath: entry.ExternalPath,
+	})
+	if a.errMsg == "" {
+		t.Fatal("expected the reload failure in the footer")
+	}
+	if a.reg.FindByID(entry.ID) != nil {
+		t.Fatal("restored entry still listed after the reload failure")
+	}
+	// The journal still records the operation that already happened.
+	if recs := loadJournal(t); len(recs) != 1 {
+		t.Fatalf("journal has %d records, want 1", len(recs))
+	}
+}
+
+// TestTUIRestoreSurfacesEngineWarningsAndOutcome pins the TUI side of the
+// structured warning channel (fresh-review finding: engine warnings went
+// only to stderr, invisible under the alt screen, and the completion
+// message echoed the requested keep flag rather than the outcome).
+// Warnings now render as progress lines and keptCopy reflects what the
+// engine actually did.
+func TestTUIRestoreSurfacesEngineWarningsAndOutcome(t *testing.T) {
+	inTempHome(t)
+	entry := &registry.Entry{
+		ID: "E-warn", Source: "/Users/demo/item", ExternalPath: "/Volumes/ext/item",
+		DiskUUID: "V-1", DiskName: "ext",
+	}
+	m := newRestoreModel(entry)
+	m.step = restoreStepProgress
+
+	prev := restoreOp
+	restoreOp = func(opts mover.RestoreOptions) error {
+		opts.WarningFn("external copy retained at /Volumes/ext/item per --keep; no longer managed")
+		opts.Outcome.ExternalRetained = true
+		return nil
+	}
+	t.Cleanup(func() { restoreOp = prev })
+
+	var complete *restoreCompleteMsg
+	for cmd := m.startRestore(); cmd != nil; {
+		msg := cmd()
+		if msg == nil {
+			break
+		}
+		if c, ok := msg.(restoreCompleteMsg); ok {
+			complete = &c
+			break
+		}
+		var next tea.Cmd
+		m, next = m.update(msg)
+		cmd = next
+	}
+	if complete == nil {
+		t.Fatal("no restoreCompleteMsg produced")
+	}
+	if !complete.keptCopy {
+		t.Error("keptCopy = false, want the engine's outcome (true)")
+	}
+	found := false
+	for _, l := range m.logs {
+		if strings.Contains(l, "retained") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("logs = %v, want the engine warning rendered as a progress line", m.logs)
 	}
 }

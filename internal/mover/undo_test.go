@@ -178,7 +178,7 @@ func TestUndoRoundTripPreservesFidelity(t *testing.T) {
 			}
 
 			requireNotExist(t, dst, "external copy")
-			requireNotExist(t, src+undoTempSuffix, "undo staging copy")
+			requireNotExist(t, src+UndoTmpSuffix, "undo staging copy")
 
 			onDisk, err := registry.MutatePath(regPath, func(*registry.Registry) error { return nil })
 			if err != nil {
@@ -289,7 +289,7 @@ func TestUndoChecksumRefusalLeavesEverythingIntact(t *testing.T) {
 	if diffs := compareManifests(externalBefore, externalNow); len(diffs) > 0 {
 		t.Fatalf("external copy was modified by a refused undo: %v", diffs)
 	}
-	requireNotExist(t, fx.root+undoTempSuffix, "undo staging copy")
+	requireNotExist(t, fx.root+UndoTmpSuffix, "undo staging copy")
 	regAfter, err := os.ReadFile(regPath)
 	if err != nil {
 		t.Fatal(err)
@@ -376,7 +376,7 @@ func TestUndoRefusesChangedTarget(t *testing.T) {
 				}
 			}
 
-			requireNotExist(t, fx.root+undoTempSuffix, "undo staging copy")
+			requireNotExist(t, fx.root+UndoTmpSuffix, "undo staging copy")
 			if _, err := os.Stat(dst); err != nil {
 				t.Fatalf("external copy vanished during refused undo: %v", err)
 			}
@@ -394,7 +394,7 @@ func TestUndoRefusesChangedTarget(t *testing.T) {
 // TestUndoRefusesMidMoveMarkers proves the concurrency guard refuses while
 // a move, restore, or undo staging file sits at the entry's paths.
 func TestUndoRefusesMidMoveMarkers(t *testing.T) {
-	markers := []string{".pre-symlink-backup", ".restore-tmp", undoTempSuffix}
+	markers := []string{".pre-symlink-backup", ".restore-tmp", UndoTmpSuffix}
 	for _, suffix := range markers {
 		t.Run(suffix, func(t *testing.T) {
 			home := t.TempDir()
@@ -486,7 +486,7 @@ func TestUndoRefusesNewerMoveRegisteredMidFlight(t *testing.T) {
 	if _, err := os.Stat(dst); err != nil {
 		t.Fatalf("external copy removed by refused undo: %v", err)
 	}
-	requireNotExist(t, fx.root+undoTempSuffix, "undo staging copy")
+	requireNotExist(t, fx.root+UndoTmpSuffix, "undo staging copy")
 	regAfter, err := os.ReadFile(regPath)
 	if err != nil {
 		t.Fatal(err)
@@ -536,7 +536,7 @@ func TestUndoTransactionalityOnUnreadableRegistry(t *testing.T) {
 	if _, err := os.Stat(dst); err != nil {
 		t.Fatalf("external copy removed: %v", err)
 	}
-	requireNotExist(t, fx.root+undoTempSuffix, "undo staging copy")
+	requireNotExist(t, fx.root+UndoTmpSuffix, "undo staging copy")
 }
 
 // TestPlanUndoChecks drives the reverse plan at the table level.
@@ -691,7 +691,7 @@ func TestUndoRefusesForeignManifest(t *testing.T) {
 	if diffs := compareManifests(externalBefore, externalNow); len(diffs) > 0 {
 		t.Fatalf("external copy modified by refused undo: %v", diffs)
 	}
-	requireNotExist(t, fx.root+undoTempSuffix, "undo staging copy")
+	requireNotExist(t, fx.root+UndoTmpSuffix, "undo staging copy")
 	regAfter, err := os.ReadFile(regPath)
 	if err != nil {
 		t.Fatal(err)

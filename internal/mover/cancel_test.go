@@ -3,10 +3,13 @@ package mover
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"extmover/internal/registry"
 )
@@ -68,7 +71,9 @@ func copyDirFast(src, dst string) error {
 }
 
 // assertNoMoveResidue verifies that no staging directory, marker directory,
-// or pending-move record was left behind by a cancelled move.
+// pending-move record, or orphaned manifest was left behind by a cancelled
+// or refused move, and that the destination parent chain the move created
+// was removed again.
 func assertNoMoveResidue(t *testing.T, src, dst string) {
 	t.Helper()
 	if _, err := os.Lstat(src + MoveBackupSuffix); !errors.Is(err, os.ErrNotExist) {
@@ -81,6 +86,20 @@ func assertNoMoveResidue(t *testing.T, src, dst string) {
 	}
 	if _, err := os.Lstat(dst); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("destination was published despite cancellation: %s", dst)
+	}
+	if entries, err := os.ReadDir(pendingMovesDir()); err == nil && len(entries) > 0 {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Errorf("pending-move records left behind: %v", names)
+	}
+	if entries, err := os.ReadDir(ManifestsDir()); err == nil && len(entries) > 0 {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Errorf("orphaned manifests left behind: %v", names)
 	}
 	// Source must still be a real file/dir, not a symlink.
 	fi, err := os.Lstat(src)
@@ -302,7 +321,7 @@ func TestUndoCancelBeforeCopy(t *testing.T) {
 		t.Error("symlink was removed despite cancellation")
 	}
 	// No undo-tmp left behind.
-	if _, err := os.Lstat(src + undoTempSuffix); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(src + UndoTmpSuffix); !errors.Is(err, os.ErrNotExist) {
 		t.Error("undo-tmp left behind after cancellation")
 	}
 }
@@ -349,11 +368,289 @@ func TestUndoCancelDuringCopy(t *testing.T) {
 		t.Error("symlink was removed despite cancellation")
 	}
 	// No undo-tmp left behind.
-	if _, err := os.Lstat(src + undoTempSuffix); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(src + UndoTmpSuffix); !errors.Is(err, os.ErrNotExist) {
 		t.Error("undo-tmp left behind after cancellation")
 	}
 	// External copy must still exist.
 	if _, err := os.Stat(dst); err != nil {
 		t.Error("external copy was removed despite cancellation")
+	}
+}
+
+// cancelOnVerify returns a ProgressCallback that cancels the context when
+// the verify phase starts — landing the cancellation after the post-copy
+// ctx check, in the window that previously had no check at all (verify,
+// sync, manifest, persist), so the operation used to run to completion
+// and report success despite the Ctrl-C.
+func cancelOnVerify(cancel context.CancelFunc) func(ProgressEvent) {
+	return func(ev ProgressEvent) {
+		if ev.Phase == PhaseVerify {
+			cancel()
+		}
+	}
+}
+
+// TestMoveCancelBeforePublish pins the last clean refusal point: a cancel
+// landing during verify (after the post-copy check) must refuse before the
+// first publish rename — source untouched, staging and pending record
+// retired, nothing to recover. Previously the cancel was ignored and the
+// move completed successfully.
+func TestMoveCancelBeforePublish(t *testing.T) {
+	src, dst := cancellationFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	_, err := Move(MoveOptions{
+		Context:          ctx,
+		Source:           src,
+		Destination:      dst,
+		ProgressCallback: cancelOnVerify(cancel),
+	})
+	if err == nil {
+		t.Fatal("Move succeeded despite a cancel landing during verify")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want context.Canceled", err)
+	}
+	if !strings.Contains(err.Error(), "before publish") {
+		t.Errorf("error = %q, want the before-publish refusal point", err)
+	}
+	assertNoMoveResidue(t, src, dst)
+	// The source must be untouched: still a real file, not a symlink.
+	fi, lerr := os.Lstat(src)
+	if lerr != nil {
+		t.Fatalf("source missing after cancelled move: %v", lerr)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		t.Error("source became a symlink despite the cancelled move")
+	}
+}
+
+// TestRestoreCancelBeforeSwap pins the same boundary for Restore: a cancel
+// during verify must refuse before the first swap rename — symlink,
+// external copy, and registry untouched, staging discarded. Previously
+// the cancel was ignored and the restore completed, deleting the external
+// copy despite the Ctrl-C.
+func TestRestoreCancelBeforeSwap(t *testing.T) {
+	src, dst := cancellationFixture(t)
+	entry, err := Move(MoveOptions{Source: src, Destination: dst})
+	if err != nil {
+		t.Fatalf("setup move: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err = Restore(RestoreOptions{
+		Context:          ctx,
+		Entry:            entry,
+		ProgressCallback: cancelOnVerify(cancel),
+	})
+	if err == nil {
+		t.Fatal("Restore succeeded despite a cancel landing during verify")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want context.Canceled", err)
+	}
+	if !strings.Contains(err.Error(), "before swap") {
+		t.Errorf("error = %q, want the before-swap refusal point", err)
+	}
+	// Symlink still in place, external copy intact, no marker residue.
+	fi, lerr := os.Lstat(src)
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Error("symlink was removed despite cancellation")
+	}
+	if _, serr := os.Stat(dst); serr != nil {
+		t.Error("external copy was removed despite cancellation")
+	}
+	if _, merr := os.Lstat(src + RestoreTmpSuffix); !errors.Is(merr, os.ErrNotExist) {
+		t.Error("restore-tmp left behind after cancellation")
+	}
+}
+
+// TestUndoCancelBeforeCommit pins the same boundary for Undo: a cancel
+// during verify must refuse before the commit transaction (which performs
+// the swap) — symlink, external copy, and registry untouched. Previously
+// the cancel was ignored and the undo completed.
+func TestUndoCancelBeforeCommit(t *testing.T) {
+	src, dst := cancellationFixture(t)
+	entry, err := Move(MoveOptions{Source: src, Destination: dst})
+	if err != nil {
+		t.Fatalf("setup move: %v", err)
+	}
+	if _, err := registry.Mutate(func(r *registry.Registry) error {
+		r.AddIfNew(entry)
+		return nil
+	}); err != nil {
+		t.Fatalf("register entry: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err = Undo(UndoOptions{
+		Context:          ctx,
+		Entry:            entry,
+		ProgressCallback: cancelOnVerify(cancel),
+	})
+	if err == nil {
+		t.Fatal("Undo succeeded despite a cancel landing during verify")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want context.Canceled", err)
+	}
+	if !strings.Contains(err.Error(), "before commit") {
+		t.Errorf("error = %q, want the before-commit refusal point", err)
+	}
+	// Symlink still in place, external copy intact, no marker residue,
+	// registry entry still present.
+	fi, lerr := os.Lstat(src)
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Error("symlink was removed despite cancellation")
+	}
+	if _, serr := os.Stat(dst); serr != nil {
+		t.Error("external copy was removed despite cancellation")
+	}
+	if _, merr := os.Lstat(src + UndoTmpSuffix); !errors.Is(merr, os.ErrNotExist) {
+		t.Error("undo-tmp left behind after cancellation")
+	}
+	reg, rerr := registry.LoadReadOnly()
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if reg.FindByID(entry.ID) == nil {
+		t.Error("registry entry removed despite the cancelled undo")
+	}
+}
+
+// TestCopySubprocessCancelAttributesCancellation pins the real-subprocess
+// cancellation path: exec.CommandContext kills the child on cancel, but
+// Wait returns a bare "signal: killed" *ExitError that does NOT wrap
+// ctx.Err() (verified empirically on go1.27) — without attributeCopyError
+// the CLI would report a generic error with exit 1 instead of an honest
+// interruption with exit 130. These tests run the REAL rsync/ditto
+// against a large file and cancel mid-copy; no seams are stubbed.
+func TestCopySubprocessCancelAttributesCancellation(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Large enough that the copy cannot finish before the cancel lands.
+	big := filepath.Join(src, "big.bin")
+	f, err := os.Create(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := make([]byte, 4<<20)
+	for i := 0; i < 64; i++ { // 256 MiB
+		if _, err := f.Write(chunk); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("ditto single file", func(t *testing.T) {
+		// ditto clone-copies instantly on APFS (same volume), so a
+		// mid-copy cancel is not reachable there; the attribution
+		// wrapper is identical for both copy tools and is unit-tested
+		// below. Here we only pin that an un-cancelled ditto succeeds.
+		dst := filepath.Join(root, "ditto-out")
+		if err := dittoFile(context.Background(), big, dst); err != nil {
+			t.Fatalf("dittoFile without cancel: %v", err)
+		}
+	})
+
+	t.Run("rsync directory", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(30*time.Millisecond, cancel)
+		dst := filepath.Join(root, "rsync-out")
+		err := rsyncDir(ctx, src, dst, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("rsyncDir error = %v, want errors.Is(context.Canceled)", err)
+		}
+	})
+
+	t.Run("rsync directory with progress", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(30*time.Millisecond, cancel)
+		dst := filepath.Join(root, "rsync-progress-out")
+		err := rsyncDir(ctx, src, dst, func(string) {})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("rsyncDir(progress) error = %v, want errors.Is(context.Canceled)", err)
+		}
+	})
+
+	t.Run("no cancel still succeeds", func(t *testing.T) {
+		dst := filepath.Join(root, "ditto-ok")
+		if err := dittoFile(context.Background(), big, dst); err != nil {
+			t.Fatalf("dittoFile without cancel: %v", err)
+		}
+	})
+}
+
+// TestAttributeCopyError pins the wrapper's cases directly, using REAL
+// subprocesses so the ExitError shapes are genuine rather than fabricated:
+// a subprocess killed by the cancel watcher is attributed to the
+// cancellation (errors.Is holds); a subprocess that failed on its own with
+// an exit status keeps its real cause even under a cancelled context (the
+// fresh-review finding: ENOSPC/EIO must not be masked as "context
+// canceled"); a plain error is not provably a kill and passes through; a
+// failure with a live context passes through untouched; and a nil error
+// passes through (a copy that completed despite the cancel is caught by
+// the caller's post-copy check, not here).
+func TestAttributeCopyError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// Killed by the context: sh kills itself with SIGKILL, the shape
+	// exec.CommandContext's cancel watcher produces.
+	killed := exec.Command("sh", "-c", "kill -KILL $$").Run()
+	var killedExit *exec.ExitError
+	if !errors.As(killed, &killedExit) {
+		t.Fatalf("killed subprocess error = %v (%T), want *exec.ExitError", killed, killed)
+	}
+	if err := attributeCopyError(ctx, killed); !errors.Is(err, context.Canceled) {
+		t.Errorf("killed subprocess under cancelled ctx: error = %v, want errors.Is(context.Canceled)", err)
+	}
+
+	// Failed on its own with an exit status (the ENOSPC/EIO shape): the
+	// real cause must survive a coincidentally cancelled context.
+	failed := exec.Command("sh", "-c", "exit 3").Run()
+	var failedExit *exec.ExitError
+	if !errors.As(failed, &failedExit) {
+		t.Fatalf("failing subprocess error = %v (%T), want *exec.ExitError", failed, failed)
+	}
+	if err := attributeCopyError(ctx, failed); err != failed {
+		t.Errorf("exit-status failure under cancelled ctx: error = %v, want the original %v untouched (real copy failures must not be masked as cancellation)", err, failed)
+	}
+	if errors.Is(attributeCopyError(ctx, failed), context.Canceled) {
+		t.Errorf("exit-status failure under cancelled ctx was masked as context.Canceled")
+	}
+
+	// An error that already wraps the context error is attributed.
+	wrapped := fmt.Errorf("wait: %w", context.Canceled)
+	if err := attributeCopyError(ctx, wrapped); !errors.Is(err, context.Canceled) {
+		t.Errorf("ctx-wrapping error: error = %v, want errors.Is(context.Canceled)", err)
+	}
+
+	// A plain error is not provably a kill: pass through.
+	plain := errors.New("signal: killed")
+	if err := attributeCopyError(ctx, plain); err != plain {
+		t.Errorf("plain error under cancelled ctx: error = %v, want the original untouched", err)
+	}
+
+	if err := attributeCopyError(context.Background(), errors.New("disk full")); err == nil || err.Error() != "disk full" {
+		t.Errorf("live ctx: error = %v, want the original error untouched", err)
+	}
+	if err := attributeCopyError(ctx, nil); err != nil {
+		t.Errorf("nil error: got %v, want nil", err)
 	}
 }

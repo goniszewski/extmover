@@ -27,6 +27,7 @@
 package status
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"time"
@@ -36,6 +37,11 @@ import (
 	"extmover/internal/mover"
 	"extmover/internal/registry"
 )
+
+// volumeRootPath classifies whether a path is a mounted volume's root.
+// Seam so tests can inject the classification; production delegates to
+// the mover's, so the read model and the engine never disagree.
+var volumeRootPath = mover.IsVolumeRootPath
 
 // Status is one of the five entry states (see package comment).
 type Status string
@@ -94,6 +100,13 @@ type Entry struct {
 	// buttons on them without re-deriving state.
 	RepairSafe  bool `json:"repair_safe"`
 	RestoreSafe bool `json:"restore_safe"`
+
+	// RestoreRefusal is the one-line reason the live check refuses
+	// restore, set for refusal causes not derivable from the other fields
+	// (operation-marker residue, a volume-root external path). GUIs surface
+	// it verbatim instead of re-deriving state and drifting from the
+	// engine.
+	RestoreRefusal string `json:"restore_refusal,omitempty"`
 
 	MoveRecovery *MoveRecovery `json:"move_recovery,omitempty"`
 	Warnings     []string      `json:"warnings,omitempty"`
@@ -214,8 +227,15 @@ func Evaluate(e *registry.Entry, vols []disks.Volume) Entry {
 	// path — the same strict predicate the engine's Restore enforces (and
 	// commitUndo re-validates). A link that merely resolves to the recorded
 	// copy, or points anywhere else, is a conflict: repair re-points it
-	// first, then restore becomes safe. The gate and the engine must never
-	// disagree about what may run.
+	// first, then restore becomes safe.
+	//
+	// The gate refuses everything knowable without hashing the external
+	// tree: link identity, reachability, operation-marker residue, and a
+	// volume-root external path (all checked below). Content drift against
+	// the stored move-time manifest is only knowable by hashing, so the
+	// engine re-validates it at runtime after the copy and before the
+	// swap; that refusal surfaces in the operation's progress output, not
+	// in this read model.
 	m.RestoreSafe = m.SourceKind == "symlink" && extReachable &&
 		filepath.Clean(m.ReadTarget) == filepath.Clean(e.ExternalPath)
 	m.RepairSafe = (m.SourceKind == "missing" || m.SourceKind == "symlink") && (extReachable || m.DiskMounted)
@@ -233,6 +253,41 @@ func Evaluate(e *registry.Entry, vols []disks.Volume) Entry {
 			}
 		}
 		m.warn("pending move recovery: inspect " + marker)
+	}
+
+	// Operation-marker residue the engine's Restore refuses on: a crashed
+	// or in-flight restore/undo leaves <source>.restore-tmp or
+	// <source>.undo-tmp, and Restore's foreign-marker scan refuses while
+	// any is present. The read model must refuse too — otherwise the TUI
+	// gate sends the user through a confirm screen and a progress run into
+	// a runtime refusal (fresh-review finding). MoveBackupSuffix is
+	// handled above; .repair-tmp is deliberately not in the engine's scan
+	// set, so it is not checked here either.
+	for _, suffix := range []string{mover.RestoreTmpSuffix, mover.UndoTmpSuffix} {
+		residue := e.Source + suffix
+		if _, err := os.Lstat(residue); err == nil {
+			m.RestoreSafe = false
+			if m.RestoreRefusal == "" {
+				m.RestoreRefusal = "restore disabled: operation marker residue at " + residue + " — inspect it before restoring"
+			}
+			m.warn("operation marker residue: inspect " + residue)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			m.RestoreSafe = false
+			if m.RestoreRefusal == "" {
+				m.RestoreRefusal = "restore disabled: cannot inspect for operation marker residue at " + residue + ": " + err.Error()
+			}
+			m.warn("cannot inspect operation marker at " + residue + ": " + err.Error())
+		}
+	}
+	// A volume-root external path is refused by the engine before any
+	// write (restoring a mount point would copy the whole volume home and
+	// then delete it); the gate must refuse it too.
+	if volumeRootPath(e.ExternalPath) {
+		m.RestoreSafe = false
+		if m.RestoreRefusal == "" {
+			m.RestoreRefusal = "restore disabled: the recorded external path " + e.ExternalPath + " is a volume root, not a tracked copy"
+		}
+		m.warn("recorded external path is a volume root: " + e.ExternalPath)
 	}
 	return m
 }

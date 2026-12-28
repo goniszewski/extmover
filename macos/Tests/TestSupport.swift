@@ -5,16 +5,25 @@ import XCTest
 /// Fake child-process runner: returns canned payloads per command and
 /// records every invocation. Drives all AppState tests without spawning
 /// the real CLI.
-final class FakeCLIRunner: CLIRunning {
+final class FakeCLIRunner: CLIRunning, @unchecked Sendable {
     var responses: [String: Result<Data, Error>]
-    private(set) var calls: [[String]] = []
+    private let lock = NSLock()
+    private var recordedCalls: [[String]] = []
+    /// Locked: the default runBounded detaches, so appends happen off the
+    /// main actor while tests read the log on it.
+    var calls: [[String]] {
+        lock.lock(); defer { lock.unlock() }
+        return recordedCalls
+    }
 
     init(responses: [String: Result<Data, Error>]) {
         self.responses = responses
     }
 
     func run(_ args: [String]) throws -> Data {
-        calls.append(args)
+        lock.lock()
+        recordedCalls.append(args)
+        lock.unlock()
         guard let key = args.first, let result = responses[key] else {
             throw ContractError.cliFailed(exitCode: 2, stderr: "no fake response for \(args.first ?? "?")")
         }
@@ -40,9 +49,9 @@ enum Fixtures {
 extension AppState {
     /// Starts the handshake and spins the run loop until the phase settles,
     /// so tests read a deterministic post-start state.
-    static func started(runner: CLIRunning, debounce: TimeInterval = 0.2) -> AppState {
+    static func started(runner: CLIRunning, debounce: TimeInterval = 0.2) async -> AppState {
         let app = AppState(runner: runner, debounceInterval: debounce)
-        app.startIfNeeded()
+        await app.startIfNeeded()
         return app
     }
 }

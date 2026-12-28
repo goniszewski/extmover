@@ -284,17 +284,20 @@ func TestUndoNothingRegistered(t *testing.T) {
 	pinClock(t)
 	inTempHome(t)
 
+	// Consistent refusal policy: nothing to undo is a refused request, so
+	// both modes exit 1 (previously 0, which scripts read as success while
+	// the JSON envelope carried an error member).
 	var buf bytes.Buffer
-	if code := runUndo(&buf, nil); code != 0 {
-		t.Fatalf("undo exit = %d; output:\n%s", code, buf.String())
+	if code := runUndo(&buf, nil); code != 1 {
+		t.Fatalf("undo exit = %d, want 1; output:\n%s", code, buf.String())
 	}
 	if !strings.Contains(buf.String(), "Nothing to undo") {
 		t.Fatalf("missing nothing-to-undo message: %s", buf.String())
 	}
 
 	buf.Reset()
-	if code := runUndo(&buf, []string{"--json"}); code != 0 {
-		t.Fatalf("json undo exit = %d; output:\n%s", code, buf.String())
+	if code := runUndo(&buf, []string{"--json"}); code != 1 {
+		t.Fatalf("json undo exit = %d, want 1; output:\n%s", code, buf.String())
 	}
 	p := decodeUndoEnvelope(t, buf.Bytes())
 	if p.Admissible || p.Error == "" {

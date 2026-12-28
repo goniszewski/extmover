@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -14,6 +15,24 @@ import (
 )
 
 const currentVersion = 1
+
+// maxRegistryBytesDefault caps how large registry.json may be. Only
+// extmover writes this file, and entries are small (~250 bytes of JSON
+// each), so the ceiling admits roughly a quarter-million entries — far
+// above any real registry. Anything larger is not a registry this tool
+// wrote, and reading it into memory first would let a swapped-in file
+// dictate the process's allocation. Mirrors the stored-manifest ceiling
+// (mover.maxStoredManifestBytes): pre-read Stat, then a limited read.
+const maxRegistryBytesDefault = 64 << 20
+
+// maxRegistryBytes is the ceiling in force. A variable seeded from the
+// constant only so tests can shrink it; production code must treat it as
+// the constant's value.
+var maxRegistryBytes = int64(maxRegistryBytesDefault)
+
+// ErrRegistryTooLarge reports that registry.json is over the byte
+// ceiling, so it was refused before its contents were read.
+var ErrRegistryTooLarge = errors.New("registry exceeds size limit")
 
 // tempPrefix is the naming scheme for the unique temp files used by the
 // atomic replacement. Stale files matching it are never read back and are
@@ -82,21 +101,14 @@ func Load() (*Registry, error) {
 	if err := os.MkdirAll(Dir(), 0o700); err != nil {
 		return nil, fmt.Errorf("create registry dir: %w", err)
 	}
-	data, err := os.ReadFile(Path())
-	if os.IsNotExist(err) {
+	r, err := loadFromPath(Path())
+	if errors.Is(err, os.ErrNotExist) {
 		return &Registry{Version: currentVersion, Entries: []*Entry{}}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read registry: %w", err)
 	}
-	var r Registry
-	if err := json.Unmarshal(data, &r); err != nil {
-		return nil, fmt.Errorf("parse registry: %w", err)
-	}
-	if r.Entries == nil {
-		r.Entries = []*Entry{}
-	}
-	return &r, nil
+	return r, nil
 }
 
 // LoadReadOnly loads the registry without creating its parent directory.
@@ -162,7 +174,7 @@ func mutateWithAfter(regPath string, fn func(*Registry) error, after func()) (*R
 
 	reg, err := loadFromPath(regPath)
 	if err != nil {
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("reload registry: %w", err)
 		}
 		reg = &Registry{Version: currentVersion, Entries: []*Entry{}}
@@ -202,6 +214,14 @@ func saveAtomic(regPath string, r *Registry, validated destID) error {
 	data, err := marshalRegistry(r)
 	if err != nil {
 		return fmt.Errorf("marshal registry: %w", err)
+	}
+	// Write-side ceiling, mirroring the read-side one in loadFromPath:
+	// never persist a registry this version would refuse to read back.
+	// Without this, a mutation that grew the file past the cap wedged
+	// every command (Load, status, repair, move, monitor) with no
+	// recovery path, because Mutate itself failed at the reload.
+	if int64(len(data)) > maxRegistryBytes {
+		return fmt.Errorf("%w: refusing to write a %d-byte registry that this version cannot read back (limit %d); remove stale entries or move the file aside to recover", ErrRegistryTooLarge, len(data), maxRegistryBytes)
 	}
 	dir := filepath.Dir(regPath)
 	pinned, err := pinRegistryDir(dir)
@@ -366,8 +386,18 @@ func verifyDestination(pinned *pinnedDir, regPath string, validated destID) erro
 // holder crashes. flock serializes separate processes and separate open file
 // descriptions, so in-process goroutines are covered by the same regime.
 func lockRegistryFlock(lockPath string) (func(), error) {
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	// Refuse a substituted lock path before anything is created or
+	// locked: a symlinked sidecar would redirect the flock onto an
+	// arbitrary file and break mutual exclusion between mutating
+	// processes — the same refusal regime the journal sidecar received.
+	if err := checkNotSymlink(lockPath, "registry lock"); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, &PathSubstitutionError{Path: lockPath, Detail: "registry lock is a symlink"}
+		}
 		return nil, fmt.Errorf("open registry lock: %w", err)
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
@@ -429,6 +459,40 @@ func (r *Registry) AddIfNew(e *Entry) bool {
 	return true
 }
 
+// CheckRegisterSize projects whether registering e would grow the
+// registry past maxRegistryBytes — the size loadFromPath refuses to read
+// back — and returns a loud ErrRegistryTooLarge error when it would. The
+// mover calls this before its publish renames so a move that cannot be
+// registered is refused while the source is still untouched, instead of
+// failing at register time after the source has been parked (which is
+// fail-safe — both copies retained — but strands the operation for
+// manual recovery).
+//
+// This is an early warning, not an authority: the authoritative checks
+// are the move's lapse recheck (which fails closed on an unreadable
+// registry) and saveAtomic's write-side ceiling (which refuses the write
+// under the mutation lock). An unreadable registry or a marshal failure
+// therefore passes through here as nil rather than duplicating those
+// refusals.
+func CheckRegisterSize(e *Entry) error {
+	reg, err := LoadReadOnly()
+	if err != nil {
+		return nil
+	}
+	// Probe on a copy: Add stamps ID and MovedAt on the entry it is
+	// given, and this check must not mutate the caller's entry.
+	probe := *e
+	reg.AddIfNew(&probe)
+	data, err := marshalRegistry(reg)
+	if err != nil {
+		return nil
+	}
+	if int64(len(data)) > maxRegistryBytes {
+		return fmt.Errorf("%w: registering this entry would grow the registry to %d bytes, past the %d-byte read limit; remove stale entries before registering more", ErrRegistryTooLarge, len(data), maxRegistryBytes)
+	}
+	return nil
+}
+
 func (r *Registry) Remove(id string) bool {
 	for i, e := range r.Entries {
 		if e.ID == id {
@@ -453,17 +517,36 @@ func marshalRegistry(r *Registry) ([]byte, error) {
 	return json.MarshalIndent(r, "", "  ")
 }
 
-// loadFromPath reads and parses a registry JSON file (used by mutatePath and
-// tests). A missing file is reported as a not-exist error; callers decide
-// whether that means a fresh registry.
+// loadFromPath reads and parses a registry JSON file (used by Load,
+// LoadReadOnly, mutatePath and tests). A missing file is reported as a
+// not-exist error; callers decide whether that means a fresh registry.
+// Files over maxRegistryBytes are refused before their contents are read:
+// the size is checked with a pre-read Stat and the read itself is
+// limited, so a swapped-in oversized file cannot dictate the process's
+// allocation.
 func loadFromPath(path string) (*Registry, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat registry: %w", err)
+	}
+	if fi.Size() > maxRegistryBytes {
+		return nil, fmt.Errorf("%w: %s is %d bytes, limit is %d; to recover, move the file aside (extmover starts a fresh registry) or edit out entries to bring it under the limit", ErrRegistryTooLarge, path, fi.Size(), maxRegistryBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxRegistryBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read registry: %w", err)
+	}
+	if int64(len(data)) > maxRegistryBytes {
+		return nil, fmt.Errorf("%w: %s is over %d bytes; to recover, move the file aside (extmover starts a fresh registry) or edit out entries to bring it under the limit", ErrRegistryTooLarge, path, maxRegistryBytes)
+	}
 	var r Registry
 	if err := json.Unmarshal(data, &r); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parse registry: %w", err)
 	}
 	if r.Entries == nil {
 		r.Entries = []*Entry{}
